@@ -1,0 +1,52 @@
+# vein production configuration (TOML)
+# Environment variables (VEIN_CLICKHOUSE_*, VEIN_LISTEN_*, VEIN_SCHEMA, VEIN_DLQ_PATH, VEIN_CHECKPOINT_PATH)
+# override values in this file.
+
+[server]
+host = "0.0.0.0"
+port = 4318
+max_queue_rows = 200000
+max_body_bytes = 16777216
+workers = 0               # 0 = auto-detect CPU cores
+create_table = true       # auto-create ClickStack otel_logs table on startup
+
+[clickhouse]
+endpoint = "http://127.0.0.1:8123"
+database = "default"
+table = "otel_logs"
+user = "default"
+password = ""
+timeout_ms = 10000
+
+[batch]
+max_rows = 50000
+max_bytes = 33554432
+flush_interval_ms = 1000
+format = "rowbinary"      # rowbinary | json
+compression = "lz4"       # lz4 | gzip | none
+schema = "clickstack"     # clickstack (16-col HyperDX/OTel) | compact (11-col)
+gzip_level = 6
+
+[filter]
+min_status = 0
+min_latency_ms = 0
+min_severity = "trace"
+include_pattern = ""
+exclude_pattern = ""
+match_any = false
+
+[redact]
+emails = true
+bearer_tokens = true
+api_keys = true
+replacement = "[REDACTED]"
+
+[retry]
+max_retries = 3
+base_backoff_ms = 100
+max_backoff_ms = 5000
+dlq_path = "/var/spool/vein/dlq"
+
+[tail]
+files = []
+checkpoint_path = "/var/lib/vein/vein.ckpt"

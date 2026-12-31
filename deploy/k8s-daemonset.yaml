@@ -1,0 +1,124 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vein-config
+  namespace: observability
+data:
+  vein.toml: |
+    [server]
+    host = "0.0.0.0"
+    port = 4318
+    max_queue_rows = 200000
+    max_body_bytes = 16777216
+    create_table = true
+
+    [clickhouse]
+    endpoint = "http://clickhouse.observability.svc.cluster.local:8123"
+    database = "default"
+    table = "otel_logs"
+
+    [batch]
+    max_rows = 50000
+    max_bytes = 33554432
+    flush_interval_ms = 1000
+    format = "rowbinary"
+    compression = "lz4"
+    schema = "clickstack"
+
+    [redact]
+    emails = true
+    bearer_tokens = true
+    api_keys = true
+    replacement = "[REDACTED]"
+
+    [retry]
+    max_retries = 3
+    base_backoff_ms = 100
+    max_backoff_ms = 5000
+    dlq_path = "/var/lib/vein/dlq"
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vein
+  namespace: observability
+  labels:
+    app: vein
+spec:
+  selector:
+    matchLabels:
+      app: vein
+  template:
+    metadata:
+      labels:
+        app: vein
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "4318"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: vein
+          image: ghcr.io/aryainguz/bloodvein:latest
+          args: ["serve", "--config", "/etc/vein/vein.toml"]
+          ports:
+            - name: otlp-http
+              containerPort: 4318
+              hostPort: 4318
+          env:
+            - name: VEIN_CLICKHOUSE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: vein-clickhouse-creds
+                  key: user
+                  optional: true
+            - name: VEIN_CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: vein-clickhouse-creds
+                  key: password
+                  optional: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 4318
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 4318
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: "1"
+              memory: 128Mi
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: config
+              mountPath: /etc/vein
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/vein
+            - name: varlog
+              mountPath: /var/log/pods
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: vein-config
+        - name: state
+          hostPath:
+            path: /var/lib/vein
+            type: DirectoryOrCreate
+        - name: varlog
+          hostPath:
+            path: /var/log/pods
+            type: Directory

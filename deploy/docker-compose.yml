@@ -1,0 +1,76 @@
+# Full local ClickStack-ready demo: ClickHouse + vein serve (+ optional HyperDX UI)
+# Usage:
+#   ./scripts/build-release.sh
+#   docker compose -f deploy/docker-compose.yml up -d
+#   # Optional HyperDX UI on http://localhost:8080:
+#   docker compose -f deploy/docker-compose.yml --profile hyperdx up -d
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:latest
+    ports:
+      - "18123:8123"
+      - "19000:9000"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - ../schema/clickstack_otel_logs.sql:/docker-entrypoint-initdb.d/01-otel-logs.sql:ro
+      - ch-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8123/ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  vein:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    ports:
+      - "4318:4318"
+    environment:
+      VEIN_CLICKHOUSE_ENDPOINT: http://clickhouse:8123
+      VEIN_CLICKHOUSE_DATABASE: default
+      VEIN_CLICKHOUSE_TABLE: otel_logs
+      VEIN_SCHEMA: clickstack
+    command:
+      - serve
+      - --listen=0.0.0.0:4318
+      - --endpoint=http://clickhouse:8123
+      - --schema=clickstack
+      - --format=rowbinary
+      - --compression=lz4
+      - --batch-rows=50000
+      - --batch-bytes=33554432
+      - --create-table
+      - --checkpoint=/state/vein.ckpt
+      - --dlq=/state/dlq
+    volumes:
+      - vein-state:/state
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    restart: unless-stopped
+
+  hyperdx:
+    image: docker.hyperdx.io/hyperdx/hyperdx-local:latest
+    profiles: ["hyperdx"]
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      CLICKHOUSE_HOST: http://clickhouse:8123
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: ""
+
+volumes:
+  ch-data:
+  vein-state:

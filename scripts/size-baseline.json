@@ -2,7 +2,7 @@
   "max_growth_pct": 10,
   "target": "x86_64-linux (BLOOD_CPU=generic, --lto=full, strip -s)",
   "binaries": {
-    "vein-generic": 2969808,
-    "vein-small": 2262944
+    "chvein-generic": 2969808,
+    "chvein-small": 2262944
   }
 }

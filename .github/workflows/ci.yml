@@ -55,20 +55,20 @@ jobs:
       - name: Build portable release binaries (BLOOD_CPU=generic)
         run: |
           mkdir -p bin
-          BLOOD_CPU=generic blood build vein.main --release --lto=full -o bin/vein-generic
-          strip -s bin/vein-generic
-          BLOOD_CPU=generic blood build vein.main --release --opt=s --lto=full -o bin/vein-small
-          strip -s bin/vein-small
-          ls -lh bin/vein-generic bin/vein-small
+          BLOOD_CPU=generic blood build chvein.main --release --lto=full -o bin/chvein-generic
+          strip -s bin/chvein-generic
+          BLOOD_CPU=generic blood build chvein.main --release --opt=s --lto=full -o bin/chvein-small
+          strip -s bin/chvein-small
+          ls -lh bin/chvein-generic bin/chvein-small
 
       - name: Enforce binary size budget (+10% guard) & report
         run: ./scripts/check-size-budget.sh ./bin
 
-      - name: Upload vein-generic artifact for Smoke & E2E
+      - name: Upload chvein-generic artifact for Smoke & E2E
         uses: actions/upload-artifact@v4
         with:
-          name: vein-generic-linux-x86_64
-          path: bin/vein-generic
+          name: chvein-generic-linux-x86_64
+          path: bin/chvein-generic
           retention-days: 3
 
   smoke-and-e2e:
@@ -95,28 +95,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download vein-generic binary
+      - name: Download chvein-generic binary
         uses: actions/download-artifact@v4
         with:
-          name: vein-generic-linux-x86_64
+          name: chvein-generic-linux-x86_64
           path: bin
 
       - name: Wait for ClickHouse & run smoke tests
         env:
-          VEIN_BIN: ./bin/vein-generic
-          VEIN_TEST_CH_URL: http://127.0.0.1:8123
+          CHVEIN_BIN: ./bin/chvein-generic
+          CHVEIN_TEST_CH_URL: http://127.0.0.1:8123
         run: |
-          chmod +x bin/vein-generic scripts/smoke.sh
+          chmod +x bin/chvein-generic scripts/smoke.sh
           for _ in $(seq 1 30); do
-            curl -fsS "${VEIN_TEST_CH_URL}/ping" && break
+            curl -fsS "${CHVEIN_TEST_CH_URL}/ping" && break
             sleep 1
           done
           ./scripts/smoke.sh
 
       - name: Run full live ClickHouse E2E suite (6/6)
         env:
-          VEIN_BIN: ./bin/vein-generic
-          VEIN_TEST_CH_URL: http://127.0.0.1:8123
+          CHVEIN_BIN: ./bin/chvein-generic
+          CHVEIN_TEST_CH_URL: http://127.0.0.1:8123
         run: python3 bench/e2e_live_clickhouse.py
 
   site-check:

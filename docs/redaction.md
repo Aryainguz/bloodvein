@@ -31,6 +31,8 @@ What is checked is the same for OTLP, files and pipes:
 
 "By key name" means that the attribute `db.password` is masked whatever its value looks like.
 
+OTLP values can be nested. Keys are checked at every depth, so in an attribute `request` with the value `{"user": {"password": "x", "id": 7}}` only the password is masked. A list or map directly under a secret name is masked as a whole. Counts stay readable: a number under a plural name, such as `input_tokens: 12`, is kept.
+
 ## Turn it off, or change it
 
 | You want | Do this |

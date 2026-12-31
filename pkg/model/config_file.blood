@@ -14,6 +14,16 @@ pub struct ServeConfig {
     pub policy: RedactPolicy,
     pub batch: BatchConfig,
     pub retry: RetryConfig,
+    // Shared secret that POST /v1/logs must present. Empty turns the check off.
+    pub auth_token: str = "",
+}
+
+// `ship` and the other one-shot commands: same settings, but smaller JSON batches and one worker.
+pub fn default_ship_config() -> ServeConfig {
+    let cfg = default_serve_config()
+    cfg.batch = default_batch_config()
+    cfg.workers = 1
+    cfg
 }
 
 pub fn default_serve_config() -> ServeConfig {
@@ -25,7 +35,7 @@ pub fn default_serve_config() -> ServeConfig {
     b.max_bytes = 33554432
     b.flush_interval_ms = 1000
     ServeConfig {
-        host: "0.0.0.0",
+        host: "127.0.0.1",
         port: 4318,
         max_queue_rows: 1000000,
         max_body_bytes: 16777216,
@@ -41,16 +51,20 @@ pub fn default_serve_config() -> ServeConfig {
     }
 }
 
+// Cut a trailing comment. A '#' inside a quoted string is text.
 priv fn strip_toml_comment(line: str) -> str {
-    let b = std.bytes.of_str(line)
-    let v = b.view_of()
-    let in_quotes = false
+    let v: [u8] = line
+    let quote: u8 = 0
     let i: u64 = 0
     while i < v.len() {
         let c = v[i]
-        if c == 34 && (i == 0 || v[i - 1] != 92) {
-            in_quotes = !in_quotes
-        } else if c == 35 && !in_quotes {
+        if quote == '"' && c == '\\' {
+            i += 1
+        } else if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '#' {
             return line[0..i].trim().clone()
         }
         i += 1
@@ -58,15 +72,50 @@ priv fn strip_toml_comment(line: str) -> str {
     line.trim().clone()
 }
 
-priv fn unquote_toml_str(raw: str) -> str fails { ConfigError } {
-    let s = raw.trim()
-    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
-        return s[1..s.len() - 1].clone()
+// Decode the quoted string that starts at `at` and move `at` past it. Messages never repeat the
+// value: it may be a password.
+priv fn scan_toml_str(field: str, v: [u8], mut at: u64) -> str fails { ConfigError } {
+    if at >= v.len() || (v[at] != '"' && v[at] != '\'') {
+        fail ConfigError.InvalidValue { field: field.clone(), detail: "expected a quoted string" }
     }
-    if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") {
-        return s[1..s.len() - 1].clone()
+    let quote = v[at]
+    let out = std.bytes.Bytes.new()
+    at += 1
+    while at < v.len() && v[at] != quote {
+        let c = v[at]
+        if quote == '"' && c == '\\' {
+            at += 1
+            c = match (if at < v.len() { v[at] } else { 0 }) {
+                '"' => '"',
+                '\\' => '\\',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                _ => fail ConfigError.InvalidValue {
+                    field: field.clone(),
+                    detail: "unsupported escape in a double-quoted string (use 'single quotes' for regexes and other raw text)",
+                },
+            }
+        }
+        out.push_byte(c)
+        at += 1
     }
-    fail ConfigError.InvalidValue { field: "toml.string", detail: "expected quoted string, got '$s'" }
+    if at >= v.len() {
+        fail ConfigError.InvalidValue { field: field.clone(), detail: "missing closing quote" }
+    }
+    at += 1
+    std.bytes.Bytes.into_str(move out) catch {
+        std.Malformed { .. } => fail ConfigError.InvalidValue { field: field.clone(), detail: "not valid UTF-8" },
+    }
+}
+
+priv fn parse_toml_str(field: str, raw: str) -> str fails { ConfigError } {
+    let at: u64 = 0
+    let s = scan_toml_str(field, raw, mut at)?
+    if at < raw.len() {
+        fail ConfigError.InvalidValue { field: field.clone(), detail: "unexpected text after the closing quote" }
+    }
+    s
 }
 
 priv fn parse_toml_bool(field: str, raw: str) -> bool fails { ConfigError } {
@@ -94,21 +143,27 @@ priv fn parse_toml_i64(field: str, raw: str) -> i64 fails { ConfigError } {
     }
 }
 
-priv fn parse_toml_str_array(raw: str) -> Vec<str> fails { ConfigError } {
-    let s = raw.trim()
-    if !s.starts_with("[") || !s.ends_with("]") {
-        fail ConfigError.InvalidValue { field: "tail.files", detail: "expected string array [...]" }
+priv fn parse_toml_str_array(field: str, raw: str) -> Vec<str> fails { ConfigError } {
+    let v: [u8] = raw
+    if v.len() < 2 || v[0] != '[' || v[v.len() - 1] != ']' {
+        fail ConfigError.InvalidValue { field: field.clone(), detail: "expected an array of strings on one line: [\"a\", \"b\"]" }
     }
-    let inner = s[1..s.len() - 1].trim()
+    let end = v.len() - 1
     let out: Vec<str> = []
-    if inner.len() == 0 {
-        return out
-    }
-    let parts = inner.split(",")
-    for p in parts {
-        let item = p.trim()
-        if item.len() > 0 {
-            out.push(unquote_toml_str(item)?)
+    let at: u64 = 1
+    let need_comma = false
+    while at < end {
+        let c = v[at]
+        if c == ' ' || c == '\t' {
+            at += 1
+        } else if c == ',' && need_comma {
+            need_comma = false
+            at += 1
+        } else if need_comma {
+            fail ConfigError.InvalidValue { field: field.clone(), detail: "expected ',' between array items" }
+        } else {
+            out.push(scan_toml_str(field, v[0..end], mut at)?)
+            need_comma = true
         }
     }
     out
@@ -127,16 +182,24 @@ priv fn validate_toml_section(section: str) fails { ConfigError } {
 
 pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
     let cfg = default_serve_config()
+    apply_toml(mut cfg, text)?
+    cfg
+}
+
+// Overlay the keys present in `text` on `cfg`.
+pub fn apply_toml(mut cfg: ServeConfig, text: str) fails { ConfigError } {
     let section = ""
     let lines = text.lines()
+    let line_no: u64 = 0
     for raw_line in lines {
+        line_no += 1
         let line = strip_toml_comment(raw_line)
         if line.len() == 0 {
             continue
         }
         if line.starts_with("[") {
             if !line.ends_with("]") {
-                fail ConfigError.InvalidValue { field: "toml", detail: "invalid TOML section header '$line': missing closing ']'" }
+                fail ConfigError.InvalidValue { field: "toml", detail: "invalid TOML on line $line_no: section header is missing its closing ']'" }
             }
             section = line[1..line.len() - 1].trim().clone()
             if section.len() == 0 {
@@ -148,14 +211,14 @@ pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
         let eq = line.find("=") catch {
             std.NotFound { .. } => fail ConfigError.InvalidValue {
                 field: "toml",
-                detail: "invalid TOML: expected a section header or key = value, got '$line'",
+                detail: "invalid TOML on line $line_no: expected a section header or key = value",
             }
         }
         let key = line[0..eq].trim()
         let val = line[eq + 1..line.len()].trim()
 
         if section == "server" {
-            if key == "host" { cfg.host = unquote_toml_str(val)? }
+            if key == "host" { cfg.host = parse_toml_str("server.host", val)? }
             else if key == "port" {
                 let p = parse_toml_u64("server.port", val)?
                 if p == 0 || p > 65535 {
@@ -166,57 +229,60 @@ pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
             else if key == "max_queue_rows" { cfg.max_queue_rows = parse_toml_u64("server.max_queue_rows", val)? }
             else if key == "max_body_bytes" { cfg.max_body_bytes = parse_toml_u64("server.max_body_bytes", val)? }
             else if key == "workers" { cfg.workers = parse_toml_u64("server.workers", val)? }
+            else if key == "auth_token" { cfg.auth_token = parse_toml_str("server.auth_token", val)? }
             else if key == "create_table" { cfg.create_table = parse_toml_bool("server.create_table", val)? }
             else { fail ConfigError.InvalidValue { field: "server.$key", detail: "unknown key" } }
         } else if section == "clickhouse" {
-            if key == "endpoint" { cfg.ch.endpoint = unquote_toml_str(val)? }
-            else if key == "database" { cfg.ch.database = unquote_toml_str(val)? }
-            else if key == "table" { cfg.ch.table = unquote_toml_str(val)? }
-            else if key == "user" { cfg.ch.user = unquote_toml_str(val)? }
-            else if key == "password" { cfg.ch.password = unquote_toml_str(val)? }
+            if key == "endpoint" { cfg.ch.endpoint = parse_toml_str("clickhouse.endpoint", val)? }
+            else if key == "database" { cfg.ch.database = parse_toml_str("clickhouse.database", val)? }
+            else if key == "table" { cfg.ch.table = parse_toml_str("clickhouse.table", val)? }
+            else if key == "user" { cfg.ch.user = parse_toml_str("clickhouse.user", val)? }
+            else if key == "password" { cfg.ch.password = parse_toml_str("clickhouse.password", val)? }
             else if key == "timeout_ms" { cfg.ch.timeout_ms = parse_toml_u64("clickhouse.timeout_ms", val)? }
             else { fail ConfigError.InvalidValue { field: "clickhouse.$key", detail: "unknown key" } }
         } else if section == "batch" {
             if key == "max_rows" { cfg.batch.max_rows = parse_toml_u64("batch.max_rows", val)? }
             else if key == "max_bytes" { cfg.batch.max_bytes = parse_toml_u64("batch.max_bytes", val)? }
             else if key == "flush_interval_ms" { cfg.batch.flush_interval_ms = parse_toml_u64("batch.flush_interval_ms", val)? }
-            else if key == "gzip_level" { cfg.batch.gzip_level = parse_toml_u64("batch.gzip_level", val)?.to_u8() }
+            else if key == "gzip_level" { cfg.batch.gzip_level = parse_gzip_level(val)? }
             else if key == "format" {
-                cfg.batch.format = parse_wire_format_strict(unquote_toml_str(val)?)?
+                cfg.batch.format = parse_wire_format_strict(parse_toml_str("batch.format", val)?)?
             }
             else if key == "compression" {
-                cfg.batch.compression = parse_compression_strict(unquote_toml_str(val)?)?
+                cfg.batch.compression = parse_compression_strict(parse_toml_str("batch.compression", val)?)?
             }
             else if key == "schema" {
-                cfg.batch.schema = parse_schema_mode_strict(unquote_toml_str(val)?)?
+                cfg.batch.schema = parse_schema_mode_strict(parse_toml_str("batch.schema", val)?)?
             }
             else { fail ConfigError.InvalidValue { field: "batch.$key", detail: "unknown key" } }
         } else if section == "filter" {
             if key == "min_status" { cfg.filter.min_status = parse_toml_i64("filter.min_status", val)? }
             else if key == "min_latency_ms" { cfg.filter.min_latency_ms = parse_toml_i64("filter.min_latency_ms", val)? }
             else if key == "min_severity" {
-                let s = unquote_toml_str(val)?
+                let s = parse_toml_str("filter.min_severity", val)?
                 cfg.filter.min_severity = severity_number(parse_severity_strict(s)?)
             }
-            else if key == "include_pattern" { cfg.filter.include_pattern = unquote_toml_str(val)? }
-            else if key == "exclude_pattern" { cfg.filter.exclude_pattern = unquote_toml_str(val)? }
+            else if key == "include_pattern" { cfg.filter.include_pattern = parse_toml_str("filter.include_pattern", val)? }
+            else if key == "exclude_pattern" { cfg.filter.exclude_pattern = parse_toml_str("filter.exclude_pattern", val)? }
             else if key == "match_any" { cfg.filter.match_any = parse_toml_bool("filter.match_any", val)? }
             else { fail ConfigError.InvalidValue { field: "filter.$key", detail: "unknown key" } }
         } else if section == "redact" {
             if key == "emails" { cfg.policy.redact_emails = parse_toml_bool("redact.emails", val)? }
             else if key == "bearer_tokens" { cfg.policy.redact_bearer_tokens = parse_toml_bool("redact.bearer_tokens", val)? }
             else if key == "api_keys" { cfg.policy.redact_api_keys = parse_toml_bool("redact.api_keys", val)? }
-            else if key == "replacement" { cfg.policy.replacement = unquote_toml_str(val)? }
+            else if key == "replacement" { cfg.policy.replacement = parse_toml_str("redact.replacement", val)? }
+            else if key == "extra_keys" { cfg.policy.extra_keys = parse_toml_str_array("redact.extra_keys", val)? }
+            else if key == "allow_keys" { cfg.policy.allow_keys = parse_toml_str_array("redact.allow_keys", val)? }
             else { fail ConfigError.InvalidValue { field: "redact.$key", detail: "unknown key" } }
         } else if section == "retry" {
             if key == "max_retries" { cfg.retry.max_retries = parse_toml_u64("retry.max_retries", val)? }
             else if key == "base_backoff_ms" { cfg.retry.base_backoff_ms = parse_toml_u64("retry.base_backoff_ms", val)? }
             else if key == "max_backoff_ms" { cfg.retry.max_backoff_ms = parse_toml_u64("retry.max_backoff_ms", val)? }
-            else if key == "dlq_path" { cfg.retry.dlq_path = unquote_toml_str(val)? }
+            else if key == "dlq_path" { cfg.retry.dlq_path = parse_toml_str("retry.dlq_path", val)? }
             else { fail ConfigError.InvalidValue { field: "retry.$key", detail: "unknown key" } }
         } else if section == "tail" {
-            if key == "files" { cfg.tail_files = parse_toml_str_array(val)? }
-            else if key == "checkpoint_path" { cfg.checkpoint_path = unquote_toml_str(val)? }
+            if key == "files" { cfg.tail_files = parse_toml_str_array("tail.files", val)? }
+            else if key == "checkpoint_path" { cfg.checkpoint_path = parse_toml_str("tail.checkpoint_path", val)? }
             else { fail ConfigError.InvalidValue { field: "tail.$key", detail: "unknown key" } }
         } else {
             fail ConfigError.InvalidValue {
@@ -225,30 +291,6 @@ pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
             }
         }
     }
-    cfg
-}
-
-priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
-    match std.sys.Env.var(name) {
-        .Some(v) => if v.len() > 0 { .Some(v) } else { .None },
-        .None => .None,
-    }
-}
-
-pub fn apply_env_overrides(mut cfg: ServeConfig) needs { std.sys.Env } {
-    if env_non_empty("CHVEIN_CLICKHOUSE_ENDPOINT") is .Some(v) { cfg.ch.endpoint = v }
-    if env_non_empty("CHVEIN_CLICKHOUSE_DATABASE") is .Some(v) { cfg.ch.database = v }
-    if env_non_empty("CHVEIN_CLICKHOUSE_TABLE") is .Some(v) { cfg.ch.table = v }
-    if env_non_empty("CHVEIN_CLICKHOUSE_USER") is .Some(v) { cfg.ch.user = v }
-    if env_non_empty("CHVEIN_CLICKHOUSE_PASSWORD") is .Some(v) { cfg.ch.password = v }
-    if env_non_empty("CHVEIN_LISTEN_HOST") is .Some(v) { cfg.host = v }
-    if env_non_empty("CHVEIN_LISTEN_PORT") is .Some(v) {
-        let p = std.num.parse_u64(v) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
-        if p > 0 && p <= 65535 { cfg.port = p.to_u16() }
-    }
-    if env_non_empty("CHVEIN_SCHEMA") is .Some(v) { cfg.batch.schema = parse_schema_mode(v) }
-    if env_non_empty("CHVEIN_DLQ_PATH") is .Some(v) { cfg.retry.dlq_path = v }
-    if env_non_empty("CHVEIN_CHECKPOINT_PATH") is .Some(v) { cfg.checkpoint_path = v }
 }
 
 pub fn validate_serve_config(cfg: ServeConfig) fails { ConfigError } {
@@ -261,6 +303,8 @@ pub fn validate_serve_config(cfg: ServeConfig) fails { ConfigError } {
     if cfg.max_body_bytes == 0 || cfg.max_body_bytes > 67108864 {
         fail ConfigError.InvalidValue { field: "server.max_body_bytes", detail: "must be 1..67108864" }
     }
+    validate_auth_token(cfg.auth_token)?
+    validate_redact_policy(cfg.policy)?
     validate_clickhouse_config(cfg.ch)?
     validate_batch_config(cfg.batch)?
     validate_retry_config(cfg.retry)?

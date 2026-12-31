@@ -86,73 +86,425 @@ priv fn build_sample_otlp_proto() -> Vec<u8> {
     std.bytes.Bytes.into_vec(move req)
 }
 
-test "OTLP protobuf decodes full ResourceLogs, hex trace/span IDs, unknown fields, and redacts PII" {
-    let payload = build_sample_otlp_proto()
-    let filter = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
-    let stats = chvein.model.empty_stats()
-    let rows = decode_otlp_protobuf(payload.view_of(), filter, chvein.model.default_redact_policy(), mut stats)?
-    assert rows.len() == 1
-    assert rows[0].Timestamp == 1767150000123456789
-    assert rows[0].ServiceName == "payments-api"
-    assert rows[0].SeverityText == "ERROR"
-    assert rows[0].SeverityNumber == 17
-    assert rows[0].TraceFlags == 1
-    assert rows[0].TraceId == "0102030405060708090a0b0c0d0e0f10"
-    assert rows[0].SpanId == "abcdef0102030405"
-    assert rows[0].ScopeName == "checkout-lib"
-    assert rows[0].ScopeVersion == "1.2.3"
-    assert rows[0].EventName == "payment.failed"
-    assert !rows[0].Body.contains("alice@example.com")
-    assert rows[0].Body.contains("[REDACTED]")
-    assert rows[0].LogAttributes.len() == 2
-    assert rows[0].LogAttributes[1].value == "[REDACTED]"
+// Encode a payload with the default filter and policy at a fixed ingest time of 42 ns.
+priv fn encode_test_rows(
+    payload: [u8],
+    is_protobuf: bool,
+    format: chvein.model.WireFormat,
+    schema: chvein.model.SchemaMode,
+) -> Vec<u8> fails { OtlpError } {
+    let filter = chvein.pipe.compile_filter_or_default(chvein.model.default_filter_config())
+    encode_otlp(
+        payload, is_protobuf, 42, MAX_OTLP_PAYLOAD_BYTES, filter,
+        chvein.model.default_redact_policy(), format, schema,
+    )?.encoded
 }
 
-test "OTLP protobuf transparently decompresses gzipped request bodies" {
+priv fn json_rows(payload: [u8], is_protobuf: bool) -> str fails { OtlpError } {
+    let rows = encode_test_rows(payload, is_protobuf, chvein.model.WireFormat.JsonEachRow, chvein.model.SchemaMode.ClickStack)?
+    std.text.from_utf8_lossy(rows)
+}
+
+priv fn json_request(record: str) -> str {
+    "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[$record]}]}]}"
+}
+
+// The JSON row for one JSON log record without resource or scope.
+priv fn json_record_row(record: str) -> str fails { OtlpError } {
+    json_rows(json_request(record), false)?
+}
+
+priv fn pb_request(record: [u8]) -> Vec<u8> {
+    let sl = std.bytes.Bytes.new()
+    pb_len_field(mut sl, 2, record)
+    let rl = std.bytes.Bytes.new()
+    pb_len_field(mut rl, 2, sl.view_of())
+    let req = std.bytes.Bytes.new()
+    pb_len_field(mut req, 1, rl.view_of())
+    std.bytes.Bytes.into_vec(move req)
+}
+
+priv fn pb_kv(key: str, value: [u8]) -> Vec<u8> {
+    let kv = std.bytes.Bytes.new()
+    pb_str_field(mut kv, 1, key)
+    pb_len_field(mut kv, 2, value)
+    std.bytes.Bytes.into_vec(move kv)
+}
+
+priv fn pb_double(x: f64) -> Vec<u8> {
+    let v = std.bytes.Bytes.new()
+    pb_varint(mut v, (4 << 3) | 1)
+    v.push_u64_le(x.to_bits())
+    std.bytes.Bytes.into_vec(move v)
+}
+
+priv fn pb_int(x: i64) -> Vec<u8> {
+    let v = std.bytes.Bytes.new()
+    pb_varint(mut v, 3 << 3)
+    pb_varint(mut v, x.to_u64())
+    std.bytes.Bytes.into_vec(move v)
+}
+
+priv fn pb_bool(x: bool) -> Vec<u8> {
+    if x { [16, 1] } else { [16, 0] }
+}
+
+priv fn pb_text(s: str) -> Vec<u8> {
+    let v = std.bytes.Bytes.new()
+    pb_str_field(mut v, 1, s)
+    std.bytes.Bytes.into_vec(move v)
+}
+
+// ArrayValue (field 5) or KeyValueList (field 6) holding already encoded items.
+priv fn pb_list(field: u64, items: Vec<Vec<u8>>) -> Vec<u8> {
+    let list = std.bytes.Bytes.new()
+    for item in items {
+        pb_len_field(mut list, 1, item.view_of())
+    }
+    let v = std.bytes.Bytes.new()
+    pb_len_field(mut v, field, list.view_of())
+    std.bytes.Bytes.into_vec(move v)
+}
+
+test "OTLP protobuf decodes full ResourceLogs, hex trace/span IDs, unknown fields, and redacts PII" {
+    let payload = build_sample_otlp_proto()
+    let want = "{\"Timestamp\":\"1767150000.123456789\",\"TraceId\":\"0102030405060708090a0b0c0d0e0f10\",\"SpanId\":\"abcdef0102030405\",\"TraceFlags\":1,\"SeverityText\":\"ERROR\",\"SeverityNumber\":17,\"ServiceName\":\"payments-api\",\"Body\":\"payment failed for [REDACTED]\",\"ResourceSchemaUrl\":\"\",\"ResourceAttributes\":{\"service.name\":\"payments-api\"},\"ScopeSchemaUrl\":\"https://opentelemetry.io/schemas/1.24.0\",\"ScopeName\":\"checkout-lib\",\"ScopeVersion\":\"1.2.3\",\"ScopeAttributes\":{},\"LogAttributes\":{\"http.response.status_code\":\"502\",\"user_email\":\"[REDACTED]\"},\"EventName\":\"payment.failed\"}\n"
+    assert json_rows(payload.view_of(), true)? == want
+}
+
+test "OTLP request inflates gzip bodies, up to and including the body limit" {
     let raw = build_sample_otlp_proto()
     let gz = std.compress.gzip.compress_level(raw.view_of(), 6)
-    let filter = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
-    let stats = chvein.model.empty_stats()
-    let rows = decode_otlp_protobuf(gz.view_of(), filter, chvein.model.default_redact_policy(), mut stats)?
-    assert rows.len() == 1
-    assert rows[0].ServiceName == "payments-api"
+    assert decompress_gzip_bounded(gz.view_of(), MAX_OTLP_PAYLOAD_BYTES)? == raw
+    assert decompress_gzip_bounded(gz.view_of(), raw.len())? == raw
+    assert (try decompress_gzip_bounded(gz.view_of(), raw.len() - 1)).is_err()
 }
 
 test "OTLP protobuf rejects truncated, varint-overflow, invalid-wire-type, and empty payloads" {
-    let filter = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
-    let policy = chvein.model.default_redact_policy()
-
-    // 1. Empty payload
-    let s1 = chvein.model.empty_stats()
     let empty: Vec<u8> = []
-    let r1 = try { decode_otlp_protobuf(empty.view_of(), filter, policy, mut s1)? }
-    assert r1.is_err()
-
-    // 2. Truncated length-delimited field (claims 500 bytes, only 3 follow)
-    let s2 = chvein.model.empty_stats()
+    assert (try json_rows(empty.view_of(), true)).is_err()
+    // Length-delimited field claims 500 bytes, only 3 follow.
     let trunc: Vec<u8> = [10, 244, 3, 1, 2, 3]
-    let r2 = try { decode_otlp_protobuf(trunc.view_of(), filter, policy, mut s2)? }
-    assert r2.is_err()
-
-    // 3. Varint overflow (>10 continuation bytes)
-    let s3 = chvein.model.empty_stats()
+    assert (try json_rows(trunc.view_of(), true)).is_err()
+    // Varint with more than 10 continuation bytes.
     let ovf: Vec<u8> = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1]
-    let r3 = try { decode_otlp_protobuf(ovf.view_of(), filter, policy, mut s3)? }
-    assert r3.is_err()
-
-    // 4. Invalid wire type 3 (deprecated group start)
-    let s4 = chvein.model.empty_stats()
+    assert (try json_rows(ovf.view_of(), true)).is_err()
+    // Length of u64::MAX must not wrap the cursor.
+    let huge: Vec<u8> = [10, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]
+    assert (try json_rows(huge.view_of(), true)).is_err()
+    // Wire type 3 (deprecated group start).
     let bad_wt: Vec<u8> = [11, 0]
-    let r4 = try { decode_otlp_protobuf(bad_wt.view_of(), filter, policy, mut s4)? }
-    assert r4.is_err()
-
-    // 5. Truncated prefix of valid protobuf at every cut point fails safely without panicking
+    assert (try json_rows(bad_wt.view_of(), true)).is_err()
+    // Every truncated prefix of a valid request fails without trapping.
     let valid = build_sample_otlp_proto()
     let cut: u64 = 1
     while cut < valid.len() {
-        let sc = chvein.model.empty_stats()
-        let rc = try { decode_otlp_protobuf(valid.view_of()[0..cut], filter, policy, mut sc)? }
-        assert rc.is_err()
-        cut += 7
+        assert (try json_rows(valid.view_of()[0..cut], true)).is_err()
+        cut += 1
     }
+}
+
+// The same request in both encodings: every record field, every AnyValue type, nesting.
+priv fn full_request_proto() -> Vec<u8> {
+    let nested = pb_list(6, [
+        pb_kv("event", pb_text("login \"x\"\n")),
+        pb_kv("password", pb_int(1234)),
+        pb_kv("ok", pb_bool(true)),
+        pb_kv("ratio", pb_double(0.5)),
+        pb_kv("none", []),
+        pb_kv("list", pb_list(5, [pb_text("bob@example.com"), pb_int(-7), pb_double(1e300), pb_list(5, [])])),
+    ])
+    let bytes_av: Vec<u8> = [58, 3, 1, 2, 255]
+    let lr = std.bytes.Bytes.new()
+    pb_varint(mut lr, (11 << 3) | 1)
+    lr.push_u64_le(1767150000000000007)
+    pb_str_field(mut lr, 3, "WARN2")
+    pb_len_field(mut lr, 5, nested.view_of())
+    pb_len_field(mut lr, 6, pb_kv("dur", pb_double(1.5)).view_of())
+    pb_len_field(mut lr, 6, pb_kv("http.status_code", pb_int(503)).view_of())
+    pb_len_field(mut lr, 6, pb_kv("latency_ms", pb_double(12.75)).view_of())
+    pb_len_field(mut lr, 6, pb_kv("url.path", pb_text("/pay")).view_of())
+    pb_len_field(mut lr, 6, pb_kv("raw", bytes_av.view_of()).view_of())
+    pb_len_field(mut lr, 6, pb_kv("tags", pb_list(5, [pb_text("a"), pb_text("b")])).view_of())
+    pb_len_field(mut lr, 6, pb_kv("empty", []).view_of())
+    pb_varint(mut lr, (8 << 3) | 5)
+    lr.push_u32_le(769)
+    let tid: Vec<u8> = [171, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    pb_len_field(mut lr, 9, tid.view_of())
+    let zero_span: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    pb_len_field(mut lr, 10, zero_span.view_of())
+    pb_str_field(mut lr, 12, "user.login")
+
+    let sc = std.bytes.Bytes.new()
+    pb_str_field(mut sc, 1, "lib")
+    pb_str_field(mut sc, 2, "1.0")
+    pb_len_field(mut sc, 3, pb_kv("sk", pb_text("sv")).view_of())
+    // Records first: scope and schema URL still apply to them.
+    let sl = std.bytes.Bytes.new()
+    pb_len_field(mut sl, 2, lr.view_of())
+    pb_len_field(mut sl, 1, sc.view_of())
+    pb_str_field(mut sl, 3, "http://scope")
+    let res = std.bytes.Bytes.new()
+    pb_len_field(mut res, 1, pb_kv("service.name", pb_text("api")).view_of())
+    pb_len_field(mut res, 1, pb_kv("pid", pb_int(9)).view_of())
+    let rl = std.bytes.Bytes.new()
+    pb_len_field(mut rl, 2, sl.view_of())
+    pb_len_field(mut rl, 1, res.view_of())
+    pb_str_field(mut rl, 3, "http://res")
+    let req = std.bytes.Bytes.new()
+    pb_len_field(mut req, 1, rl.view_of())
+    std.bytes.Bytes.into_vec(move req)
+}
+
+const FULL_REQUEST_JSON: str = r#"{"futureField":{"a":[1]},"resourceLogs":[{
+ "scopeLogs":[{"logRecords":[{
+   "observedTimeUnixNano":1767150000000000007,"severityText":"WARN2","severityNumber":null,
+   "body":{"kvlistValue":{"values":[
+     {"key":"event","value":{"stringValue":"login \"x\"\n"}},
+     {"value":{"intValue":"1234"},"key":"password"},
+     {"key":"ok","value":{"boolValue":true}},
+     {"key":"ratio","value":{"doubleValue":0.5}},
+     {"key":"none"},
+     {"key":"list","value":{"arrayValue":{"values":[
+        {"stringValue":"bob@example.com"},{"intValue":-7},{"doubleValue":1e300},{"arrayValue":{}}]}}}]}},
+   "attributes":[
+     {"key":"dur","value":{"doubleValue":1.5}},
+     {"key":"http.status_code","value":{"intValue":"503"}},
+     {"key":"latency_ms","value":{"doubleValue":"12.75"}},
+     {"key":"url.path","value":{"stringValue":"/pay"}},
+     {"key":"raw","value":{"bytesValue":"AQL/"}},
+     {"key":"tags","value":{"arrayValue":{"values":[{"stringValue":"a"},{"stringValue":"b"}]}}},
+     {"key":"empty","value":{}}],
+   "droppedAttributesCount":0,"flags":769,"traceId":"AB02030405060708090a0b0c0d0e0f10","spanId":"0000000000000000",
+   "eventName":"user.login"}],
+  "scope":{"name":"lib","version":"1.0","attributes":[{"key":"sk","value":{"stringValue":"sv"}}]},
+  "schemaUrl":"http://scope"}],
+ "resource":{"attributes":[{"key":"service.name","value":{"stringValue":"api"}},{"key":"pid","value":{"intValue":"9"}}]},
+ "schemaUrl":"http://res"}]}"#
+
+test "OTLP JSON and protobuf give identical rows in every format and schema" {
+    let proto = full_request_proto()
+    let want = r#"{"Timestamp":"1767150000.000000007","TraceId":"ab02030405060708090a0b0c0d0e0f10","SpanId":"","TraceFlags":1,"SeverityText":"WARN2","SeverityNumber":14,"ServiceName":"api","Body":"{\"event\":\"login \\\"x\\\"\\n\",\"password\":\"[REDACTED]\",\"ok\":true,\"ratio\":0.5,\"none\":null,\"list\":[\"[REDACTED]\",-7,1e+300,[]]}","ResourceSchemaUrl":"http://res","ResourceAttributes":{"service.name":"api","pid":"9"},"ScopeSchemaUrl":"http://scope","ScopeName":"lib","ScopeVersion":"1.0","ScopeAttributes":{"sk":"sv"},"LogAttributes":{"dur":"1.5","http.status_code":"503","latency_ms":"12.75","url.path":"/pay","raw":"AQL/","tags":"[\"a\",\"b\"]","empty":""},"EventName":"user.login"}"#
+    assert json_rows(proto.view_of(), true)?.trim() == want
+    assert json_rows(FULL_REQUEST_JSON, false)?.trim() == want
+
+    for format in [chvein.model.WireFormat.JsonEachRow, chvein.model.WireFormat.RowBinary] {
+        for schema in [chvein.model.SchemaMode.ClickStack, chvein.model.SchemaMode.Compact] {
+            let a = encode_test_rows(proto.view_of(), true, format, schema)?
+            let b = encode_test_rows(FULL_REQUEST_JSON, false, format, schema)?
+            assert a.len() > 100
+            assert a == b
+        }
+    }
+    let compact = std.text.from_utf8_lossy(encode_test_rows(proto.view_of(), true, chvein.model.WireFormat.JsonEachRow, chvein.model.SchemaMode.Compact)?)
+    assert compact.contains("\"StatusCode\":503,\"LatencyMs\":12,\"Path\":\"/pay\"")
+    assert compact.contains("\\\"tags\\\":")
+}
+
+test "OTLP JSON rows do not depend on key order and scopes do not leak into each other" {
+    let scope1 = "\"scope\":{\"name\":\"s1\",\"attributes\":[{\"key\":\"a\",\"value\":{\"intValue\":1}}]}"
+    let recs = "\"logRecords\":[{\"body\":{\"stringValue\":\"m1\"}},{\"body\":{\"stringValue\":\"m2\"}}]"
+    let url = "\"schemaUrl\":\"u\""
+    let res = "\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"svc\"}}]}"
+    let bare = "{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"m3\"}}]}]}"
+    let first = "{\"resourceLogs\":[{$res,$url,\"scopeLogs\":[{$scope1,$url,$recs},{$recs}]},$bare]}"
+    let last = "{\"resourceLogs\":[{\"scopeLogs\":[{$recs,$url,$scope1},{$recs}],$url,$res},$bare]}"
+    let mixed = "{\"resourceLogs\":[{$res,\"scopeLogs\":[{$scope1,$recs,$url},{$recs}],$url},$bare]}"
+    let want = json_rows(first, false)?
+    assert want.lines().len() == 5
+    assert want.lines()[0].contains("\"ServiceName\":\"svc\",\"Body\":\"m1\",\"ResourceSchemaUrl\":\"u\",\"ResourceAttributes\":{\"service.name\":\"svc\"},\"ScopeSchemaUrl\":\"u\",\"ScopeName\":\"s1\",\"ScopeVersion\":\"\",\"ScopeAttributes\":{\"a\":\"1\"}")
+    assert want.lines()[3].contains("\"ScopeSchemaUrl\":\"\",\"ScopeName\":\"\",\"ScopeVersion\":\"\",\"ScopeAttributes\":{}")
+    assert want.lines()[4].contains("\"ServiceName\":\"unknown-service\",\"Body\":\"m3\",\"ResourceSchemaUrl\":\"\",\"ResourceAttributes\":{}")
+    assert json_rows(last, false)? == want
+    assert json_rows(mixed, false)? == want
+}
+
+test "OTLP timestamps never trap: event, else observed, else ingest time" {
+    // Taken as nanoseconds even when they look like seconds or a calendar number.
+    for t in ["9300000000", "50000000000", "9300000000000", "20261231131500", "9300000000000000", "9223372036854775807"] {
+        let n = std.num.parse_i64(t)?
+        let lr = std.bytes.Bytes.new()
+        pb_varint(mut lr, (1 << 3) | 1)
+        lr.push_u64_le(n.to_u64())
+        let row = json_rows(pb_request(lr.view_of()).view_of(), true)?
+        let digits = std.text.repeat("0", 19 - t.len())
+        digits.push(t)
+        assert row.contains("\"Timestamp\":\"${digits[0..10]}.${digits[10..19]}\"")
+        assert json_record_row("{\"timeUnixNano\":\"$t\"}")? == row
+        assert json_record_row("{\"timeUnixNano\":$t}")? == row
+    }
+    // Unset or past i64: observed time, then the ingest time (42).
+    for t in [0u64, 9223372036854775808, std.u64.MAX] {
+        let lr = std.bytes.Bytes.new()
+        pb_varint(mut lr, (1 << 3) | 1)
+        lr.push_u64_le(t)
+        let row = json_rows(pb_request(lr.view_of()).view_of(), true)?
+        assert row.contains("\"Timestamp\":\"0000000000.000000042\"")
+        assert json_record_row("{\"timeUnixNano\":\"$t\"}")? == row
+        assert json_record_row("{\"timeUnixNano\":$t,\"observedTimeUnixNano\":\"7\"}")?.contains("\"0000000000.000000007\"")
+    }
+    for t in ["-1", "\"-1\"", "\"soon\"", "1e400", "99999999999999999999999", "null"] {
+        assert json_record_row("{\"timeUnixNano\":$t}")?.contains("\"0000000000.000000042\"")
+    }
+}
+
+test "OTLP severity fills in whichever of number and text is missing" {
+    assert json_record_row("{\"severityText\":\"error\"}")?.contains("\"SeverityText\":\"error\",\"SeverityNumber\":17")
+    assert json_record_row("{\"severityText\":\"Fatal3\",\"severityNumber\":0}")?.contains("\"SeverityText\":\"Fatal3\",\"SeverityNumber\":23")
+    assert json_record_row("{\"severityNumber\":18}")?.contains("\"SeverityText\":\"ERROR\",\"SeverityNumber\":18")
+    assert json_record_row("{\"severityNumber\":\"SEVERITY_NUMBER_WARN\"}")?.contains("\"SeverityText\":\"WARN\",\"SeverityNumber\":13")
+    assert json_record_row("{}")?.contains("\"SeverityText\":\"INFO\",\"SeverityNumber\":9")
+    assert json_record_row("{\"severityNumber\":300,\"severityText\":\"warn\"}")?.contains("\"SeverityNumber\":13")
+
+    // A negative enum arrives as a ten-byte varint.
+    let lr = std.bytes.Bytes.new()
+    pb_varint(mut lr, 2 << 3)
+    pb_varint(mut lr, std.u64.MAX)
+    pb_str_field(mut lr, 3, "ERROR")
+    assert json_rows(pb_request(lr.view_of()).view_of(), true)?.contains("\"SeverityNumber\":17")
+
+    // --min-severity sees the derived number.
+    let fcfg = chvein.model.default_filter_config()
+    fcfg.min_severity = 17
+    let filter = chvein.pipe.compile_filter(fcfg)?
+    let req = json_request("{\"severityText\":\"ERROR\"},{\"severityText\":\"INFO\"}")
+    let enc = encode_otlp(
+        req, false, 42, MAX_OTLP_PAYLOAD_BYTES, filter, chvein.model.default_redact_policy(),
+        chvein.model.WireFormat.JsonEachRow, chvein.model.SchemaMode.ClickStack,
+    )?
+    assert enc.rows_in == 2 && enc.rows_out == 1 && enc.rows_dropped == 1
+}
+
+test "OTLP doubles are shortest round-trip decimals spelled like Go" {
+    let cases: Vec<(f64, str)> = [
+        (0.0, "0"), (-0.0, "-0"), (1.5, "1.5"), (2.0, "2"), (100.0, "100"), (0.1, "0.1"),
+        (1234567.125, "1234567.125"), (1e16, "10000000000000000"), (1e20, "100000000000000000000"),
+        (1e21, "1e+21"), (0.000001, "0.000001"), (-0.0000015, "-0.0000015"), (1e-7, "1e-7"), (-1.5e-9, "-1.5e-9"),
+        (123456789012345680000.0, "123456789012345680000"), (5e-324, "5e-324"),
+        (1.7976931348623157e308, "1.7976931348623157e+308"),
+        (std.f64.from_bits(9218868437227405312), "+Inf"), (std.f64.from_bits(18442240474082181120), "-Inf"),
+        (std.f64.from_bits(9221120237041090560), "NaN"),
+    ]
+    for c in cases {
+        assert otlp_f64_text(c.0) == c.1
+    }
+}
+
+test "OTLP values nest to the same bounded depth in both encodings" {
+    let depth: u64 = 1
+    let av = pb_text("x")
+    let js = "{\"stringValue\":\"x\"}"
+    while depth <= MAX_VALUE_DEPTH + 1 {
+        av = pb_list(6, [pb_kv("k", av.view_of())])
+        js = "{\"kvlistValue\":{\"values\":[{\"key\":\"k\",\"value\":$js}]}}"
+        let lr = std.bytes.Bytes.new()
+        pb_len_field(mut lr, 5, av.view_of())
+        let a = try json_rows(pb_request(lr.view_of()).view_of(), true)
+        let b = try json_record_row("{\"body\":$js}")
+        assert a.is_ok() == (depth <= MAX_VALUE_DEPTH)
+        assert b.is_ok() == (depth <= MAX_VALUE_DEPTH)
+        depth += 1
+    }
+    // Far deeper than any limit: refused, not a stack overflow.
+    let deep = std.text.repeat("{\"arrayValue\":{\"values\":[", 100000)
+    assert (try json_record_row("{\"body\":$deep}")).is_err()
+}
+
+test "OTLP masks secrets by key at any depth and keeps counts" {
+    let arr = "{\"arrayValue\":{\"values\":[{\"stringValue\":\"leak1\"}]}}"
+    let deep = "{\"kvlistValue\":{\"values\":[{\"key\":\"client_secret\",\"value\":{\"stringValue\":\"leak2\"}},{\"key\":\"ok\",\"value\":{\"stringValue\":\"fine\"}}]}}"
+    let entries = "{\"key\":\"tokens\",\"value\":$arr},{\"key\":\"passwords\",\"value\":{\"stringValue\":\"leak3\"}},{\"key\":\"input_tokens\",\"value\":{\"intValue\":12}},{\"key\":\"pin\",\"value\":{\"intValue\":7}},{\"key\":\"in\",\"value\":$deep}"
+    let map = "{\"kvlistValue\":{\"values\":[$entries]}}"
+    let row = json_record_row("{\"body\":$map,\"attributes\":[{\"key\":\"ctx\",\"value\":$map},{\"key\":\"tokens\",\"value\":$arr}]}")?
+    assert !row.contains("leak")
+    let want = r#"{\"tokens\":\"[REDACTED]\",\"passwords\":\"[REDACTED]\",\"input_tokens\":12,\"pin\":7,\"in\":{\"client_secret\":\"[REDACTED]\",\"ok\":\"fine\"}}"#
+    assert row.contains("\"Body\":\"$want\"")
+    assert row.contains("\"LogAttributes\":{\"ctx\":\"$want\",\"tokens\":\"[REDACTED]\"}")
+
+    // The same through protobuf: a map of a list, a string and a count.
+    let item = std.bytes.Bytes.new()
+    pb_len_field(mut item, 1, pb_text("leak1").view_of())
+    let list = std.bytes.Bytes.new()
+    pb_len_field(mut list, 5, item.view_of())
+    let kvs = std.bytes.Bytes.new()
+    pb_len_field(mut kvs, 1, pb_kv("tokens", list.view_of()).view_of())
+    pb_len_field(mut kvs, 1, pb_kv("passwords", pb_text("leak3").view_of()).view_of())
+    pb_len_field(mut kvs, 1, pb_kv("input_tokens", pb_int(12).view_of()).view_of())
+    let body = std.bytes.Bytes.new()
+    pb_len_field(mut body, 6, kvs.view_of())
+    let lr = std.bytes.Bytes.new()
+    pb_len_field(mut lr, 5, body.view_of())
+    let pb_row = json_rows(pb_request(lr.view_of()).view_of(), true)?
+    assert !pb_row.contains("leak")
+    assert pb_row.contains(r#"{\"tokens\":\"[REDACTED]\",\"passwords\":\"[REDACTED]\",\"input_tokens\":12}"#)
+}
+
+test "OTLP invalid UTF-8 is replaced and control characters survive" {
+    let bad: Vec<u8> = [10, 4, 97, 255, 27, 98]
+    let lr = std.bytes.Bytes.new()
+    pb_len_field(mut lr, 5, bad.view_of())
+    assert json_rows(pb_request(lr.view_of()).view_of(), true)?.contains("\"Body\":\"a\u{fffd}\\u001bb\"")
+    let raw = std.bytes.of_str(json_request("{\"body\":{\"stringValue\":\"a?\\u001bb\"}}"))
+    let at = std.bytes.find_byte(raw.view_of(), 0, raw.len(), 63)
+    raw[at] = 255
+    assert json_rows(raw.view_of(), false)?.contains("\"Body\":\"a\u{fffd}\\u001bb\"")
+}
+
+test "OTLP JSON rejects malformed and mistyped requests" {
+    for bad in ["{not valid otlp", "[]", "{\"resourceLogs\":{}}", "{\"resourceLogs\":[]} x", "{\"resourceLogs\":[1]}"] {
+        assert (try json_rows(bad, false)).is_err()
+    }
+    for bad in ["{\"body\":\"text\"}", "{\"body\":{\"intValue\":\"1.5\"}}", "{\"body\":{\"intValue\":\"9223372036854775808\"}}", "{\"body\":{\"bytesValue\":\"*\"}}", "{\"attributes\":[1]}"] {
+        assert (try json_record_row(bad)).is_err()
+    }
+    assert json_rows("{}", false)? == ""
+    assert json_rows("{\"resourceLogs\":[{\"resource\":null,\"scopeLogs\":[{\"scope\":null,\"logRecords\":null}]}]}", false)? == ""
+}
+
+test "OTLP caps encoded bytes when tiny records share a huge resource" {
+    let res = std.bytes.Bytes.new()
+    pb_len_field(mut res, 1, pb_kv("big", pb_text(std.text.repeat("x", 100000))).view_of())
+    let sl = std.bytes.Bytes.new()
+    for _ in 0..1000 {
+        let empty: Vec<u8> = []
+        pb_len_field(mut sl, 2, empty.view_of())
+    }
+    let rl = std.bytes.Bytes.new()
+    pb_len_field(mut rl, 1, res.view_of())
+    pb_len_field(mut rl, 2, sl.view_of())
+    let req = std.bytes.Bytes.new()
+    pb_len_field(mut req, 1, rl.view_of())
+    let filter = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
+    let res413 = decode_and_encode_otlp_local(
+        "Content-Type: application/x-protobuf\r\n", req.view_of(), 42, 200000, filter,
+        chvein.model.default_redact_policy(), chvein.model.WireFormat.RowBinary, chvein.model.SchemaMode.ClickStack,
+    )
+    match res413 {
+        .Ok(_) => assert false,
+        .Err((code, _)) => assert code == 413,
+    }
+}
+
+priv fn request_status(headers: str, body: [u8]) -> (u16, bool) {
+    let filter = chvein.pipe.compile_filter_or_default(chvein.model.default_filter_config())
+    let res = decode_and_encode_otlp_local(
+        headers, body, 42, MAX_OTLP_PAYLOAD_BYTES, filter,
+        chvein.model.default_redact_policy(), chvein.model.WireFormat.RowBinary, chvein.model.SchemaMode.ClickStack,
+    )
+    match res {
+        .Ok(enc) => (200, enc.is_protobuf),
+        .Err((code, _)) => (code, false),
+    }
+}
+
+test "only the Content-Type header picks the OTLP encoding" {
+    let js = json_request("{}")
+    let pb = build_sample_otlp_proto()
+    assert request_status("Accept: application/x-protobuf\r\nContent-Type: application/json\r\n", js) == (200, false)
+    assert request_status("accept: application/json\r\ncontent-type: application/x-protobuf\r\n", pb.view_of()) == (200, true)
+    assert request_status("Content-Type: Application/JSON; charset=utf-8\r\n", js) == (200, false)
+    assert request_status("X-Note: content-type: application/json\r\n", pb.view_of()) == (200, true)
+    assert request_status("Host: x\r\n", js) == (200, false)
+    assert request_status("Content-Type: application/x-protobuf\r\n", js).0 == 400
+    assert request_status("Content-Type: text/plain\r\n", js).0 == 415
 }

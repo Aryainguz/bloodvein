@@ -6,7 +6,7 @@ namespace chvein.tail
 // Failed attempts before an error we do not know is suspected to be about the rows themselves.
 const UNKNOWN_RETRIES: u64 = 8
 const FAILURE_LOG_NS: u64 = 10000000000
-const REFUSED_LOG_NS: u64 = 1000000000
+const UNDELIVERED_LOG_NS: u64 = 1000000000
 // Retry pace while shutting down, when only seconds are left.
 const DRAIN_BACKOFF_MS: u64 = 250
 
@@ -91,6 +91,34 @@ priv fn wait_unless_draining(spill_at: std.sync.Atomic<u64>, seen: u64, delay_ms
     }
 }
 
+// Wait until the copies one insert needs fit in half the queue, so that four large batches are not
+// all held three times over. Returns false once a shutdown is out of time.
+priv fn begin_send(
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    spill_at: std.sync.Atomic<u64>,
+    copies: u64,
+) -> bool needs { std.sys.Clock } {
+    while true {
+        let spill = spill_at.load(std.sync.Ordering.Acquire)
+        if spill != 0 && std.sys.Clock.now() >= spill {
+            return false
+        }
+        let fits = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| -> bool {
+            if st.send_copy_bytes > 0 && st.send_copy_bytes + copies > st.cfg.max_queue_bytes / 2 {
+                return false
+            }
+            st.send_copy_bytes += copies
+            st.in_flight_bytes += copies
+            true
+        })
+        if fits {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
 // See one batch through. Returns whether all of it is in ClickHouse.
 priv fn send_serve_batch(
     shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
@@ -105,10 +133,8 @@ priv fn send_serve_batch(
     let raw_len = raw.len()
     drop_bytes(move raw)
     let compressed = payload.len()
-    // Each attempt hands the HTTP client its own copy.
-    let held = compressed * 2
     std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
-        st.in_flight_bytes = st.in_flight_bytes - raw_len + held
+        st.in_flight_bytes = st.in_flight_bytes - raw_len + compressed
         st.stats.bytes_compressed += compressed
     })
     let encoded = chvein.model.EncodedBatch {
@@ -118,13 +144,15 @@ priv fn send_serve_batch(
         compression: rules.batch.compression,
         schema: rules.batch.schema,
     }
-    let spill = spill_at.load(std.sync.Ordering.Acquire)
-    let result = if spill != 0 && t0 >= spill {
-        chvein.sink.unsent(row_count, "shutting down")
-    } else {
+    // An open request holds two more copies: the one handed to the HTTP client and its own.
+    let copies = compressed * 2
+    let sending = begin_send(shared, spill_at, copies)
+    let result = if sending {
         chvein.sink.deliver_batch(encoded, |failure: chvein.sink.SendFailure| -> chvein.sink.NextStep {
             next_step(shared, rules, spill_at, t0, failure)
         })
+    } else {
+        chvein.sink.unsent(row_count, "shutting down")
     }
     let missing = result.refused_rows + result.unsent_rows
     let saved: Option<str> = .None
@@ -143,7 +171,11 @@ priv fn send_serve_batch(
     let now = std.sys.Clock.now()
 
     let (commit, recovered_after, report) = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| -> (Option<(u64, Vec<TailCursor>)>, u64, Option<u64>) {
-        release_batch(mut st, row_count, held)
+        if sending {
+            st.send_copy_bytes -= copies
+            st.in_flight_bytes -= copies
+        }
+        release_batch(mut st, row_count, compressed)
         st.metrics.observe_flush_us((now - t0) / 1000)
         st.metrics.rows_delivered += result.delivered_rows
         let failures: u64 = 0
@@ -174,7 +206,13 @@ priv fn send_serve_batch(
         if lost > 0 && (result.unsent_rows > 0 || rules.retry.dlq_path.len() > 0) {
             st.checkpoint_halted = true
         }
-        let report = if result.complete { Option<u64>.None } else { st.refused_log.pass(now, REFUSED_LOG_NS) }
+        let report = if result.complete {
+            Option<u64>.None
+        } else if lost > 0 {
+            st.lost_log.pass(now, UNDELIVERED_LOG_NS)
+        } else {
+            st.dlq_log.pass(now, UNDELIVERED_LOG_NS)
+        }
         let advanced = record_completed_batch(mut st, seq, cursors)
         (if advanced is .Some(cs) { .Some((st.next_commit_seq - 1, cs)) } else { .None }, failures, report)
     })

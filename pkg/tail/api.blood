@@ -295,8 +295,8 @@ priv fn receive_budget(max_body_bytes: u64) -> u64 {
     std.num.max(max_body_bytes * 2, 33554432)
 }
 
-// The body has arrived: it is about to be decoded and counted by the queue instead.
-priv fn ShardHandler.body_received(mut h: ShardHandler, head: http.RequestHead) {
+// The body is decoded, and counted by the queue instead.
+priv fn ShardHandler.body_done(mut h: ShardHandler, head: http.RequestHead) {
     let bytes = body_charge(head)
     let i: u64 = 0
     while i < h.bodies.len() {
@@ -336,7 +336,6 @@ impl http.Handler for ShardHandler {
     }
 
     fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        h.body_received(req.head)
         let path = std.text.from_utf8_slice(wire_slice(rx, req.head.target.off.to_u64(), req.head.path_len.to_u64())) catch {
             std.Malformed { .. } => "/"
         }
@@ -345,6 +344,8 @@ impl http.Handler for ShardHandler {
             wire_slice(rx, req.head.headers.off.to_u64(), req.head.headers.len.to_u64()),
             wire_slice(rx, req.body.off.to_u64(), req.body.len.to_u64()),
         )
+        // Only now: the body stays in memory while it waits its turn to be decoded.
+        h.body_done(req.head)
         write_reply(reply, date, close, mut tx)
     }
 }

@@ -71,8 +71,10 @@ pub struct ServiceState {
     pub pending_rows: u64,
     pub in_flight_rows: u64,
     pub in_flight_batches: u64,
-    // Raw bytes of batches waiting for a flusher, plus the compressed copies of those being sent.
+    // Raw bytes of batches waiting for a flusher, plus all compressed copies of those it has.
     pub in_flight_bytes: u64,
+    // The part of it that exists only while requests to ClickHouse are open.
+    pub send_copy_bytes: u64,
     pub batch_seq: u64,
     pub next_commit_seq: u64,
     pub completed_batches: Vec<CompletedBatch>,
@@ -89,7 +91,9 @@ pub struct ServiceState {
     // Failed attempts since the last successful insert.
     pub failures: u64,
     pub failure_log: LogGate,
-    pub refused_log: LogGate,
+    pub dlq_log: LogGate,
+    // Apart from dlq_log, so that saved batches never mute a loss.
+    pub lost_log: LogGate,
 }
 
 pub fn ServiceState.new(
@@ -109,6 +113,7 @@ pub fn ServiceState.new(
         in_flight_rows: 0,
         in_flight_batches: 0,
         in_flight_bytes: 0,
+        send_copy_bytes: 0,
         batch_seq: 0,
         next_commit_seq: 1,
         completed_batches: [],
@@ -122,7 +127,8 @@ pub fn ServiceState.new(
         last_success_ns: 0,
         failures: 0,
         failure_log: LogGate { next_ns: 0, muted: 0 },
-        refused_log: LogGate { next_ns: 0, muted: 0 },
+        dlq_log: LogGate { next_ns: 0, muted: 0 },
+        lost_log: LogGate { next_ns: 0, muted: 0 },
     }
 }
 

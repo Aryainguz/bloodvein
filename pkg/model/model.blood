@@ -184,7 +184,7 @@ pub fn to_otel_log_row(log: ClickStackLog) -> OtelLogRow {
         ResourceAttributes: res_attrs,
         ScopeSchemaUrl: "",
         ScopeName: "chvein",
-        ScopeVersion: "0.1.0",
+        ScopeVersion: "0.1.1",
         ScopeAttributes: [],
         LogAttributes: attrs,
         EventName: "",

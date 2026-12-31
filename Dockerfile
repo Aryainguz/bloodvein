@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Production image for chvein (~2.9 MiB generic x86_64 binary on distroless cc-debian13:nonroot).
 # Build the stripped binary first with: ./scripts/build-release.sh
-# Then: docker build -t chvein:v0.1.0-alpha .
+# Then: docker build -t chvein:v0.1.1-alpha .
 
 FROM debian:bookworm-slim AS state-dirs
 RUN mkdir -p /state/dlq && chown -R 65532:65532 /state

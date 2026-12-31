@@ -2,6 +2,18 @@
 
 All notable changes to chvein are documented here.
 
+## [v0.1.1-alpha] - 2026-12-31
+
+### Changed
+- NDJSON input now requires only `msg`. Other missing fields get defaults; a missing timestamp uses the ingestion time.
+- Malformed NDJSON lines are saved to the configured DLQ directory as `malformed-*.rejected` files for correction and reshipping.
+- `chvein ship` exits with code 1 when more than 10% of input lines are malformed, or when every line is malformed. Use `--max-malformed-percent` to change the limit.
+
+### Fixed
+- Clearer errors for unknown command-line flags and invalid TOML.
+- Documented binary sizes now distinguish local native builds from the portable Linux downloads.
+- Fixed incorrect binary paths in some benchmark scripts and removed remaining references to the project's old name.
+
 ## [v0.1.0-alpha] - 2026-12-31
 
 Initial public alpha release of **chvein**, a ClickHouse log gateway written in Blood (v0.0.28).

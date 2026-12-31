@@ -80,10 +80,34 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
+          NOTES="docs/release-notes/${GITHUB_REF_NAME}.md"
+          if [[ -f "$NOTES" ]]; then
+            cp "$NOTES" release-notes.md
+          else
+            python3 - "$GITHUB_REF_NAME" > release-notes.md <<'PY'
+from pathlib import Path
+import sys
+tag = sys.argv[1]
+out = []
+active = False
+for line in Path("CHANGELOG.md").read_text().splitlines():
+    if line.startswith("## "):
+        if active:
+            break
+        active = line.startswith(f"## [{tag}]")
+        continue
+    if active:
+        out.append(line)
+if not any(line.strip() for line in out):
+    sys.exit(f"No release notes or CHANGELOG entry for {tag}")
+print("chvein is a single-binary log gateway that sends OTLP/HTTP and NDJSON logs to ClickHouse.\n")
+print("\n".join(out))
+PY
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             release-dist/chvein-linux-x86_64 \
             release-dist/chvein-small-linux-x86_64 \
             release-dist/SHA256SUMS \
             ${PRERELEASE_FLAG} \
             --title "chvein ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --notes-file release-notes.md

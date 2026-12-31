@@ -381,7 +381,7 @@ priv fn print_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_out("chvein 0.1.0 - high-throughput OTLP/NDJSON log gateway for ClickHouse\n\n")?
+    print_out("chvein 0.1.1 - high-throughput OTLP/NDJSON log gateway for ClickHouse\n\n")?
     print_out("USAGE:\n")?
     print_out("  chvein ship [FILE] [OPTIONS]     Stream NDJSON file (or stdin) into ClickHouse\n")?
     print_out("  chvein otlp <FILE> [OPTIONS]     Ingest OTLP/HTTP protobuf or JSON /v1/logs payload\n")?
@@ -590,7 +590,7 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
             return 0
         }
         if cfg.show_version {
-            print_out("chvein 0.1.0 (blood 0.0.28)\n")?
+            print_out("chvein 0.1.1 (blood 0.0.28)\n")?
             return 0
         }
         if cfg.parse_error is .Some(err) {

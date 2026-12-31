@@ -86,7 +86,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: chvein
-          image: ghcr.io/aryainguz/chvein:v0.1.0-alpha
+          image: ghcr.io/aryainguz/chvein:v0.1.1-alpha
           args: ["serve", "--config", "/etc/chvein/chvein.toml"]
           ports:
             - name: otlp-http

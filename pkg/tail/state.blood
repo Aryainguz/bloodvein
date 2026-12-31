@@ -1,0 +1,218 @@
+namespace chvein.tail
+
+// Batches that may wait for a flusher; a full buffer keeps filling once this many do.
+const FLUSH_CHANNEL_CAP: u64 = 1024
+// Concurrent inserts. Interval flushes wait for a free one, so an outage does not chop the queue
+// into thousands of tiny batches.
+const FLUSHERS: u64 = 4
+// Without a successful insert for this long, a full queue is an outage and not a burst.
+const STALLED_NS: u64 = 10000000000
+
+priv fn log_line(ts_ms: i64, level: str, msg: str, detail: str) -> str {
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"ts_ms\":$ts_ms,\"level\":")
+    std.json.push_str(mut line, level)
+    line.push_str(",\"msg\":")
+    std.json.push_str(mut line, msg)
+    line.push_str(",\"detail\":")
+    std.json.push_str(mut line, detail)
+    line.push_str("}")
+    std.bytes.Bytes.into_str_lossy(move line)
+}
+
+// Structured JSON self-logging to stderr (never pollutes stdout).
+pub fn log_event(level: str, msg: str, detail: str) needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln(log_line(std.sys.Clock.wall().ns / 1000000, level, msg, detail))
+}
+
+// Lets one log line through per period and counts the rest.
+@derive(Copy)
+pub struct LogGate {
+    pub next_ns: u64,
+    pub muted: u64,
+}
+
+// The number of muted repeats when a line is due.
+pub fn LogGate.pass(mut g: LogGate, now: u64, period_ns: u64) -> Option<u64> {
+    if now < g.next_ns {
+        g.muted += 1
+        return .None
+    }
+    let muted = g.muted
+    g.muted = 0
+    g.next_ns = now + period_ns
+    .Some(muted)
+}
+
+pub struct TailCursor {
+    pub path: str,
+    pub offset: u64,
+    pub inode: u64,
+    pub dev: u64,
+}
+
+pub struct ServeBatch {
+    pub raw: Vec<u8>,
+    pub row_count: u64,
+    pub seq: u64,
+    pub cursors: Vec<TailCursor>,
+}
+
+priv struct CompletedBatch {
+    pub seq: u64,
+    pub cursors: Vec<TailCursor>,
+}
+
+// Shared mutable service state.
+pub struct ServiceState {
+    pub cfg: chvein.model.ServeConfig,
+    pub filter: chvein.pipe.CompiledFilter,
+    pub buf: std.bytes.Bytes,
+    pub pending_rows: u64,
+    pub in_flight_rows: u64,
+    pub in_flight_batches: u64,
+    // Raw bytes of batches waiting for a flusher, plus all compressed copies of those it has.
+    pub in_flight_bytes: u64,
+    // The part of it that exists only while requests to ClickHouse are open.
+    pub send_copy_bytes: u64,
+    pub batch_seq: u64,
+    pub next_commit_seq: u64,
+    pub completed_batches: Vec<CompletedBatch>,
+    pub checkpoint_halted: bool,
+    pub stats: chvein.model.PipeStats,
+    pub metrics: MetricsRegistry,
+    pub cursors: Vec<TailCursor>,
+    pub draining: bool,
+    // Clock.now() and wall time as of the last control tick, for request handlers, which have
+    // no clock.
+    pub now_ns: u64,
+    pub wall_ns: i64,
+    pub last_success_ns: u64,
+    // Failed attempts since the last successful insert.
+    pub failures: u64,
+    pub failure_log: LogGate,
+    pub dlq_log: LogGate,
+    // Apart from dlq_log, so that saved batches never mute a loss.
+    pub lost_log: LogGate,
+}
+
+pub fn ServiceState.new(
+    move cfg: chvein.model.ServeConfig,
+    move filter: chvein.pipe.CompiledFilter,
+) -> ServiceState needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cursors: Vec<TailCursor> = []
+    for p in cfg.tail_files {
+        let pos = load_position(cfg.checkpoint_path, p)?
+        cursors.push(TailCursor { path: p.clone(), offset: pos.offset, inode: pos.inode, dev: pos.dev })
+    }
+    ServiceState {
+        cfg: cfg,
+        filter: filter,
+        buf: new_batch_buffer(cfg.batch),
+        pending_rows: 0,
+        in_flight_rows: 0,
+        in_flight_batches: 0,
+        in_flight_bytes: 0,
+        send_copy_bytes: 0,
+        batch_seq: 0,
+        next_commit_seq: 1,
+        completed_batches: [],
+        checkpoint_halted: false,
+        stats: chvein.model.empty_stats(),
+        metrics: MetricsRegistry.new(),
+        cursors: cursors,
+        draining: false,
+        now_ns: 0,
+        wall_ns: 0,
+        last_success_ns: 0,
+        failures: 0,
+        failure_log: LogGate { next_ns: 0, muted: 0 },
+        dlq_log: LogGate { next_ns: 0, muted: 0 },
+        lost_log: LogGate { next_ns: 0, muted: 0 },
+    }
+}
+
+priv fn new_batch_buffer(cfg: chvein.model.BatchConfig) -> std.bytes.Bytes {
+    std.bytes.Bytes.with_capacity(if cfg.max_bytes > 0 { cfg.max_bytes } else { 4194304 })
+}
+
+priv fn queue_rows(st: ServiceState) -> u64 {
+    st.pending_rows + st.in_flight_rows
+}
+
+priv fn queue_bytes(st: ServiceState) -> u64 {
+    st.buf.len() + st.in_flight_bytes
+}
+
+priv fn queue_full(st: ServiceState) -> bool {
+    queue_rows(st) >= st.cfg.max_queue_rows || queue_bytes(st) >= st.cfg.max_queue_bytes
+}
+
+priv fn is_backpressured(st: ServiceState) -> bool {
+    st.draining || queue_full(st)
+}
+
+// Whether `bytes` more fit. An empty queue takes any request, or one larger than the whole
+// queue could never be delivered.
+priv fn has_room(st: ServiceState, bytes: u64) -> bool {
+    !is_backpressured(st) && (queue_rows(st) == 0 || queue_bytes(st) + bytes <= st.cfg.max_queue_bytes)
+}
+
+// Pop a ready ServeBatch from ServiceState if batch thresholds are met (or force=true).
+priv fn pop_ready_batch(mut st: ServiceState, force: bool) -> Option<ServeBatch> {
+    // The last batch of a shutdown has a slot of its own.
+    if st.pending_rows == 0 || (st.in_flight_batches >= FLUSH_CHANNEL_CAP && !st.draining) {
+        return Option.None
+    }
+    let rows_hit = st.cfg.batch.max_rows > 0 && st.pending_rows >= st.cfg.batch.max_rows
+    let bytes_hit = st.cfg.batch.max_bytes > 0 && st.buf.len() >= st.cfg.batch.max_bytes
+    if !force && !rows_hit && !bytes_hit {
+        return Option.None
+    }
+    // Swapped out rather than copied: every request waits on this lock.
+    let raw = std.mem.replace(mut st.buf, new_batch_buffer(st.cfg.batch))
+    let rows = st.pending_rows
+    st.batch_seq += 1
+    st.pending_rows = 0
+    st.in_flight_rows += rows
+    st.in_flight_batches += 1
+    st.in_flight_bytes += raw.len()
+    Option.Some { value: ServeBatch {
+        raw: std.bytes.Bytes.into_vec(move raw),
+        row_count: rows,
+        seq: st.batch_seq,
+        cursors: st.cursors.clone(),
+    } }
+}
+
+// Take a batch out of the in-flight totals, whatever became of it.
+priv fn release_batch(mut st: ServiceState, rows: u64, bytes: u64) {
+    st.in_flight_rows -= rows
+    st.in_flight_batches -= 1
+    st.in_flight_bytes -= bytes
+}
+
+// Advance contiguous completed batch sequences and return the highest committed cursor snapshot.
+priv fn record_completed_batch(mut st: ServiceState, seq: u64, cursors: Vec<TailCursor>) -> Option<Vec<TailCursor>> {
+    if st.checkpoint_halted {
+        return .None
+    }
+    st.completed_batches.push(CompletedBatch { seq: seq, cursors: cursors.clone() })
+    let advanced: Option<Vec<TailCursor>> = .None
+    let progressed = true
+    while progressed {
+        progressed = false
+        let remaining: Vec<CompletedBatch> = []
+        for cb in st.completed_batches {
+            if cb.seq == st.next_commit_seq {
+                advanced = .Some(cb.cursors.clone())
+                st.next_commit_seq += 1
+                progressed = true
+            } else {
+                remaining.push(cb.clone())
+            }
+        }
+        st.completed_batches = remaining
+    }
+    advanced
+}

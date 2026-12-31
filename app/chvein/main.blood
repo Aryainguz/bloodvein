@@ -149,11 +149,14 @@ priv fn run_otlp(
 priv fn run_dlq_replay(dir: str, cfg: chvein.model.ServeConfig) -> u8 needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let t0 = std.sys.Clock.now()
     let stats = chvein.model.empty_stats()
-    let res = chvein.sink.replay_dlq_dir(dir, cfg.batch.format, cfg.batch.compression, cfg.retry, mut stats) catch {
+    let res = chvein.sink.replay_dlq_dir(dir, cfg.batch.format, cfg.batch.compression, cfg.batch.schema, cfg.retry, mut stats) catch {
         e => {
             std.sys.Stdio.eprintln("chvein dlq-replay: failed to read DLQ directory: ${describe_io_error(e)}")
             return 1
         },
+    }
+    for problem in res.problems {
+        std.sys.Stdio.eprintln("chvein dlq-replay: $problem")
     }
     print_out("replayed=${res.replayed} failed=${res.failed} bytes_replayed=${res.bytes_replayed} elapsed_ms=${elapsed_ms_since(t0)}\n")?
     if res.failed > 0 { 1 } else { 0 }
@@ -234,11 +237,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                         std.sys.Signals.close(move sig_watcher)?
                         return 1
                     }
-                    chvein.tail.run_serve_with_signals(move cfg, move filter, move sig_watcher)?
-                    0
+                    if chvein.tail.run_serve_with_signals(move cfg, move filter, move sig_watcher)? { 0 } else { 1 }
                 }
             } else {
-                provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg) } {
+                provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg), chvein.sink.ReportFailures(name) } {
                     if cmd == Command.Init { cfg.create_table = true }
                     if !ensure_table(name, cfg) { return 1 }
                     match cmd {

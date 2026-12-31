@@ -307,6 +307,7 @@ pub fn ship_file_parallel(
                     payload: compressed,
                     format: batch_cfg.format,
                     compression: batch_cfg.compression,
+                    schema: batch_cfg.schema,
                 }
                 let outcome = chvein.sink.send_batch_with_retry(enc, flusher_retry, item.seq, mut f_stats) catch {
                     std.sys.IoError { .. } => chvein.sink.SendOutcome.Failed

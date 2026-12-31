@@ -10,7 +10,17 @@ pub struct MetricsRegistry {
     pub batches_flushed: u64,
     pub retries: u64,
     pub dlq_batches: u64,
+    // Batches with rows that did not reach ClickHouse, and those rows. Rows in the DLQ count as
+    // failed; only rows saved nowhere count as lost.
+    pub batches_failed: u64,
+    pub rows_failed: u64,
+    pub rows_lost: u64,
+    pub rows_delivered: u64,
     pub queue_depth: u64,
+    pub queue_bytes: u64,
+    pub checkpoint_halted: bool,
+    // Wall clock; 0 until the first insert lands.
+    pub last_success_ms: u64,
     pub http_otlp_ok: u64,
     pub http_otlp_bad: u64,
     pub http_otlp_too_large: u64,
@@ -33,7 +43,14 @@ pub fn MetricsRegistry.new() -> MetricsRegistry {
         batches_flushed: 0,
         retries: 0,
         dlq_batches: 0,
+        batches_failed: 0,
+        rows_failed: 0,
+        rows_lost: 0,
+        rows_delivered: 0,
         queue_depth: 0,
+        queue_bytes: 0,
+        checkpoint_halted: false,
+        last_success_ms: 0,
         http_otlp_ok: 0,
         http_otlp_bad: 0,
         http_otlp_too_large: 0,
@@ -59,35 +76,29 @@ pub fn MetricsRegistry.observe_flush_us(mut m: MetricsRegistry, us: u64) {
     m.hist_b[9] += 1
 }
 
+priv fn push_metric(mut out: str, name: str, kind: str, help: str, value: u64) {
+    out.push("# HELP chvein_$name $help\n# TYPE chvein_$name $kind\nchvein_$name $value\n")
+}
+
 pub fn MetricsRegistry.render_prometheus(m: MetricsRegistry) -> str {
     let out = ""
-    out.push("# HELP chvein_rows_in_total Total log records received (OTLP + file tail).\n")
-    out.push("# TYPE chvein_rows_in_total counter\n")
-    out.push("chvein_rows_in_total ${m.rows_in}\n")
-    out.push("# HELP chvein_rows_out_total Total log records encoded and queued for ClickHouse.\n")
-    out.push("# TYPE chvein_rows_out_total counter\n")
-    out.push("chvein_rows_out_total ${m.rows_out}\n")
-    out.push("# HELP chvein_rows_dropped_total Total log records dropped by filter predicates.\n")
-    out.push("# TYPE chvein_rows_dropped_total counter\n")
-    out.push("chvein_rows_dropped_total ${m.rows_dropped}\n")
-    out.push("# HELP chvein_rows_redacted_total Total log records processed through PII redaction.\n")
-    out.push("# TYPE chvein_rows_redacted_total counter\n")
-    out.push("chvein_rows_redacted_total ${m.rows_redacted}\n")
-    out.push("# HELP chvein_rows_malformed_total Total malformed log lines skipped.\n")
-    out.push("# TYPE chvein_rows_malformed_total counter\n")
-    out.push("chvein_rows_malformed_total ${m.rows_malformed}\n")
-    out.push("# HELP chvein_batches_flushed_total Total batches successfully committed to ClickHouse.\n")
-    out.push("# TYPE chvein_batches_flushed_total counter\n")
-    out.push("chvein_batches_flushed_total ${m.batches_flushed}\n")
-    out.push("# HELP chvein_retries_total Total ClickHouse HTTP batch retries.\n")
-    out.push("# TYPE chvein_retries_total counter\n")
-    out.push("chvein_retries_total ${m.retries}\n")
-    out.push("# HELP chvein_dlq_batches_total Total batches spilled to dead-letter queue.\n")
-    out.push("# TYPE chvein_dlq_batches_total counter\n")
-    out.push("chvein_dlq_batches_total ${m.dlq_batches}\n")
-    out.push("# HELP chvein_queue_depth Current buffered rows waiting to flush to ClickHouse.\n")
-    out.push("# TYPE chvein_queue_depth gauge\n")
-    out.push("chvein_queue_depth ${m.queue_depth}\n")
+    let halted: u64 = if m.checkpoint_halted { 1 } else { 0 }
+    push_metric(mut out, "rows_in_total", "counter", "Total log records received (OTLP + file tail).", m.rows_in)
+    push_metric(mut out, "rows_out_total", "counter", "Total log records encoded and queued for ClickHouse.", m.rows_out)
+    push_metric(mut out, "rows_dropped_total", "counter", "Total log records dropped by filter predicates.", m.rows_dropped)
+    push_metric(mut out, "rows_redacted_total", "counter", "Total log records processed through PII redaction.", m.rows_redacted)
+    push_metric(mut out, "rows_malformed_total", "counter", "Total malformed log lines skipped.", m.rows_malformed)
+    push_metric(mut out, "rows_delivered_total", "counter", "Total log records ClickHouse accepted.", m.rows_delivered)
+    push_metric(mut out, "rows_failed_total", "counter", "Total log records that did not reach ClickHouse (saved to the DLQ or lost).", m.rows_failed)
+    push_metric(mut out, "rows_lost_total", "counter", "Total acknowledged log records neither delivered nor saved to the DLQ.", m.rows_lost)
+    push_metric(mut out, "batches_flushed_total", "counter", "Total batches successfully committed to ClickHouse.", m.batches_flushed)
+    push_metric(mut out, "batches_failed_total", "counter", "Total batches with rows that did not reach ClickHouse.", m.batches_failed)
+    push_metric(mut out, "retries_total", "counter", "Total ClickHouse HTTP batch retries.", m.retries)
+    push_metric(mut out, "dlq_batches_total", "counter", "Total batches spilled to dead-letter queue.", m.dlq_batches)
+    push_metric(mut out, "queue_depth", "gauge", "Current buffered rows waiting to flush to ClickHouse.", m.queue_depth)
+    push_metric(mut out, "queue_bytes", "gauge", "Current bytes held for rows waiting to flush to ClickHouse.", m.queue_bytes)
+    push_metric(mut out, "checkpoint_halted", "gauge", "1 when rows were lost and tail checkpoints stopped advancing.", halted)
+    push_metric(mut out, "last_success_timestamp_seconds", "gauge", "Unix time of the last insert ClickHouse accepted (0 if none).", m.last_success_ms / 1000)
     out.push("# HELP chvein_http_requests_total Total HTTP requests handled by chvein serve.\n")
     out.push("# TYPE chvein_http_requests_total counter\n")
     out.push("chvein_http_requests_total{endpoint=\"/v1/logs\",status=\"200\"} ${m.http_otlp_ok}\n")

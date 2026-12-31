@@ -1,0 +1,164 @@
+namespace chvein.sink
+
+// Delivers one batch, whatever it takes: the caller decides after each failure whether to wait
+// and retry, to split the batch around rows ClickHouse refuses, or to give up.
+
+// After this many refused parts with nothing accepted, the whole batch is unacceptable.
+const HOPELESS_PARTS: u64 = 32
+// Ceiling on inserts for one split batch, so scattered bad rows cannot stall delivery for minutes.
+const MAX_SPLIT_INSERTS: u64 = 4096
+const MAX_BATCH_BYTES: u64 = 1073741824
+
+pub struct SendFailure {
+    pub error: chvein.model.SinkError,
+    // Earlier failures of these same rows in a row.
+    pub attempt: u64,
+    pub rows: u64,
+    // Other rows of this batch have already landed.
+    pub landed: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NextStep {
+    Retry,
+    Isolate,
+    GiveUp,
+}
+
+pub struct Delivery {
+    pub complete: bool,
+    pub delivered_rows: u64,
+    // Refused by ClickHouse, so useless to resend as they are.
+    pub refused_rows: u64,
+    // Given up on; resending them later can work.
+    pub unsent_rows: u64,
+    // The rows that did not land; `.None` when that is the original batch.
+    pub leftover: Option<chvein.model.EncodedBatch>,
+    pub error: str,
+}
+
+// Sends until it lands (`.None`) or `next` wants something else than a retry.
+priv fn send_rows(
+    batch: chvein.model.EncodedBatch,
+    landed: bool,
+    next: SendFailure -> NextStep,
+) -> Option<(NextStep, str)> needs { Sink } {
+    let attempt: u64 = 0
+    while true {
+        let sent = try { Sink.write_batch(batch)? }
+        let .Err(err) = sent else { return .None }
+        let failure = SendFailure { error: err, attempt: attempt, rows: batch.row_count, landed: landed }
+        let step = next(failure)
+        if step != NextStep.Retry {
+            return .Some((step, describe_sink_error(failure.error)))
+        }
+        attempt += 1
+    }
+    .None
+}
+
+// The outcome of not sending a batch at all.
+pub fn unsent(rows: u64, why: str) -> Delivery {
+    Delivery { complete: false, delivered_rows: 0, refused_rows: 0, unsent_rows: rows, leftover: .None, error: why.clone() }
+}
+
+pub fn deliver_batch(
+    batch: chvein.model.EncodedBatch,
+    next: SendFailure -> NextStep,
+) -> Delivery needs { Sink } {
+    let whole = Delivery {
+        complete: true, delivered_rows: batch.row_count, refused_rows: 0, unsent_rows: 0,
+        leftover: .None, error: "",
+    }
+    let .Some((step, error)) = send_rows(batch, false, next) else { return whole }
+    if step == NextStep.GiveUp {
+        return unsent(batch.row_count, error)
+    }
+    let raw = decompress_payload(batch)
+    let parsed: Option<Vec<RowSpan>> = if raw is .Some(r) { split_rows(r.view_of(), batch.format, batch.schema) } else { .None }
+    if raw is .Some(data) && parsed is .Some(rows) && rows.len() > 1 {
+        // Time order keeps a day in one part: ClickHouse refuses inserts that span many partitions.
+        rows.sort_by { a, b => a.time.cmp(b.time) }
+        return deliver_parts(batch, data.view_of(), rows.view_of(), error, next)
+    }
+    Delivery { complete: false, delivered_rows: 0, refused_rows: batch.row_count, error: error, ..whole }
+}
+
+priv fn gather(data: [u8], rows: [RowSpan], mut out: std.bytes.Bytes) {
+    for r in rows {
+        out.push_bytes(data[r.start..r.end])
+    }
+}
+
+priv fn encode_part(like: chvein.model.EncodedBatch, raw: [u8], rows: u64) -> chvein.model.EncodedBatch {
+    chvein.model.EncodedBatch {
+        row_count: rows,
+        payload: compress_payload(raw, like.compression, 6),
+        format: like.format,
+        compression: like.compression,
+        schema: like.schema,
+    }
+}
+
+// Halve the batch until every part has landed or is a single refused row.
+priv fn deliver_parts(
+    batch: chvein.model.EncodedBatch,
+    data: [u8],
+    rows: [RowSpan],
+    first_error: str,
+    next: SendFailure -> NextStep,
+) -> Delivery needs { Sink } {
+    let error = first_error.clone()
+    let left = std.bytes.Bytes.new()
+    let delivered: u64 = 0
+    let refused: u64 = 0
+    let unsent: u64 = 0
+    let inserts: u64 = 0
+    let gave_up = false
+    let mid = rows.len() / 2
+    let todo: Vec<(u64, u64)> = [(mid, rows.len()), (0, mid)]
+    while todo.len() > 0 {
+        let (lo, hi) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let count = hi - lo
+        if gave_up {
+            gather(data, rows[lo..hi], mut left)
+            unsent += count
+            continue
+        }
+        if (delivered == 0 && refused >= HOPELESS_PARTS) || inserts >= MAX_SPLIT_INSERTS {
+            gather(data, rows[lo..hi], mut left)
+            refused += count
+            continue
+        }
+        let part = std.bytes.Bytes.new()
+        gather(data, rows[lo..hi], mut part)
+        inserts += 1
+        match send_rows(encode_part(batch, part.view_of(), count), delivered > 0, next) {
+            .None => { delivered += count },
+            .Some((step, why)) => {
+                error = why
+                if step == NextStep.GiveUp {
+                    gave_up = true
+                    unsent += count
+                    left.push_bytes(part.view_of())
+                } else if count == 1 {
+                    refused += 1
+                    left.push_bytes(part.view_of())
+                } else {
+                    todo.push((lo + count / 2, hi))
+                    todo.push((lo, lo + count / 2))
+                }
+            },
+        }
+    }
+    let missing = refused + unsent
+    Delivery {
+        complete: missing == 0,
+        delivered_rows: delivered,
+        refused_rows: refused,
+        unsent_rows: unsent,
+        leftover: if missing > 0 && delivered > 0 { .Some(encode_part(batch, left.view_of(), missing)) } else { .None },
+        error: error,
+    }
+}

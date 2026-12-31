@@ -416,7 +416,7 @@ pub fn help_text(topic: Option<Command>) -> str {
         out.push_bytes(env_only)
     }
     if runs_server(cmd) {
-        out.push_str("\nTOML ONLY: [server] max_queue_rows, max_body_bytes; [clickhouse] timeout_ms; [retry] max_retries,\nbase_backoff_ms, max_backoff_ms; [redact] emails, bearer_tokens, api_keys, replacement, extra_keys,\nallow_keys. 'chvein check-config' prints every key with its value.\n")
+        out.push_str("\nTOML ONLY: [server] max_queue_rows, max_queue_bytes, max_body_bytes, max_connections,\ndrain_timeout_ms; [clickhouse] timeout_ms; [retry] max_retries, base_backoff_ms, max_backoff_ms; [redact] emails, bearer_tokens, api_keys, replacement, extra_keys,\nallow_keys. 'chvein check-config' prints every key with its value.\n")
     }
     out.push_str("\n$EXIT_CODES")
     out.to_str() ?? ""

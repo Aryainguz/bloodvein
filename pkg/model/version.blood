@@ -1,0 +1,4 @@
+namespace chvein.model
+
+// The only place that holds the version: --version, --help and the OTel scope version read it.
+pub const VERSION: str = "0.2.0-alpha"

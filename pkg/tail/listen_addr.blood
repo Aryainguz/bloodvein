@@ -1,23 +1,45 @@
 namespace chvein.tail
 
-priv fn parse_ipv4_addr(host: str) -> u32 {
-    if host == "localhost" {
+priv fn bad_host(host: str, why: str) -> chvein.model.ConfigError {
+    chvein.model.ConfigError.InvalidValue {
+        field: "server.host",
+        detail: "cannot listen on '$host': $why (use an IPv4 address such as 127.0.0.1, 'localhost', or 0.0.0.0 for all interfaces)",
+    }
+}
+
+// The IPv4 address to bind, in host byte order. Anything unclear is an error: guessing "all
+// interfaces" would expose the ingest port by accident.
+pub fn parse_listen_host(host: str) -> u32 fails { chvein.model.ConfigError } {
+    if std.text.eq_ignore_ascii_case(host, "localhost") {
         return http.LOOPBACK
     }
-    if host == "0.0.0.0" || host.len() == 0 {
-        return http.ANY_ADDR
+    if host.len() == 0 {
+        fail bad_host(host, "the host is empty")
+    }
+    if host.contains(":") {
+        fail bad_host(host, "IPv6 is not supported")
     }
     let parts = host.split(".")
     if parts.len() != 4 {
-        return http.ANY_ADDR
+        fail bad_host(host, "not an IPv4 address")
     }
     let acc: u32 = 0
     for p in parts {
-        let octet = std.num.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => return http.ANY_ADDR }
-        if octet > 255 {
-            return http.ANY_ADDR
+        let octet = std.num.parse_u64(p) catch { std.Malformed { .. } | std.Overflow { .. } => 256 }
+        // Compared as text to refuse 010 (octal elsewhere), +1 and the like.
+        if octet > 255 || "$octet" != p {
+            fail bad_host(host, "not an IPv4 address")
         }
         acc = (acc << 8) | octet.to_u32()
     }
     acc
+}
+
+// 127.0.0.0/8 is reachable from this machine only.
+pub fn is_loopback(addr: u32) -> bool {
+    (addr >> 24) == 127
+}
+
+pub fn format_ipv4(addr: u32) -> str {
+    "${addr >> 24}.${(addr >> 16) & 255}.${(addr >> 8) & 255}.${addr & 255}"
 }

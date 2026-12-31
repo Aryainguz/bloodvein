@@ -1,0 +1,27 @@
+namespace chvein.tail
+
+// Longest credential worth comparing; ct_eq runs over all of what the client sent.
+const MAX_AUTH_VALUE: u64 = 4096
+
+// Whether a request may post logs. An empty `token` turns the check off. Otherwise the raw header
+// block must hold "Authorization: Bearer <token>"; the token is compared in constant time.
+pub fn is_authorized(token: str, headers_raw: [u8]) -> bool {
+    if token.len() == 0 {
+        return true
+    }
+    let at: u64 = 0
+    while at < headers_raw.len() {
+        let start = at
+        let end = std.bytes.next_line(headers_raw, mut at)
+        let line = headers_raw[start..end]
+        if line.len() < 14 || !std.bytes.eq_ignore_ascii_case(line, 0, 14, "authorization:") {
+            continue
+        }
+        let value = std.bytes.trim_ascii(line[14..line.len()])
+        if value.len() < 7 || value.len() > MAX_AUTH_VALUE || !std.bytes.eq_ignore_ascii_case(value, 0, 7, "bearer ") {
+            return false
+        }
+        return std.crypto.ct_eq(std.bytes.trim_ascii_start(value[7..value.len()]), token)
+    }
+    false
+}

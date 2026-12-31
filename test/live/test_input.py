@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -190,6 +191,18 @@ def test_formats():
     reset()
     p = ship(plain, "--raw-text")
     assert p.returncode == 0 and sorted(r["Body"] for r in rows()) == ["[]", "one"], p
+    reset()
+    p = ship(plain, "--config", write("raw.toml", "[batch]\nraw_text = true\n"))
+    assert p.returncode == 0 and count() == 2, p
+
+    # The compact table has one JSON string for every attribute.
+    dest = ["--endpoint", CH_URL, "--database", DB, "--table", "compact_logs", "--schema", "compact"]
+    subprocess.run([CHVEIN, "init", *dest], check=True, capture_output=True)
+    extra = write("compact.log", '{"event":"e","user_id":42,"user_email":"bob@corp.io","ctx":{"password":"hunter2","a":[1]}}\n')
+    assert ship(extra, dest=dest).returncode == 0
+    attrs = json.loads(ch(f"SELECT LogAttributes FROM {DB}.compact_logs FORMAT TSVRaw"))
+    assert attrs["user_id"] == "42" and attrs["user_email"] == "[REDACTED]", attrs
+    assert json.loads(attrs["ctx"]) == {"password": "[REDACTED]", "a": [1]}, attrs
     print("[PASS] formats: structlog, pino, zap, logback, nginx, Docker, CRI, --raw-text")
 
 
@@ -294,7 +307,7 @@ def test_long_lines_and_parity():
     fits = b'{"msg":"' + b"y" * (MIB - 10) + b'"}'
     assert len(fits) == MIB
     data = (msgs(0, 3000).encode() + b"\r\n\n" + long + b"\n" + fits + b"\r\n" + b'{"msg":"crlf"}\r\n\r\n'
-            + b"broken token=abc123\n" + msgs(3000, 60000).encode() + long + b"\nlast broken")
+            + b"broken \xff token=abc123def\n" + msgs(3000, 60000).encode() + long + b"\nlast broken")
     f = write("mixed.ndjson", data)
     base = None
     for mode in (["1"], ["2"], ["5"], None):
@@ -306,9 +319,27 @@ def test_long_lines_and_parity():
         got = (p.returncode, p.stderr.replace(dlq.encode(), b"DLQ"), report(p), rejected(dlq), count(), count("uniqExact(Body)"))
         assert got[4] == 60002 and got[2]["malformed"] == 4, (name, got[0], got[1], got[2], got[4])
         base = base or got
+        assert b"broken \xff" in got[3] and b"abc123def" not in got[3]
         assert got == base, (name, got[:3], base[:3])
         if mode:
             assert json.load(open(ckpt))["entries"][0]["offset"] == len(data)
+
+    # A line far larger than any buffer is never held in memory.
+    huge = path("huge.ndjson")
+    with open(huge, "wb") as h:
+        for _ in range(300):
+            h.write(b"h" * MIB)
+        h.write(b"\n" + msgs(0, 1000).encode())
+    for workers in ("1", "2"):
+        reset()
+        p = subprocess.Popen([CHVEIN, "ship", huge, "--workers", workers, *DEST], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with p.stdout, p.stderr:
+            out = p.stdout.read()
+            _, status, usage = os.wait4(p.pid, 0)
+            p.returncode = os.waitstatus_to_exitcode(status)
+        assert p.returncode == 0 and b"malformed=1 " in out and count() == 1000, out
+        peak = usage.ru_maxrss // (1024 if sys.platform != "darwin" else MIB)
+        assert peak < 200, f"{peak} MiB with {workers} workers"
 
     reset()
     log = write("tail-long.ndjson", msgs(0, 10).encode() + long + b"\n" + msgs(10, 20).encode())

@@ -256,12 +256,7 @@ priv fn reject_line(
     if !opts.keep_rejected {
         return
     }
-    let kept = line[0..kept_prefix(line)]
-    let text = try std.text.from_utf8_slice(kept)
-    match text {
-        .Ok(t) => rejected.push_str(redact_text(t, opts.policy)),
-        .Err(_) => rejected.push_bytes(kept),
-    }
+    redact_bytes(line[0..kept_prefix(line)], opts.policy, mut rejected)
     rejected.push_byte(10)
 }
 

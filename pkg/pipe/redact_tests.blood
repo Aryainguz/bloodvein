@@ -1,0 +1,303 @@
+namespace chvein.pipe
+
+// Each row is (input, expected). docs/redaction.md quotes these rows.
+const MASKED_TEXT: [(str, str); 66] = [
+    // key=value, key: value and JSON
+    ("login password=hunter2 ok", "login password=[REDACTED] ok"),
+    ("password=\"two words\" next=1", "password=\"[REDACTED]\" next=1"),
+    ("password='two words' next=1", "password='[REDACTED]' next=1"),
+    ("password: x", "password: [REDACTED]"),
+    ("Password = x", "Password = [REDACTED]"),
+    ("{\"password\":\"x\"}", "{\"password\":\"[REDACTED]\"}"),
+    ("{\"password\": \"a\\\"b\", \"n\":1}", "{\"password\": \"[REDACTED]\", \"n\":1}"),
+    ("body={\\\"password\\\":\\\"x\\\",\\\"n\\\":1}", "body={\\\"password\\\":\\\"[REDACTED]\\\",\\\"n\\\":1}"),
+    ("{\"password\":\"cut off", "{\"password\":\"[REDACTED]"),
+    ("{\"password\":12345678}", "{\"password\":[REDACTED]}"),
+    ("client_secret=abc", "client_secret=[REDACTED]"),
+    ("refresh_token=abc&state=1", "refresh_token=[REDACTED]&state=1"),
+    ("db_password=abc", "db_password=[REDACTED]"),
+    ("DB_PASS=abc", "DB_PASS=[REDACTED]"),
+    ("DBPASSWORD=abc", "DBPASSWORD=[REDACTED]"),
+    ("userPassword: abc", "userPassword: [REDACTED]"),
+    ("new_password_confirmation=abc", "new_password_confirmation=[REDACTED]"),
+    ("password1=abc", "password1=[REDACTED]"),
+    ("password_hash=$$2b$$12$$abc", "password_hash=[REDACTED]"),
+    ("user[password]=abc", "user[password]=[REDACTED]"),
+    ("\"password\"=>\"abc\"", "\"password\"=>\"[REDACTED]\""),
+    ("AWS_SECRET_ACCESS_KEY=abc/def+1", "AWS_SECRET_ACCESS_KEY=[REDACTED]"),
+    ("--api-key=abc", "--api-key=[REDACTED]"),
+    ("apiKey: 9f8e7d", "apiKey: [REDACTED]"),
+    ("AccountKey=abc==;EndpointSuffix=x", "AccountKey=[REDACTED];EndpointSuffix=x"),
+    ("GET /cb?access_token=abc&x=1", "GET /cb?access_token=[REDACTED]&x=1"),
+    ("x-api-key: abcdef", "x-api-key: [REDACTED]"),
+    ("client_secret: abcdef", "client_secret: [REDACTED]"),
+    ("curl -H \"Authorization: Bearer abc.def\" http://x", "curl -H \"Authorization: Bearer [REDACTED]\" http://x"),
+    ("token=493021", "token=[REDACTED]"),
+    ("token: a1b2c3", "token: [REDACTED]"),
+    ("card_number=4111111111111111", "card_number=[REDACTED]"),
+    ("ssn=078-05-1120", "ssn=[REDACTED]"),
+    ("X-Amz-Signature=fe5f80", "X-Amz-Signature=[REDACTED]"),
+    // Headers
+    ("Authorization: Bearer abc", "Authorization: Bearer [REDACTED]"),
+    ("authorization: Basic dXNlcjpwYXNz rest", "authorization: Basic [REDACTED] rest"),
+    ("Authorization: Digest username=\"bob\", response=\"6629\"", "Authorization: Digest [REDACTED]"),
+    ("{\"Authorization\":\"Bearer abc\"}", "{\"Authorization\":\"[REDACTED]\"}"),
+    ("Cookie: sid=abc; theme=dark status=200", "Cookie: [REDACTED] status=200"),
+    ("Set-Cookie: sid=abc; Path=/", "Set-Cookie: [REDACTED]"),
+    ("sent Bearer eyJhbGciOiJIUzI1NiJ9", "sent Bearer [REDACTED]"),
+    ("sent bearer abc123def456", "sent bearer [REDACTED]"),
+    ("sent bearer abcdefghijkl", "sent bearer [REDACTED]"),
+    ("sent Basic dXNlcjpwYXNz", "sent Basic [REDACTED]"),
+    ("sent basic YWRtaW46YWRtaW4=", "sent basic [REDACTED]"),
+    // Known shapes
+    ("id AKIAIOSFODNN7EXAMPLE.", "id [REDACTED]."),
+    ("id ASIAIOSFODNN7EXAMPLE", "id [REDACTED]"),
+    ("charge sk_live_12345", "charge [REDACTED]"),
+    ("charge sk_test_12345", "charge [REDACTED]"),
+    ("openai sk-1234567890abcdef", "openai [REDACTED]"),
+    ("openai sk-proj-abc_DEF-1234567890abcd", "openai [REDACTED]"),
+    ("git ghp_0123456789abcdefghij", "git [REDACTED]"),
+    ("git gho_0123456789abcdefghij", "git [REDACTED]"),
+    ("git ghu_0123456789abcdefghij", "git [REDACTED]"),
+    ("git ghs_0123456789abcdefghij", "git [REDACTED]"),
+    ("git github_pat_11ABCDEFG0123456789_abc", "git [REDACTED]"),
+    ("slack xoxb-123456789012-abcdef", "slack [REDACTED]"),
+    ("maps AIzaSyD-1234567890abcdefghijklmnopqrs", "maps [REDACTED]"),
+    ("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln end", "jwt [REDACTED] end"),
+    ("line one\\nsk-1234567890abcdef", "line one\\n[REDACTED]"),
+    // URLs and addresses
+    ("dsn postgres://app:pw@db:5432/x", "dsn postgres://app:[REDACTED]@db:5432/x"),
+    ("dsn postgres://app:p@ss@db/x", "dsn postgres://app:[REDACTED]@db/x"),
+    ("dsn redis://:pw@cache:6379", "dsn redis://:[REDACTED]@cache:6379"),
+    ("mail bob@corp.com:pw via smtp://bob@corp.com:pw@mx", "mail [REDACTED]:pw via smtp://[REDACTED]@mx"),
+    ("from alice@corp.io, bob@163.com.", "from [REDACTED], [REDACTED]."),
+    ("caf\u{e9} alice@corp.io \u{2713}", "caf\u{e9} [REDACTED] \u{2713}"),
+]
+
+const CLEAN_TEXT: [str; 52] = [
+    "",
+    "request completed ok",
+    "2026-01-02T03:04:05Z GET http://api:8080/v1/items?page=2 status=200 took=12ms",
+    // Shapes inside words and names
+    "risk-assessment-service",
+    "task-runner-0123456789abcdef",
+    "disk-usage-report-20260102030405",
+    "using sk-learn-pipeline-v2",
+    "locale sk-SK",
+    "sk_test_helper",
+    "AKIAlowercase0000000",
+    "eyJust a word",
+    "beyond.the.sea",
+    // '@' that is not an address
+    "installed express@4.18.2",
+    "installed @scope/pkg@1.0.0-beta.2",
+    "fetched pkg@4.17.21.tgz",
+    "icon@2x.png",
+    "image@sha256:9f86d081884c7d65",
+    "cloning git@github.com:org/repo.git",
+    "ssh://deploy@host.example.com/srv",
+    "com.acme.Handler@1a2b3c",
+    // Counts, literals and metadata next to secret-looking names
+    "input_tokens=512 output_tokens=128",
+    "max_tokens: 4096",
+    "tokens=12",
+    "token_count=88",
+    "token_type=bearer",
+    "tokenizer=cl100k",
+    "secret_name=db-creds",
+    "k8s.secret.name=app-tls",
+    "password_policy=strict",
+    "password_reset_url=/reset",
+    "password=null",
+    "{\"token\":null,\"password\":false}",
+    "secrets=3",
+    "primary_key=42",
+    "cache_key=user:42",
+    "public_key=abc",
+    "db.cardinality=9001",
+    "discarded_rows=17",
+    "discard_number=5",
+    "className=Foo processName=bar",
+    "PWD=/home/app",
+    // Prose and code
+    "unexpected token: identifier",
+    "secret: my-app-tls not found",
+    "authorization: denied",
+    "Basic authentication failed",
+    "bearer authentication required",
+    "Bearer error_description=\"expired\"",
+    "basic configuration loaded",
+    "std::password::verify",
+    "if token == expected",
+    "arn:aws:secretsmanager:eu-west-1:1234:secret:prod/db",
+    // Already masked
+    "password=[REDACTED] token: [REDACTED]",
+]
+
+test "secrets in text are masked" {
+    let policy = chvein.model.default_redact_policy()
+    for row in MASKED_TEXT {
+        let (input, want) = row
+        std.test.assert_eq(input, redact_text(input, policy), want)
+        // Masking twice must not change anything (DLQ replays, an upstream collector).
+        std.test.assert_eq(input, redact_text(want, policy), want)
+    }
+}
+
+test "ordinary telemetry is left alone" {
+    let policy = chvein.model.default_redact_policy()
+    for input in CLEAN_TEXT {
+        std.test.assert_eq(input, redact_text(input, policy), input)
+    }
+}
+
+test "attribute values are masked by key name" {
+    let policy = chvein.model.default_redact_policy()
+    let masked = [
+        ("http.request.header.authorization", "Bearer x"),
+        ("http.request.header.cookie", "a=b"),
+        ("http.response.header.set-cookie", "a=b"),
+        ("http.request.header.x-api-key", "x"),
+        ("user.email", "hidden"),
+        ("customerEmail", "a@b.co"),
+        ("user.password", "12345678"),
+        ("db.password", "x"),
+        ("clientSecret", "x"),
+        ("sessionToken", "x"),
+        ("auth.credentials", "x y"),
+        ("creditCard", "4111 1111"),
+        ("user.ssn", "078-05-1120"),
+    ]
+    for row in masked {
+        let (key, value) = row
+        std.test.assert_eq(key, redact_attr_value(key, value, policy), "[REDACTED]")
+    }
+    let kept = [
+        ("gen_ai.usage.input_tokens", "1532"),
+        ("gen_ai.usage.output_tokens", "88"),
+        ("gen_ai.token.type", "input"),
+        ("db.cardinality", "9001"),
+        ("discarded_rows", "17"),
+        ("processName", "nginx"),
+        ("className", "Foo"),
+        ("k8s.secret.name", "app-tls"),
+        ("service.name", "risk-assessment-service"),
+        ("session.id", "9f8e"),
+        ("email.verified", "yes"),
+        ("has_email", "true"),
+        ("url.path", "/v1/token"),
+    ]
+    for row in kept {
+        let (key, value) = row
+        std.test.assert_eq(key, redact_attr_value(key, value, policy), value)
+    }
+    assert redact_attr_value("note", "password=x", policy) == "password=[REDACTED]"
+}
+
+test "each toggle controls what its name says" {
+    let off = chvein.model.RedactPolicy {
+        redact_emails: false, redact_bearer_tokens: false, redact_api_keys: false, replacement: "***",
+    }
+    let text = "a@b.co Bearer abc123xyz password=x"
+    assert redact_text(text, off) == text
+    assert redact_attr_value("password", "x", off) == "x"
+
+    let emails = off.clone()
+    emails.redact_emails = true
+    assert redact_text(text, emails) == "*** Bearer abc123xyz password=x"
+    assert redact_attr_value("user.email", "x", emails) == "***"
+    assert redact_attr_value("password", "x", emails) == "x"
+    assert redact_attr_value("authorization", "x", emails) == "x"
+
+    let bearer = off.clone()
+    bearer.redact_bearer_tokens = true
+    assert redact_text(text, bearer) == "a@b.co Bearer *** password=x"
+    assert redact_attr_value("authorization", "x", bearer) == "***"
+    assert redact_attr_value("password", "x", bearer) == "x"
+
+    let keys = off.clone()
+    keys.redact_api_keys = true
+    assert redact_text(text, keys) == "a@b.co Bearer abc123xyz password=***"
+    assert redact_attr_value("password", "x", keys) == "***"
+    assert redact_attr_value("user.email", "a@b.co", keys) == "a@b.co"
+}
+
+test "extra_keys and allow_keys apply to text and attributes" {
+    let policy = chvein.model.default_redact_policy()
+    policy.extra_keys = ["employee_id", "iban"]
+    policy.allow_keys = ["csrf_token", "user_email"]
+    assert redact_text("employeeId=7 user.employee_id: x IBAN=DE1", policy) == "employeeId=[REDACTED] user.employee_id: [REDACTED] IBAN=[REDACTED]"
+    assert redact_text("{\"iban\":\"DE1\"}", policy) == "{\"iban\":\"[REDACTED]\"}"
+    assert redact_attr_value("hr.employee-id", "7", policy) == "[REDACTED]"
+    assert redact_text("caliban=x", policy) == "caliban=x"
+
+    assert redact_text("csrf_token=abc token=abc", policy) == "csrf_token=abc token=[REDACTED]"
+    assert redact_text("{\"csrfToken\":\"sk-1234567890abcdef\"}", policy) == "{\"csrfToken\":\"sk-1234567890abcdef\"}"
+    assert redact_attr_value("csrf-token", "abc", policy) == "abc"
+    assert redact_attr_value("user_email", "a@b.co", policy) == "a@b.co"
+    // Allowing a key does not allow longer keys that end with it.
+    assert redact_attr_value("old_csrf_token", "abc", policy) == "[REDACTED]"
+
+    // extra_keys work on their own.
+    policy.redact_emails = false
+    policy.redact_bearer_tokens = false
+    policy.redact_api_keys = false
+    assert redact_text("iban=DE1 password=x", policy) == "iban=[REDACTED] password=x"
+}
+
+test "bytes that are not UTF-8 are masked too" {
+    let policy = chvein.model.default_redact_policy()
+    let line = std.bytes.Bytes.new()
+    line.push_byte(255)
+    line.push_str(" password=x")
+    line.push_byte(255)
+    line.push_str(" end")
+    let out = std.bytes.Bytes.new()
+    out.push_str("kept ")
+    redact_bytes(line, policy, mut out)
+    redact_bytes(b" clean", policy, mut out)
+    assert std.text.from_utf8_lossy(out) == "kept \u{fffd} password=[REDACTED] end clean"
+}
+
+test "is_secret_key follows the policy" {
+    let policy = chvein.model.default_redact_policy()
+    policy.allow_keys = ["csrf_token"]
+    assert is_secret_key("db.password", policy)
+    assert is_secret_key("credentials", policy)
+    assert !is_secret_key("csrf_token", policy)
+    assert !is_secret_key("token_type", policy)
+    policy.redact_api_keys = false
+    assert !is_secret_key("db.password", policy)
+}
+
+priv fn repeated(part: str, bytes: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(bytes + part.len())
+    while b.len() < bytes {
+        b.push_str(part)
+    }
+    b.to_str() ?? ""
+}
+
+// A line may be 1 MiB long. Rescanning the tail at every trigger would take minutes here.
+@timeout(ms: 20000)
+test "hostile lines are scanned in linear time" {
+    let policy = chvein.model.default_redact_policy()
+    for part in ["token:[", "a:secret:", "pwd=/", "sk-", "eyJ", "eyJaaaaaaaa.", "a@", "@", ":", "=", "x://", "x://a:", "bearer ", "bearer", "password", "password=\\", "\\\"", "token: ", "Cookie: a; ", "tokens=1", "token=[REDACTED", "ghp_", "a.", "token ="] {
+        let text = repeated(part, 262144)
+        assert redact_text(text, policy).len() > 0
+    }
+}
+
+// The hot path: a clean string must come back without a copy.
+@budget(max_heap_allocs: 0)
+priv fn scan_clean(v: [u8], policy: chvein.model.RedactPolicy, mut out: std.bytes.Bytes) -> bool {
+    mask_into(v, policy, mut out)
+}
+
+test "clean text allocates nothing" {
+    let policy = chvein.model.default_redact_policy()
+    let out = std.bytes.Bytes.new()
+    for input in CLEAN_TEXT {
+        assert !scan_clean(input, policy, mut out)
+    }
+}

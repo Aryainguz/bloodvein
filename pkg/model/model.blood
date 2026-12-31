@@ -44,6 +44,32 @@ pub fn parse_severity(raw: str) -> Severity {
     }
 }
 
+// Base OpenTelemetry severity name for a SeverityNumber (17..20 => "ERROR").
+pub fn severity_text_from_number(n: u8) -> str {
+    if n >= 21 { "FATAL" }
+    else if n >= 17 { "ERROR" }
+    else if n >= 13 { "WARN" }
+    else if n >= 9 { "INFO" }
+    else if n >= 5 { "DEBUG" }
+    else { "TRACE" }
+}
+
+// SeverityNumber for a severity name, including the OpenTelemetry short names "ERROR2".."ERROR4"
+// and the enum names "SEVERITY_NUMBER_ERROR2".
+pub fn severity_number_from_text(raw: str) -> u8 {
+    let lower = std.text.ascii_lower_str(raw)
+    let name = if lower.starts_with("severity_number_") { lower[16..lower.len()].clone() } else { lower }
+    let last = name.len()
+    if last > 1 && name.byte(last - 1) >= 50 && name.byte(last - 1) <= 52 {
+        match name[0..last - 1].clone() {
+            "trace" | "debug" | "info" | "warn" | "error" | "fatal" =>
+                return severity_number(parse_severity(name[0..last - 1])) + name.byte(last - 1) - 49,
+            _ => {},
+        }
+    }
+    severity_number(parse_severity(name))
+}
+
 @derive(Copy, Eq, Show)
 pub enum WireFormat {
     JsonEachRow,
@@ -153,6 +179,19 @@ pub fn normalize_timestamp_ns(ts: i64) -> i64 {
     if ts > std.i64.MAX / scale { 0 } else { ts * scale }
 }
 
+// OTLP times are always nanoseconds: event time, else observed time, else ingest time.
+// 0 means unset; values above i64::MAX do not fit DateTime64(9) and count as unset.
+pub fn otlp_timestamp_ns(time_ns: u64, observed_ns: u64, now_ns: i64) -> i64 {
+    let max: u64 = 9223372036854775807
+    if time_ns > 0 && time_ns <= max {
+        time_ns.to_i64()
+    } else if observed_ns > 0 && observed_ns <= max {
+        observed_ns.to_i64()
+    } else {
+        now_ns
+    }
+}
+
 // Convert a normalized ClickStackLog into the full 16-column ClickStack/HyperDX OtelLogRow.
 pub fn to_otel_log_row(log: ClickStackLog) -> OtelLogRow {
     let attrs: Vec<KvPair> = []
@@ -182,7 +221,7 @@ pub fn to_otel_log_row(log: ClickStackLog) -> OtelLogRow {
         ResourceAttributes: res_attrs,
         ScopeSchemaUrl: "",
         ScopeName: "chvein",
-        ScopeVersion: "0.1.1",
+        ScopeVersion: VERSION,
         ScopeAttributes: [],
         LogAttributes: attrs,
         EventName: "",
@@ -214,6 +253,9 @@ pub struct RedactPolicy {
     pub redact_bearer_tokens: bool,
     pub redact_api_keys: bool,
     pub replacement: str,
+    // Key names to mask in addition to the built-in ones, and names never to mask.
+    pub extra_keys: Vec<str> = [],
+    pub allow_keys: Vec<str> = [],
 }
 
 pub fn default_redact_policy() -> RedactPolicy {

@@ -1,0 +1,266 @@
+namespace chvein.model
+
+// Settings that can come from an environment variable or a command-line flag.
+@derive(Copy, Eq)
+pub enum Setting {
+    Endpoint,
+    Database,
+    Table,
+    User,
+    Password,
+    Schema,
+    Format,
+    Compression,
+    GzipLevel,
+    BatchRows,
+    BatchBytes,
+    FlushMs,
+    Workers,
+    CreateTable,
+    Listen,
+    ListenHost,
+    ListenPort,
+    AuthToken,
+    TailFile,
+    CheckpointPath,
+    DlqPath,
+    MinStatus,
+    MinLatency,
+    MinSeverity,
+    MatchAny,
+    Include,
+    Exclude,
+    NoRedact,
+    RawText,
+}
+
+// One layer of explicitly given settings: .None means "not given, keep what the layer below says".
+// The environment fills one of these and the command line another; resolve_config stacks them.
+pub struct Overrides {
+    endpoint: Option<str> = .None,
+    database: Option<str> = .None,
+    table: Option<str> = .None,
+    user: Option<str> = .None,
+    password: Option<str> = .None,
+    schema: Option<SchemaMode> = .None,
+    format: Option<WireFormat> = .None,
+    compression: Option<Compression> = .None,
+    gzip_level: Option<u8> = .None,
+    batch_rows: Option<u64> = .None,
+    batch_bytes: Option<u64> = .None,
+    flush_ms: Option<u64> = .None,
+    workers: Option<u64> = .None,
+    create_table: Option<bool> = .None,
+    host: Option<str> = .None,
+    port: Option<u16> = .None,
+    auth_token: Option<str> = .None,
+    checkpoint_path: Option<str> = .None,
+    dlq_path: Option<str> = .None,
+    min_status: Option<i64> = .None,
+    min_latency_ms: Option<i64> = .None,
+    min_severity: Option<u8> = .None,
+    match_any: Option<bool> = .None,
+    include_pattern: Option<str> = .None,
+    exclude_pattern: Option<str> = .None,
+    no_redact: bool = false,
+    raw_text: Option<bool> = .None,
+    // Added to the files of the layers below, not a replacement for them.
+    tail_files: Vec<str> = [],
+}
+
+pub fn Overrides.new() -> Overrides {
+    Overrides {}
+}
+
+priv fn parse_uint(raw: str) -> u64 fails { ConfigError } {
+    std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ConfigError.BadArgument { detail: "invalid unsigned integer '$raw'" },
+    }
+}
+
+priv fn parse_int(raw: str) -> i64 fails { ConfigError } {
+    std.num.parse_i64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ConfigError.BadArgument { detail: "invalid integer '$raw'" },
+    }
+}
+
+priv fn parse_port(raw: str) -> u16 fails { ConfigError } {
+    let p = std.num.parse_u64(raw) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if p == 0 || p > 65535 {
+        fail ConfigError.BadArgument { detail: "invalid port '$raw' (must be 1..65535)" }
+    }
+    p.to_u16()
+}
+
+// Parse the text of one environment variable or flag into this layer.
+pub fn Overrides.set(mut o: Overrides, setting: Setting, raw: str) fails { ConfigError } {
+    match setting {
+        Setting.Endpoint => o.endpoint = .Some(raw.clone()),
+        Setting.Database => o.database = .Some(raw.clone()),
+        Setting.Table => o.table = .Some(raw.clone()),
+        Setting.User => o.user = .Some(raw.clone()),
+        Setting.Password => o.password = .Some(raw.clone()),
+        Setting.Schema => o.schema = .Some(parse_schema_mode_strict(raw)?),
+        Setting.Format => o.format = .Some(parse_wire_format_strict(raw)?),
+        Setting.Compression => o.compression = .Some(parse_compression_strict(raw)?),
+        Setting.GzipLevel => o.gzip_level = .Some(parse_gzip_level(raw)?),
+        Setting.BatchRows => o.batch_rows = .Some(parse_uint(raw)?),
+        Setting.BatchBytes => o.batch_bytes = .Some(parse_uint(raw)?),
+        Setting.FlushMs => o.flush_ms = .Some(parse_uint(raw)?),
+        Setting.Workers => o.workers = .Some(parse_uint(raw)?),
+        Setting.CreateTable => o.create_table = .Some(true),
+        Setting.Listen => {
+            // More than one ':' is an IPv6 address; keep it whole so that the host check explains it.
+            let colon = raw.find(":") catch { std.NotFound { .. } => raw.len() }
+            if colon < raw.len() && !raw[colon + 1..raw.len()].contains(":") {
+                o.port = .Some(parse_port(raw[colon + 1..raw.len()])?)
+                o.host = .Some(raw[0..colon].clone())
+            } else {
+                o.host = .Some(raw.clone())
+            }
+        },
+        Setting.ListenHost => o.host = .Some(raw.clone()),
+        Setting.ListenPort => o.port = .Some(parse_port(raw)?),
+        Setting.AuthToken => o.auth_token = .Some(raw.clone()),
+        Setting.TailFile => o.tail_files.push(raw.clone()),
+        Setting.CheckpointPath => o.checkpoint_path = .Some(raw.clone()),
+        Setting.DlqPath => o.dlq_path = .Some(raw.clone()),
+        Setting.MinStatus => o.min_status = .Some(parse_int(raw)?),
+        Setting.MinLatency => o.min_latency_ms = .Some(parse_int(raw)?),
+        Setting.MinSeverity => o.min_severity = .Some(severity_number(parse_severity_strict(raw)?)),
+        Setting.MatchAny => o.match_any = .Some(true),
+        Setting.Include => o.include_pattern = .Some(raw.clone()),
+        Setting.Exclude => o.exclude_pattern = .Some(raw.clone()),
+        Setting.NoRedact => o.no_redact = true,
+        Setting.RawText => o.raw_text = .Some(true),
+    }
+}
+
+priv fn put<T>(mut slot: T, move given: Option<T>) {
+    if move given is .Some(v) { slot = v }
+}
+
+// Overlay this layer on `cfg`.
+pub fn Overrides.apply(move o: Overrides, mut cfg: ServeConfig) {
+    put(mut cfg.ch.endpoint, move o.endpoint)
+    put(mut cfg.ch.database, move o.database)
+    put(mut cfg.ch.table, move o.table)
+    put(mut cfg.ch.user, move o.user)
+    put(mut cfg.ch.password, move o.password)
+    put(mut cfg.batch.schema, move o.schema)
+    put(mut cfg.batch.format, move o.format)
+    put(mut cfg.batch.compression, move o.compression)
+    put(mut cfg.batch.gzip_level, move o.gzip_level)
+    put(mut cfg.batch.max_rows, move o.batch_rows)
+    put(mut cfg.batch.max_bytes, move o.batch_bytes)
+    put(mut cfg.batch.flush_interval_ms, move o.flush_ms)
+    put(mut cfg.batch.raw_text, move o.raw_text)
+    put(mut cfg.workers, move o.workers)
+    put(mut cfg.create_table, move o.create_table)
+    put(mut cfg.host, move o.host)
+    put(mut cfg.port, move o.port)
+    put(mut cfg.auth_token, move o.auth_token)
+    put(mut cfg.checkpoint_path, move o.checkpoint_path)
+    put(mut cfg.retry.dlq_path, move o.dlq_path)
+    put(mut cfg.filter.min_status, move o.min_status)
+    put(mut cfg.filter.min_latency_ms, move o.min_latency_ms)
+    put(mut cfg.filter.min_severity, move o.min_severity)
+    put(mut cfg.filter.match_any, move o.match_any)
+    put(mut cfg.filter.include_pattern, move o.include_pattern)
+    put(mut cfg.filter.exclude_pattern, move o.exclude_pattern)
+    if o.no_redact {
+        cfg.policy.redact_emails = false
+        cfg.policy.redact_bearer_tokens = false
+        cfg.policy.redact_api_keys = false
+        cfg.policy.extra_keys = []
+    }
+    for f in move o.tail_files {
+        cfg.tail_files.push(move f)
+    }
+}
+
+// Quote a string so that parse_toml_config reads it back unchanged.
+priv fn toml_str(s: str) -> str {
+    let esc = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$esc\""
+}
+
+priv fn toml_array(items: Vec<str>) -> str {
+    let quoted = items.map { s => toml_str(s) }
+    "[${std.text.join(quoted, ", ")}]"
+}
+
+priv fn toml_secret(s: str) -> str {
+    if s.len() == 0 { "\"\"" } else { "\"********\"" }
+}
+
+// The resolved configuration as TOML, for check-config. Secrets are masked, everything else reads
+// back as the same configuration.
+pub fn render_config(cfg: ServeConfig) -> str {
+    let severity = match cfg.filter.min_severity {
+        0 | 1 => "trace",
+        5 => "debug",
+        9 => "info",
+        13 => "warn",
+        17 => "error",
+        _ => "fatal",
+    }
+    let format = match cfg.batch.format { WireFormat.JsonEachRow => "json", WireFormat.RowBinary => "rowbinary" }
+    let compression = match cfg.batch.compression { Compression.None => "none", Compression.Gzip => "gzip", Compression.Lz4 => "lz4" }
+    std.text.join([
+        "# Resolved configuration. ******** stands for a secret that is set.",
+        "[server]",
+        "host = ${toml_str(cfg.host)}",
+        "port = ${cfg.port}",
+        "auth_token = ${toml_secret(cfg.auth_token)}",
+        "max_queue_rows = ${cfg.max_queue_rows}",
+        "max_body_bytes = ${cfg.max_body_bytes}",
+        "workers = ${cfg.workers}",
+        "create_table = ${cfg.create_table}",
+        "",
+        "[clickhouse]",
+        "endpoint = ${toml_str(cfg.ch.endpoint)}",
+        "database = ${toml_str(cfg.ch.database)}",
+        "table = ${toml_str(cfg.ch.table)}",
+        "user = ${toml_str(cfg.ch.user)}",
+        "password = ${toml_secret(cfg.ch.password)}",
+        "timeout_ms = ${cfg.ch.timeout_ms}",
+        "",
+        "[batch]",
+        "max_rows = ${cfg.batch.max_rows}",
+        "max_bytes = ${cfg.batch.max_bytes}",
+        "flush_interval_ms = ${cfg.batch.flush_interval_ms}",
+        "format = \"$format\"",
+        "compression = \"$compression\"",
+        "schema = \"${schema_mode_name(cfg.batch.schema)}\"",
+        "gzip_level = ${cfg.batch.gzip_level}",
+        "raw_text = ${cfg.batch.raw_text}",
+        "",
+        "[filter]",
+        "min_status = ${cfg.filter.min_status}",
+        "min_latency_ms = ${cfg.filter.min_latency_ms}",
+        "min_severity = \"$severity\"",
+        "include_pattern = ${toml_str(cfg.filter.include_pattern)}",
+        "exclude_pattern = ${toml_str(cfg.filter.exclude_pattern)}",
+        "match_any = ${cfg.filter.match_any}",
+        "",
+        "[redact]",
+        "emails = ${cfg.policy.redact_emails}",
+        "bearer_tokens = ${cfg.policy.redact_bearer_tokens}",
+        "api_keys = ${cfg.policy.redact_api_keys}",
+        "replacement = ${toml_str(cfg.policy.replacement)}",
+        "extra_keys = ${toml_array(cfg.policy.extra_keys)}",
+        "allow_keys = ${toml_array(cfg.policy.allow_keys)}",
+        "",
+        "[retry]",
+        "max_retries = ${cfg.retry.max_retries}",
+        "base_backoff_ms = ${cfg.retry.base_backoff_ms}",
+        "max_backoff_ms = ${cfg.retry.max_backoff_ms}",
+        "dlq_path = ${toml_str(cfg.retry.dlq_path)}",
+        "",
+        "[tail]",
+        "files = ${toml_array(cfg.tail_files)}",
+        "checkpoint_path = ${toml_str(cfg.checkpoint_path)}",
+        "",
+    ], "\n")
+}

@@ -73,7 +73,7 @@ Like-for-like `JSONEachRow + Gzip` first, followed by chvein's native `RowBinary
 | chvein-native (1 worker) | RowBinary + LZ4 | 1,853.7 ms | 539,465 rows/s | 0.71 s | 22.9 MiB | 2.69 MiB* |
 | chvein-native (8 workers, 100k) | RowBinary + LZ4 | 691.7 ms | 1,445,812 rows/s | 0.84 s | 142.1 MiB | 2.69 MiB* |
 
-*Stripped binary sizes on x86_64-linux for v0.1.1-alpha: locally built `chvein-native` 2.69 MiB (used for these benchmarks), and portable downloads from [GitHub Releases](https://github.com/Aryainguz/chvein/releases): `chvein-linux-x86_64` 2.92 MiB and `chvein-small-linux-x86_64` 2.22 MiB. The earlier NDJSON matrix CSV recorded 2.07 MiB before `serve` and OTLP protobuf were added.
+*Stripped binary sizes on x86_64-linux for v0.1.1-alpha: locally built `chvein-native` 2.69 MiB (used for these benchmarks), and portable downloads from [GitHub Releases](https://github.com/Aryainguz/chvein/releases): `chvein-linux-x86_64` 2.91 MiB and `chvein-small-linux-x86_64` 2.22 MiB. The earlier NDJSON matrix CSV recorded 2.07 MiB before `serve` and OTLP protobuf were added.
 †OTel Collector Contrib ran without filter/redaction processors in this NDJSON filelog test and therefore inserted all 1,000,000 rows instead of 567,405.
 
 ### 1M OTLP/HTTP Protobuf+Gzip -> ClickStack 16-column `otel_logs` (8 keep-alive senders)

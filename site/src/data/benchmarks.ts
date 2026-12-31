@@ -202,7 +202,7 @@ export const WORKER_SCALING: WorkerRow[] = [
 export const BINARY_SIZES = [
   { name: 'chvein-small-linux-x86_64 (release download)', sizeMib: 2.22, note: 'Portable size-optimized build', isChvein: true },
   { name: 'chvein-native (--release --lto=full + strip)', sizeMib: 2.69, note: 'Local build optimized for the host CPU', isChvein: true },
-  { name: 'chvein-linux-x86_64 (release download)', sizeMib: 2.92, note: 'Portable x86-64 build', isChvein: true },
+  { name: 'chvein-linux-x86_64 (release download)', sizeMib: 2.91, note: 'Portable x86-64 build', isChvein: true },
   { name: 'Rust 1.85 baseline (minimal shipper)', sizeMib: 0.68, note: 'NDJSON-only custom baseline', isChvein: false },
   { name: 'Go 1.27 baseline (minimal shipper)', sizeMib: 9.59, note: 'NDJSON-only custom baseline', isChvein: false },
   { name: 'Vector 0.64.0 (official release)', sizeMib: 161.7, note: 'Full multi-sink collector', isChvein: false },

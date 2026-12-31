@@ -81,3 +81,16 @@ pub fn CompiledFilter.matches(f: CompiledFilter, log: vein.model.ClickStackLog) 
     }
     true
 }
+
+pub fn compile_filter_or_default(cfg: vein.model.FilterConfig) -> CompiledFilter {
+    compile_filter(cfg) catch {
+        regex.Refused { .. } => CompiledFilter {
+            min_status: cfg.min_status,
+            min_latency_ms: cfg.min_latency_ms,
+            min_severity: cfg.min_severity,
+            match_any: cfg.match_any,
+            include_rx: .None,
+            exclude_rx: .None,
+        }
+    }
+}

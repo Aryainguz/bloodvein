@@ -25,6 +25,7 @@ pub struct CliConfig {
     pub tail_files: Vec<str>,
     pub create_table: bool,
     pub workers: u64,
+    pub workers_set: bool,
     pub dry_run: bool,
     pub show_help: bool,
     pub show_version: bool,
@@ -83,6 +84,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         tail_files: [],
         create_table: false,
         workers: std.num.parse_u64(env_or("VEIN_WORKERS", "1")) catch { std.Malformed { .. } | std.Overflow { .. } => 1 },
+        workers_set: env_or("VEIN_WORKERS", "").len() > 0,
         dry_run: false,
         show_help: false,
         show_version: false,
@@ -126,6 +128,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         } else if a == "--workers" && i + 1 < n {
             i += 1
             cfg.workers = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+            cfg.workers_set = true
         } else if a == "--config" && i + 1 < n {
             i += 1
             cfg.config_path = args[i].clone()
@@ -423,7 +426,7 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, vein.tail.OtlpError 
                 d.retry = cfg.retry.clone()
                 d.checkpoint_path = cfg.checkpoint_path.clone()
                 d.create_table = cfg.create_table
-                d.workers = cfg.workers
+                d.workers = if cfg.workers_set { cfg.workers } else { 0 }
                 d
             }
             for tf in cfg.tail_files {

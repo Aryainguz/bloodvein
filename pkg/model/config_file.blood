@@ -210,20 +210,27 @@ pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
     cfg
 }
 
+priv fn env_primary_or_legacy(primary: str, legacy: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(primary) {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { std.sys.Env.var(legacy) },
+        .None => std.sys.Env.var(legacy),
+    }
+}
+
 pub fn apply_env_overrides(mut cfg: ServeConfig) needs { std.sys.Env } {
-    if std.sys.Env.var("VEIN_CLICKHOUSE_ENDPOINT") is .Some(v) && v.len() > 0 { cfg.ch.endpoint = v }
-    if std.sys.Env.var("VEIN_CLICKHOUSE_DATABASE") is .Some(v) && v.len() > 0 { cfg.ch.database = v }
-    if std.sys.Env.var("VEIN_CLICKHOUSE_TABLE") is .Some(v) && v.len() > 0 { cfg.ch.table = v }
-    if std.sys.Env.var("VEIN_CLICKHOUSE_USER") is .Some(v) && v.len() > 0 { cfg.ch.user = v }
-    if std.sys.Env.var("VEIN_CLICKHOUSE_PASSWORD") is .Some(v) && v.len() > 0 { cfg.ch.password = v }
-    if std.sys.Env.var("VEIN_LISTEN_HOST") is .Some(v) && v.len() > 0 { cfg.host = v }
-    if std.sys.Env.var("VEIN_LISTEN_PORT") is .Some(v) && v.len() > 0 {
+    if env_primary_or_legacy("CHVEIN_CLICKHOUSE_ENDPOINT", "VEIN_CLICKHOUSE_ENDPOINT") is .Some(v) && v.len() > 0 { cfg.ch.endpoint = v }
+    if env_primary_or_legacy("CHVEIN_CLICKHOUSE_DATABASE", "VEIN_CLICKHOUSE_DATABASE") is .Some(v) && v.len() > 0 { cfg.ch.database = v }
+    if env_primary_or_legacy("CHVEIN_CLICKHOUSE_TABLE", "VEIN_CLICKHOUSE_TABLE") is .Some(v) && v.len() > 0 { cfg.ch.table = v }
+    if env_primary_or_legacy("CHVEIN_CLICKHOUSE_USER", "VEIN_CLICKHOUSE_USER") is .Some(v) && v.len() > 0 { cfg.ch.user = v }
+    if env_primary_or_legacy("CHVEIN_CLICKHOUSE_PASSWORD", "VEIN_CLICKHOUSE_PASSWORD") is .Some(v) && v.len() > 0 { cfg.ch.password = v }
+    if env_primary_or_legacy("CHVEIN_LISTEN_HOST", "VEIN_LISTEN_HOST") is .Some(v) && v.len() > 0 { cfg.host = v }
+    if env_primary_or_legacy("CHVEIN_LISTEN_PORT", "VEIN_LISTEN_PORT") is .Some(v) && v.len() > 0 {
         let p = std.num.parse_u64(v) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
         if p > 0 && p <= 65535 { cfg.port = p.to_u16() }
     }
-    if std.sys.Env.var("VEIN_SCHEMA") is .Some(v) && v.len() > 0 { cfg.batch.schema = parse_schema_mode(v) }
-    if std.sys.Env.var("VEIN_DLQ_PATH") is .Some(v) && v.len() > 0 { cfg.retry.dlq_path = v }
-    if std.sys.Env.var("VEIN_CHECKPOINT_PATH") is .Some(v) && v.len() > 0 { cfg.checkpoint_path = v }
+    if env_primary_or_legacy("CHVEIN_SCHEMA", "VEIN_SCHEMA") is .Some(v) && v.len() > 0 { cfg.batch.schema = parse_schema_mode(v) }
+    if env_primary_or_legacy("CHVEIN_DLQ_PATH", "VEIN_DLQ_PATH") is .Some(v) && v.len() > 0 { cfg.retry.dlq_path = v }
+    if env_primary_or_legacy("CHVEIN_CHECKPOINT_PATH", "VEIN_CHECKPOINT_PATH") is .Some(v) && v.len() > 0 { cfg.checkpoint_path = v }
 }
 
 pub fn validate_serve_config(cfg: ServeConfig) fails { ConfigError } {

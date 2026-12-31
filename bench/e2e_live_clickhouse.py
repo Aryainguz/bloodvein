@@ -2,8 +2,8 @@
 """True end-to-end integration test suite for vein against a live ClickHouse server."""
 import os, subprocess, tempfile, shutil, urllib.request, json
 
-CH_URL = os.environ.get("VEIN_TEST_CH_URL", "http://127.0.0.1:18123")
-VEIN = os.environ.get("VEIN_BIN", "/workspace/vein/bin/vein-native")
+CH_URL = os.environ.get("VEIN_TEST_CH_URL", os.environ.get("CLICKHOUSE_URL", "http://127.0.0.1:18123"))
+VEIN = os.environ.get("VEIN_BIN", os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin", "vein-native")))
 
 def ch_post(sql):
     req = urllib.request.Request(CH_URL + "/", data=sql.encode(), method="POST")

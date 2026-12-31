@@ -1,16 +1,18 @@
-# Full local ClickStack-ready demo: ClickHouse + chvein serve (+ optional HyperDX UI)
+# Local ClickStack-ready demo: ClickHouse + chvein serve (+ optional HyperDX UI)
+# All host ports bind to 127.0.0.1 only because the local ClickHouse demo has no password.
+#
 # Usage:
 #   ./scripts/build-release.sh
 #   docker compose -f deploy/docker-compose.yml up -d
-#   # Optional HyperDX UI on http://localhost:8080:
+#   # Optional HyperDX UI on http://127.0.0.1:8080:
 #   docker compose -f deploy/docker-compose.yml --profile hyperdx up -d
 
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:latest
+    image: clickhouse/clickhouse-server:26.11-alpine
     ports:
-      - "18123:8123"
-      - "19000:9000"
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
     environment:
       CLICKHOUSE_DB: default
       CLICKHOUSE_USER: default
@@ -32,7 +34,7 @@ services:
       clickhouse:
         condition: service_healthy
     ports:
-      - "4318:4318"
+      - "127.0.0.1:4318:4318"
     environment:
       CHVEIN_CLICKHOUSE_ENDPOINT: http://clickhouse:8123
       CHVEIN_CLICKHOUSE_DATABASE: default
@@ -55,17 +57,17 @@ services:
     deploy:
       resources:
         limits:
-          memory: 128M
+          memory: 256M
     restart: unless-stopped
 
   hyperdx:
-    image: docker.hyperdx.io/hyperdx/hyperdx-local:latest
+    image: docker.hyperdx.io/hyperdx/hyperdx-local:2
     profiles: ["hyperdx"]
     depends_on:
       clickhouse:
         condition: service_healthy
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       CLICKHOUSE_HOST: http://clickhouse:8123
       CLICKHOUSE_USER: default

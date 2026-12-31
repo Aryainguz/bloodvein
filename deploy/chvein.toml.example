@@ -1,14 +1,14 @@
-# chvein production configuration (TOML)
+# chvein configuration (TOML)
 # Environment variables (CHVEIN_CLICKHOUSE_*, CHVEIN_LISTEN_*, CHVEIN_SCHEMA, CHVEIN_DLQ_PATH, CHVEIN_CHECKPOINT_PATH)
-# override values in this file.
+# and explicit CLI flags override values in this file.
 
 [server]
-host = "0.0.0.0"
+host = "127.0.0.1"        # Use "0.0.0.0" inside containers/pods behind a VPC or reverse proxy
 port = 4318
-max_queue_rows = 200000
+max_queue_rows = 1000000
 max_body_bytes = 16777216
-workers = 0               # 0 = auto-detect CPU cores
-create_table = true       # auto-create ClickStack otel_logs table on startup
+workers = 0               # 0 = auto-detect CPU cores (capped at 8 shards)
+create_table = true       # Set to false when using a least-privilege insert-only ClickHouse user
 
 [clickhouse]
 endpoint = "http://127.0.0.1:8123"
@@ -45,8 +45,8 @@ replacement = "[REDACTED]"
 max_retries = 3
 base_backoff_ms = 100
 max_backoff_ms = 5000
-dlq_path = "/var/spool/chvein/dlq"
+dlq_path = "/tmp/chvein/dlq"
 
 [tail]
 files = []
-checkpoint_path = "/var/lib/chvein/chvein.ckpt"
+checkpoint_path = "/tmp/chvein/chvein.ckpt"

@@ -1,3 +1,20 @@
+# Kubernetes DaemonSet for chvein (OTLP/HTTP ingest gateway on port 4318)
+#
+# Prerequisites:
+#   1. Create the namespace & ClickHouse credentials secret BEFORE applying this manifest:
+#        kubectl create namespace observability
+#        kubectl -n observability create secret generic chvein-clickhouse-creds \
+#          --from-literal=user=chvein_writer \
+#          --from-literal=password='REPLACE_WITH_STRONG_PASSWORD'
+#   2. If using a least-privilege insert-only ClickHouse user, pre-create the table with
+#      schema/clickstack_otel_logs.sql and set create_table = false below.
+#   3. Apply:
+#        kubectl apply -f deploy/k8s-daemonset.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: observability
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -8,9 +25,9 @@ data:
     [server]
     host = "0.0.0.0"
     port = 4318
-    max_queue_rows = 200000
+    max_queue_rows = 1000000
     max_body_bytes = 16777216
-    create_table = true
+    create_table = false
 
     [clickhouse]
     endpoint = "http://clickhouse.observability.svc.cluster.local:8123"
@@ -36,6 +53,10 @@ data:
     base_backoff_ms = 100
     max_backoff_ms = 5000
     dlq_path = "/var/lib/chvein/dlq"
+
+    [tail]
+    files = []
+    checkpoint_path = "/var/lib/chvein/chvein.ckpt"
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -57,27 +78,30 @@ spec:
         prometheus.io/port: "4318"
         prometheus.io/path: "/metrics"
     spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
       containers:
         - name: chvein
-          image: ghcr.io/aryainguz/chvein:latest
+          image: ghcr.io/aryainguz/chvein:v0.1.0-alpha
           args: ["serve", "--config", "/etc/chvein/chvein.toml"]
           ports:
             - name: otlp-http
               containerPort: 4318
-              hostPort: 4318
           env:
             - name: CHVEIN_CLICKHOUSE_USER
               valueFrom:
                 secretKeyRef:
                   name: chvein-clickhouse-creds
                   key: user
-                  optional: true
             - name: CHVEIN_CLICKHOUSE_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: chvein-clickhouse-creds
                   key: password
-                  optional: true
           livenessProbe:
             httpGet:
               path: /healthz
@@ -92,11 +116,11 @@ spec:
             periodSeconds: 5
           resources:
             requests:
-              cpu: 50m
-              memory: 32Mi
+              cpu: 100m
+              memory: 64Mi
             limits:
-              cpu: "1"
-              memory: 128Mi
+              cpu: "2"
+              memory: 256Mi
           securityContext:
             runAsNonRoot: true
             readOnlyRootFilesystem: true
@@ -107,18 +131,10 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/chvein
-            - name: varlog
-              mountPath: /var/log/pods
-              readOnly: true
       volumes:
         - name: config
           configMap:
             name: chvein-config
         - name: state
-          hostPath:
-            path: /var/lib/chvein
-            type: DirectoryOrCreate
-        - name: varlog
-          hostPath:
-            path: /var/log/pods
-            type: Directory
+          emptyDir:
+            sizeLimit: 1Gi

@@ -1,0 +1,9 @@
+.git
+.github
+site
+bench
+docs
+target
+**/node_modules
+bin/chvein-native
+bin/chvein-small

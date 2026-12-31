@@ -1,1 +1,4 @@
 * text=auto eol=lf
+site/** linguist-vendored
+bench/** linguist-documentation
+docs/** linguist-documentation

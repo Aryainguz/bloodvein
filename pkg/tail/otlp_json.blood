@@ -221,15 +221,15 @@ priv fn push_json_entry(
     let (key, (s, e)) = read_json_key_value(mut p)?
     std.json.push_str(mut out, key)
     out.push_byte(58)
-    if is_sensitive_key(key, policy) {
-        std.json.push_str(mut out, policy.replacement)
-    } else if s == e {
+    if s == e {
         out.push_str("null")
-    } else {
-        let raw = src[s..e]
-        let vp = std.json.Pull.new(raw)
-        push_json_value(raw, mut vp, depth, policy, mut out)?
+        return
     }
+    let at = out.len()
+    let raw = src[s..e]
+    let vp = std.json.Pull.new(raw)
+    push_json_value(raw, mut vp, depth, policy, mut out)?
+    mask_nested(key, at, policy, mut out)
 }
 
 // A KeyValue as its key and the bounds of its still encoded value (empty when absent), since

@@ -224,7 +224,7 @@ pub fn to_otel_log_row(log: ClickStackLog) -> OtelLogRow {
         ResourceAttributes: res_attrs,
         ScopeSchemaUrl: "",
         ScopeName: "chvein",
-        ScopeVersion: "0.1.1",
+        ScopeVersion: VERSION,
         ScopeAttributes: [],
         LogAttributes: attrs,
         EventName: "",
@@ -256,6 +256,9 @@ pub struct RedactPolicy {
     pub redact_bearer_tokens: bool,
     pub redact_api_keys: bool,
     pub replacement: str,
+    // Key names to mask in addition to the built-in ones, and names never to mask.
+    pub extra_keys: Vec<str> = [],
+    pub allow_keys: Vec<str> = [],
 }
 
 pub fn default_redact_policy() -> RedactPolicy {

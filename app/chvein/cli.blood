@@ -1,0 +1,423 @@
+namespace chvein
+
+@derive(Copy, Eq)
+pub enum Command {
+    Ship,
+    Otlp,
+    Serve,
+    Init,
+    DlqReplay,
+    CheckConfig,
+    Bench,
+}
+
+const COMMANDS: [Command; 7] = [
+    Command.Ship, Command.Otlp, Command.Serve, Command.Init, Command.DlqReplay, Command.CheckConfig, Command.Bench,
+]
+
+pub fn command_name(c: Command) -> str {
+    match c {
+        Command.Ship => "ship",
+        Command.Otlp => "otlp",
+        Command.Serve => "serve",
+        Command.Init => "init",
+        Command.DlqReplay => "dlq-replay",
+        Command.CheckConfig => "check-config",
+        Command.Bench => "bench",
+    }
+}
+
+// Positional argument as shown in the usage line; empty if the command takes none.
+priv fn command_operand(c: Command) -> str {
+    match c {
+        Command.Ship | Command.Bench => "[FILE]",
+        Command.Otlp => "<FILE>",
+        Command.DlqReplay => "<DIR>",
+        Command.Serve | Command.Init | Command.CheckConfig => "",
+    }
+}
+
+priv fn command_summary(c: Command) -> str {
+    match c {
+        Command.Ship => "Send an NDJSON file (or stdin, with no FILE or '-') to ClickHouse",
+        Command.Otlp => "Send one OTLP /v1/logs payload file (protobuf or JSON, optionally gzipped)",
+        Command.Serve => "Run the OTLP/HTTP gateway and file tailer until SIGINT or SIGTERM",
+        Command.Init => "Create the logs table in ClickHouse if it does not exist",
+        Command.DlqReplay => "Send dead-lettered *.dlq batches again, deleting each once accepted",
+        Command.CheckConfig => "Validate the configuration `serve` would use and print it with secrets masked",
+        Command.Bench => "Run the pipeline without ClickHouse and report throughput",
+    }
+}
+
+// What a flag or environment variable changes.
+@derive(Copy)
+priv enum Target {
+    Config(chvein.model.Setting),
+    ConfigFile,
+    DryRun,
+    MaxMalformedPercent,
+}
+
+// One row per option. Parsing, environment variables, per-command checks and --help all read this
+// table, so adding an option means adding a Setting (or Target) and a row.
+priv struct OptionSpec {
+    // Empty for settings that only the environment can give.
+    flag: str,
+    // Placeholder shown in --help; empty for switches.
+    value: str,
+    env: str,
+    target: Target,
+    // Commands that accept the flag. An environment variable is checked for all of them, and has no
+    // effect on a command that does not use the setting.
+    commands: Vec<Command>,
+    help: str,
+}
+
+priv fn option_specs() -> Vec<OptionSpec> {
+    let all = COMMANDS.to_vec()
+    let connected = [Command.Ship, Command.Otlp, Command.Serve, Command.Init, Command.DlqReplay, Command.CheckConfig].to_vec()
+    let pipeline = [Command.Ship, Command.Otlp, Command.Serve, Command.CheckConfig, Command.Bench].to_vec()
+    let encoded = [Command.Ship, Command.Otlp, Command.Serve, Command.DlqReplay, Command.CheckConfig, Command.Bench].to_vec()
+    let parallel = [Command.Ship, Command.Serve, Command.CheckConfig, Command.Bench].to_vec()
+    let resumable = [Command.Ship, Command.Serve, Command.CheckConfig].to_vec()
+    let server = [Command.Serve, Command.CheckConfig].to_vec()
+    let creating = [Command.Ship, Command.Otlp, Command.Serve, Command.DlqReplay, Command.CheckConfig].to_vec()
+    [
+        OptionSpec { flag: "--config", value: "FILE", env: "CHVEIN_CONFIG", target: .ConfigFile, commands: all.clone(),
+            help: "TOML file; [server] and [tail] only affect serve" },
+
+        OptionSpec { flag: "--endpoint", value: "URL", env: "CHVEIN_CLICKHOUSE_ENDPOINT", target: .Config(.Endpoint), commands: connected.clone(),
+            help: "ClickHouse HTTP endpoint, http:// only" },
+        OptionSpec { flag: "--database", value: "DB", env: "CHVEIN_CLICKHOUSE_DATABASE", target: .Config(.Database), commands: connected.clone(),
+            help: "ClickHouse database" },
+        OptionSpec { flag: "--table", value: "TABLE", env: "CHVEIN_CLICKHOUSE_TABLE", target: .Config(.Table), commands: connected.clone(),
+            help: "ClickHouse table" },
+        OptionSpec { flag: "--user", value: "USER", env: "CHVEIN_CLICKHOUSE_USER", target: .Config(.User), commands: connected.clone(),
+            help: "ClickHouse user" },
+        OptionSpec { flag: "--password", value: "PASS", env: "CHVEIN_CLICKHOUSE_PASSWORD", target: .Config(.Password), commands: connected.clone(),
+            help: "ClickHouse password; visible in the process list, prefer the variable or TOML" },
+        OptionSpec { flag: "--schema", value: "NAME", env: "CHVEIN_SCHEMA", target: .Config(.Schema), commands: all.clone(),
+            help: "Table layout: clickstack (16 columns) or compact (11 columns)" },
+        OptionSpec { flag: "--create-table", value: "", env: "", target: .Config(.CreateTable), commands: move creating,
+            help: "Create the table first if it does not exist" },
+
+        OptionSpec { flag: "--listen", value: "HOST:PORT", env: "", target: .Config(.Listen), commands: server.clone(),
+            help: "Address to listen on; 0.0.0.0 means all interfaces" },
+        OptionSpec { flag: "", value: "HOST", env: "CHVEIN_LISTEN_HOST", target: .Config(.ListenHost), commands: server.clone(),
+            help: "Host part of --listen" },
+        OptionSpec { flag: "", value: "PORT", env: "CHVEIN_LISTEN_PORT", target: .Config(.ListenPort), commands: server.clone(),
+            help: "Port part of --listen" },
+        OptionSpec { flag: "", value: "TOKEN", env: "CHVEIN_AUTH_TOKEN", target: .Config(.AuthToken), commands: server.clone(),
+            help: "Require 'Authorization: Bearer TOKEN' on POST /v1/logs; no flag, argv is public" },
+        OptionSpec { flag: "--tail", value: "FILE", env: "", target: .Config(.TailFile), commands: move server,
+            help: "NDJSON file to follow; repeatable, adds to [tail] files" },
+
+        OptionSpec { flag: "--format", value: "NAME", env: "CHVEIN_FORMAT", target: .Config(.Format), commands: encoded.clone(),
+            help: "Insert format: json or rowbinary" },
+        OptionSpec { flag: "--compression", value: "NAME", env: "CHVEIN_COMPRESSION", target: .Config(.Compression), commands: move encoded,
+            help: "Batch compression: none, gzip or lz4" },
+        OptionSpec { flag: "--gzip-level", value: "N", env: "", target: .Config(.GzipLevel), commands: pipeline.clone(),
+            help: "gzip level, 1 to 9" },
+        OptionSpec { flag: "--batch-rows", value: "N", env: "", target: .Config(.BatchRows), commands: pipeline.clone(),
+            help: "Send a batch at this many rows" },
+        OptionSpec { flag: "--batch-bytes", value: "N", env: "", target: .Config(.BatchBytes), commands: pipeline.clone(),
+            help: "Send a batch at this many uncompressed bytes" },
+        OptionSpec { flag: "--flush-ms", value: "N", env: "", target: .Config(.FlushMs), commands: pipeline.clone(),
+            help: "Send a partial batch after this many milliseconds; 0 waits for a full one" },
+        OptionSpec { flag: "--workers", value: "N", env: "CHVEIN_WORKERS", target: .Config(.Workers), commands: move parallel,
+            help: "Worker threads, 0 for one per core; stdin is always read by one" },
+
+        OptionSpec { flag: "--min-status", value: "N", env: "", target: .Config(.MinStatus), commands: pipeline.clone(),
+            help: "Keep records with at least this HTTP status" },
+        OptionSpec { flag: "--min-latency", value: "MS", env: "", target: .Config(.MinLatency), commands: pipeline.clone(),
+            help: "Keep records with at least this latency_ms" },
+        OptionSpec { flag: "--min-severity", value: "LEVEL", env: "", target: .Config(.MinSeverity), commands: pipeline.clone(),
+            help: "trace (keeps all), debug, info, warn, error or fatal" },
+        OptionSpec { flag: "--include", value: "REGEX", env: "", target: .Config(.Include), commands: pipeline.clone(),
+            help: "Keep records whose body, path or service matches" },
+        OptionSpec { flag: "--exclude", value: "REGEX", env: "", target: .Config(.Exclude), commands: pipeline.clone(),
+            help: "Drop records whose body or path matches; wins over the rest" },
+        OptionSpec { flag: "--match-any", value: "", env: "", target: .Config(.MatchAny), commands: pipeline.clone(),
+            help: "Keep a record if any filter above matches, instead of all" },
+        OptionSpec { flag: "--no-redact", value: "", env: "", target: .Config(.NoRedact), commands: move pipeline,
+            help: "Turn off all masking of secrets and e-mail addresses" },
+
+        OptionSpec { flag: "--checkpoint", value: "PATH", env: "CHVEIN_CHECKPOINT_PATH", target: .Config(.CheckpointPath), commands: move resumable,
+            help: "Remember file positions here and resume from them" },
+        OptionSpec { flag: "--dlq", value: "DIR", env: "CHVEIN_DLQ_PATH", target: .Config(.DlqPath),
+            commands: [Command.Ship, Command.Otlp, Command.Serve, Command.CheckConfig, Command.Bench].to_vec(),
+            help: "Keep undeliverable batches and malformed lines here" },
+        OptionSpec { flag: "--max-malformed-percent", value: "N", env: "", target: .MaxMalformedPercent, commands: [Command.Ship, Command.Bench].to_vec(),
+            help: "Exit 1 if more lines than this are malformed, 0 to 100" },
+        OptionSpec { flag: "--dry-run", value: "", env: "", target: .DryRun, commands: [Command.Ship].to_vec(),
+            help: "Parse, filter and encode, but send nothing and leave the checkpoint alone" },
+    ].to_vec()
+}
+
+pub struct Invocation {
+    pub cmd: Command,
+    // Input file or directory; .None and "-" mean stdin where that is allowed.
+    pub input: Option<str>,
+    pub config_path: str,
+    pub dry_run: bool,
+    pub max_malformed_percent: u64,
+    pub flags: chvein.model.Overrides,
+}
+
+pub enum Cli {
+    Help(Option<Command>),
+    Version,
+    Run(Invocation),
+}
+
+priv fn find_command(name: str) -> Option<Command> {
+    for c in COMMANDS {
+        if command_name(c) == name { return .Some(c) }
+    }
+    .None
+}
+
+// Turn the arguments into an invocation, or explain what is wrong with them (exit code 2).
+pub fn parse_cli(args: [str]) -> Result<Cli, str> {
+    if args.len() == 0 { return .Ok(.Help(.None)) }
+    let first = args[0]
+    if first == "-h" || first == "--help" { return .Ok(.Help(.None)) }
+    if first == "help" { return .Ok(.Help(if args.len() > 1 { find_command(args[1]) } else { .None })) }
+    if first == "-V" || first == "--version" || first == "version" { return .Ok(.Version) }
+    let .Some(cmd) = find_command(first) else {
+        return .Err(if first.starts_with("-") {
+            "missing subcommand before flag '${flag_name(first)}' (try: chvein --help)"
+        } else {
+            let names = COMMANDS.to_vec().map { c => command_name(c) }
+            "unknown command '$first' (expected: ${std.text.join(names, ", ")})"
+        })
+    }
+    let cname = command_name(cmd)
+    let specs = option_specs()
+    let inv = Invocation {
+        cmd: cmd, input: .None, config_path: "", dry_run: false, max_malformed_percent: 10, flags: chvein.model.Overrides.new(),
+    }
+    let has_checkpoint = false
+
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "-h" || arg == "--help" { return .Ok(.Help(.Some(cmd))) }
+        if arg == "-V" || arg == "--version" { return .Ok(.Version) }
+        if !arg.starts_with("-") || arg == "-" {
+            if arg.len() == 0 { return .Err("empty argument; expected a path or a flag") }
+            if command_operand(cmd).len() == 0 || inv.input.is_some() {
+                return .Err("unexpected argument '$arg' for $cname (try: chvein $cname --help)")
+            }
+            inv.input = .Some(arg.clone())
+            continue
+        }
+
+        let flag = flag_name(arg)
+        let found = specs.find_index { s => s.flag == flag }
+        let .Some(at) = found else { return .Err("unknown flag '$flag' (try: chvein $cname --help)") }
+        let spec = specs[at]
+        if !spec.commands.contains(cmd) {
+            return .Err("flag '$flag' does not apply to $cname (try: chvein $cname --help)")
+        }
+        // Both --flag=value and --flag value.
+        let inline = arg.len() > flag.len()
+        let value = ""
+        if spec.value.len() == 0 {
+            if inline { return .Err("flag '$flag' does not take a value") }
+        } else if inline {
+            value = arg[flag.len() + 1..arg.len()].clone()
+        } else if i < args.len() {
+            value = args[i].clone()
+            i += 1
+        } else {
+            return .Err("missing value for flag '$flag'")
+        }
+
+        match spec.target {
+            .Config(setting) => {
+                let res = try { inv.flags.set(setting, value)? }
+                if res is .Err(e) { return .Err("invalid $flag: ${chvein.model.describe_config_error(e)}") }
+                if setting == chvein.model.Setting.CheckpointPath { has_checkpoint = true }
+            },
+            .ConfigFile => {
+                if value.len() == 0 { return .Err("invalid --config: the path is empty") }
+                inv.config_path = value
+            },
+            .DryRun => inv.dry_run = true,
+            .MaxMalformedPercent => {
+                let pct = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => 101 }
+                if pct > 100 { return .Err("--max-malformed-percent must be in 0..100") }
+                inv.max_malformed_percent = pct
+            },
+        }
+    }
+    if inv.input.is_none() && command_operand(cmd).starts_with("<") {
+        return .Err("$cname needs a path: chvein $cname ${command_operand(cmd)}")
+    }
+    if has_checkpoint && cmd == Command.Ship && (inv.input ?? "-") == "-" {
+        return .Err("--checkpoint needs a FILE; stdin cannot be resumed")
+    }
+    .Ok(.Run(inv))
+}
+
+// The part of an argument that is safe to repeat in a message: not a value after '=', nor one glued
+// to a short flag (-pS3cret).
+priv fn flag_name(arg: str) -> str {
+    if !arg.starts_with("--") { return arg[0..arg.floor_char_boundary(std.num.min(arg.len(), 2))].clone() }
+    let eq = arg.find("=") catch { std.NotFound { .. } => arg.len() }
+    arg[0..eq].clone()
+}
+
+priv fn env_layer(mut config_path: str) -> Result<chvein.model.Overrides, str> needs { std.sys.Env } {
+    let layer = chvein.model.Overrides.new()
+    for spec in option_specs() {
+        if spec.env.len() == 0 { continue }
+        let .Some(value) = std.sys.Env.var(spec.env) else { continue }
+        if value.len() == 0 {
+            // An empty variable means "not given", except where that would silently drop protection.
+            if spec.env == "CHVEIN_AUTH_TOKEN" { return .Err("CHVEIN_AUTH_TOKEN is set but empty; unset it to run without authentication") }
+            continue
+        }
+        match spec.target {
+            .Config(setting) => {
+                let res = try { layer.set(setting, value)? }
+                if res is .Err(e) { return .Err("invalid ${spec.env}: ${chvein.model.describe_config_error(e)}") }
+            },
+            .ConfigFile => if config_path.len() == 0 { config_path = value },
+            .DryRun | .MaxMalformedPercent => {},
+        }
+    }
+    .Ok(layer)
+}
+
+priv fn runs_server(cmd: Command) -> bool {
+    cmd == Command.Serve || cmd == Command.CheckConfig
+}
+
+priv fn default_config(cmd: Command) -> chvein.model.ServeConfig {
+    if runs_server(cmd) { chvein.model.default_serve_config() } else { chvein.model.default_ship_config() }
+}
+
+// The one place where a configuration comes together, for every command:
+// defaults -> TOML file -> CHVEIN_* environment -> flags.
+pub fn resolve_config(move inv: Invocation) -> Result<chvein.model.ServeConfig, str> needs { std.sys.Env, std.sys.Fs } {
+    let Invocation { cmd, input: _, config_path, dry_run, max_malformed_percent: _, flags } = inv
+    let path = config_path
+    let env = match env_layer(mut path) {
+        .Ok(layer) => layer,
+        .Err(e) => return .Err(e),
+    }
+    let cfg = default_config(cmd)
+    if path.len() > 0 {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => return .Err("failed to read config file '$path'"),
+            std.Malformed { .. } => return .Err("config file '$path' is not valid UTF-8"),
+        }
+        let res = try { chvein.model.apply_toml(mut cfg, text)? }
+        if res is .Err(e) { return .Err("$path: ${chvein.model.describe_config_error(e)}") }
+        if !runs_server(cmd) {
+            // [server] and [tail] describe the daemon. Its checkpoint in particular must not be shared.
+            let d = default_config(cmd)
+            cfg.workers = d.workers
+            cfg.create_table = d.create_table
+            cfg.checkpoint_path = d.checkpoint_path
+            cfg.tail_files = d.tail_files
+        }
+    }
+    env.apply(mut cfg)
+    flags.apply(mut cfg)
+    if dry_run || cmd == Command.Bench {
+        // Nothing is delivered, so a later real run must still start where the last real one ended.
+        cfg.checkpoint_path = ""
+    }
+
+    let valid = try {
+        chvein.model.validate_serve_config(cfg)?
+        if runs_server(cmd) {
+            let _ = chvein.tail.parse_listen_host(cfg.host)?
+        }
+    }
+    if valid is .Err(e) { return .Err(chvein.model.describe_config_error(e)) }
+    let filter = try { chvein.pipe.compile_filter(cfg.filter)? }
+    if filter is .Err(e) { return .Err("invalid include or exclude pattern: ${e.why}") }
+    .Ok(cfg)
+}
+
+// The default of a setting as shown in --help, read from the real defaults.
+priv fn default_text(target: Target, d: chvein.model.ServeConfig) -> str {
+    let .Config(setting) = target else {
+        return match target { .MaxMalformedPercent => "10", _ => "" }
+    }
+    match setting {
+        .Endpoint => d.ch.endpoint.clone(),
+        .Database => d.ch.database.clone(),
+        .Table => d.ch.table.clone(),
+        .User => d.ch.user.clone(),
+        .Schema => chvein.model.schema_mode_name(d.batch.schema),
+        .Format => match d.batch.format { .JsonEachRow => "json", .RowBinary => "rowbinary" },
+        .Compression => match d.batch.compression { .None => "none", .Gzip => "gzip", .Lz4 => "lz4" },
+        .GzipLevel => "${d.batch.gzip_level}",
+        .BatchRows => "${d.batch.max_rows}",
+        .BatchBytes => "${d.batch.max_bytes}",
+        .FlushMs => "${d.batch.flush_interval_ms}",
+        .Workers => "${d.workers}",
+        .Listen => "${d.host}:${d.port}",
+        _ => "",
+    }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+const EXIT_CODES: str = "EXIT CODES:
+  0  success
+  1  the work failed: input unreadable or too malformed, or batches not delivered
+  2  wrong usage or invalid configuration
+"
+
+pub fn help_text(topic: Option<Command>) -> str {
+    let out = std.bytes.Bytes.new()
+    let .Some(cmd) = topic else {
+        out.push_str("chvein ${chvein.model.VERSION} - OTLP and NDJSON log gateway for ClickHouse\n\nUSAGE:\n  chvein <COMMAND> [OPTIONS]\n\nCOMMANDS:\n")
+        for c in COMMANDS {
+            out.push_str("  ${pad_right("${command_name(c)} ${command_operand(c)}", 18)}${command_summary(c)}\n")
+        }
+        out.push_str("\nRun 'chvein <COMMAND> --help' for its options, defaults and environment variables.\n\nCONFIGURATION, later wins:\n  defaults -> TOML file (--config) -> CHVEIN_* environment -> flags\n\n$EXIT_CODES")
+        return out.to_str() ?? ""
+    }
+    let name = command_name(cmd)
+    let operand = command_operand(cmd)
+    let shown = if operand.len() > 0 { "$operand " } else { "" }
+    out.push_str("chvein $name - ${command_summary(cmd)}\n\nUSAGE:\n  chvein $name $shown[OPTIONS]\n\nOPTIONS (--flag VALUE or --flag=VALUE):\n")
+    let d = default_config(cmd)
+    let env_only = std.bytes.Bytes.new()
+    for spec in option_specs() {
+        if !spec.commands.contains(cmd) { continue }
+        if spec.flag.len() == 0 {
+            env_only.push_str("  ${pad_right(spec.env, 28)}${spec.help}\n")
+            continue
+        }
+        let default_value = default_text(spec.target, d)
+        let notes: Vec<str> = []
+        if default_value.len() > 0 { notes.push("default: $default_value") }
+        if spec.env.len() > 0 { notes.push("env: ${spec.env}") }
+        let note = if notes.len() > 0 { " [${std.text.join(notes, "; ")}]" } else { "" }
+        out.push_str("  ${pad_right("${spec.flag} ${spec.value}", 28)}${spec.help}$note\n")
+    }
+    if env_only.len() > 0 {
+        out.push_str("\nENVIRONMENT ONLY:\n")
+        out.push_bytes(env_only)
+    }
+    if runs_server(cmd) {
+        out.push_str("\nTOML ONLY: [server] max_queue_rows, max_queue_bytes, max_body_bytes, max_connections,\ndrain_timeout_ms; [clickhouse] timeout_ms; [retry] max_retries, base_backoff_ms, max_backoff_ms; [redact] emails, bearer_tokens, api_keys, replacement, extra_keys,\nallow_keys. 'chvein check-config' prints every key with its value.\n")
+    }
+    out.push_str("\n$EXIT_CODES")
+    out.to_str() ?? ""
+}

@@ -1,24 +1,42 @@
 namespace chvein
 
-test "parse_cli handles subcommands, flags, --flag=value, and ClickStack default" {
-    provide { std.sys.Env.Test } {
+priv fn invocation(args: [str]) -> Invocation fails { chvein.model.ConfigError } {
+    match parse_cli(args) {
+        .Ok(.Run(inv)) => inv,
+        .Ok(.Help(_)) | .Ok(.Version) => fail .BadArgument { detail: "expected a command to run" },
+        .Err(e) => fail .BadArgument { detail: e },
+    }
+}
+
+priv fn resolved(args: [str]) -> chvein.model.ServeConfig needs { std.sys.Env, std.sys.Fs } fails { chvein.model.ConfigError } {
+    match resolve_config(invocation(args)?) {
+        .Ok(cfg) => cfg,
+        .Err(e) => fail .BadArgument { detail: e },
+    }
+}
+
+// The message for bad arguments, environment or configuration; "" if all is well.
+priv fn problem(args: [str]) -> str needs { std.sys.Env, std.sys.Fs } {
+    match parse_cli(args) {
+        .Ok(.Run(inv)) => match resolve_config(move inv) { .Ok(_) => "", .Err(e) => e },
+        .Ok(.Help(_)) | .Ok(.Version) => "",
+        .Err(e) => e,
+    }
+}
+
+test "flags reach the resolved config, as --flag value and --flag=value" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
         let args = [
-            "ship",
-            "/var/log/app.ndjson",
-            "--endpoint=http://ch.internal:8123",
-            "--database", "logs",
-            "--table=events",
-            "--format", "rowbinary",
-            "--compression=lz4",
-            "--min-status", "400",
-            "--min-latency=500",
-            "--match-any",
-            "--dry-run",
+            "ship", "/var/log/app.ndjson",
+            "--endpoint=http://ch.internal:8123", "--database", "logs", "--table=events",
+            "--format", "rowbinary", "--compression=lz4",
+            "--min-status", "400", "--min-latency=500", "--match-any", "--dry-run",
         ]
-        let cfg = parse_cli(args)
-        assert cfg.parse_error.is_none()
-        assert cfg.cmd == "ship"
-        assert cfg.input_path == "/var/log/app.ndjson"
+        let inv = invocation(args)?
+        assert inv.cmd == Command.Ship
+        assert (inv.input ?? "") == "/var/log/app.ndjson"
+        assert inv.dry_run
+        let cfg = resolved(args)?
         assert cfg.ch.endpoint == "http://ch.internal:8123"
         assert cfg.ch.database == "logs"
         assert cfg.ch.table == "events"
@@ -28,49 +46,200 @@ test "parse_cli handles subcommands, flags, --flag=value, and ClickStack default
         assert cfg.filter.min_status == 400
         assert cfg.filter.min_latency_ms == 500
         assert cfg.filter.match_any
-        assert cfg.dry_run
+        assert resolved(["init", "--schema=compact"])?.batch.schema == chvein.model.SchemaMode.Compact
     }
 }
 
-test "parse_cli honors explicit --schema compact and rejects unknown flags/commands/values" {
-    provide { std.sys.Env.Test } {
-        let c1 = parse_cli(["init", "--schema=compact"])
-        assert c1.parse_error.is_none()
-        assert c1.batch.schema == chvein.model.SchemaMode.Compact
-        assert c1.schema_set
-
-        let c2 = parse_cli(["ship", "--frobnicate"])
-        assert c2.parse_error.is_some()
-
-        let c3 = parse_cli(["shpi", "file.ndjson"])
-        assert c3.parse_error.is_some()
-
-        let c4 = parse_cli(["ship", "--format", "bogus"])
-        assert c4.parse_error.is_some()
-
-        let c5 = parse_cli(["ship", "--batch-rows", "abc"])
-        assert c5.parse_error.is_some()
+test "ship and serve keep their own defaults" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let ship = resolved(["ship"])?
+        assert ship.batch.format == chvein.model.WireFormat.JsonEachRow
+        assert ship.batch.compression == chvein.model.Compression.Gzip
+        assert ship.batch.max_rows == 10000
+        assert ship.workers == 1
+        for cmd in ["serve", "check-config"] {
+            let serve = resolved([cmd.clone()])?
+            assert serve.batch.format == chvein.model.WireFormat.RowBinary
+            assert serve.batch.compression == chvein.model.Compression.Lz4
+            assert serve.batch.max_rows == 50000
+            assert serve.workers == 0
+            assert serve.host == "127.0.0.1"
+            assert serve.port == 4318
+        }
     }
 }
 
-test "CLI diagnostics distinguish unknown flags from missing values" {
-    provide { std.sys.Env.Test } {
-        let a = parse_cli(["ship", "--frobnicate"])
-        assert (a.parse_error ?? "").contains("unknown flag '--frobnicate'")
-        let b = parse_cli(["ship", "--frobnicate", "input.ndjson"])
-        assert (b.parse_error ?? "").contains("unknown flag '--frobnicate'")
-        let c = parse_cli(["ship", "--frobnicate=1"])
-        assert (c.parse_error ?? "").contains("unknown flag '--frobnicate'")
-        let d = parse_cli(["ship", "--endpoint"])
-        assert (d.parse_error ?? "") == "missing value for flag '--endpoint'"
+test "precedence: defaults, TOML, environment, flags" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.write_text("/c.toml", "[server]\nhost = \"0.0.0.0\"\nport = 1000\nworkers = 3\ncreate_table = true\n[batch]\nformat = \"json\"\ncompression = \"gzip\"\n[filter]\nmin_status = 100\n[tail]\nfiles = [\"/a\"]\ncheckpoint_path = \"/toml.ckpt\"\n")?
+        let toml = ["serve", "--config", "/c.toml"]
+        assert resolved(toml)?.port == 1000
+        assert resolved(toml)?.batch.format == chvein.model.WireFormat.JsonEachRow
+        assert resolved(toml)?.batch.max_rows == 50000
 
-        let ok = parse_cli(["ship", "--max-malformed-percent=25"])
-        assert ok.parse_error.is_none()
-        assert ok.max_malformed_percent == 25
-        assert parse_cli(["ship"]).max_malformed_percent == 10
-        assert parse_cli(["ship", "--max-malformed-percent=101"]).parse_error.is_some()
-        assert parse_cli(["ship", "--max-malformed-percent=-1"]).parse_error.is_some()
+        std.sys.Env.TestControl.set("CHVEIN_FORMAT", "rowbinary")
+        std.sys.Env.TestControl.set("CHVEIN_COMPRESSION", "none")
+        std.sys.Env.TestControl.set("CHVEIN_WORKERS", "5")
+        std.sys.Env.TestControl.set("CHVEIN_LISTEN_PORT", "2000")
+        std.sys.Env.TestControl.set("CHVEIN_DLQ_PATH", "")
+        let env = resolved(toml)?
+        assert env.batch.format == chvein.model.WireFormat.RowBinary
+        assert env.batch.compression == chvein.model.Compression.None
+        assert env.workers == 5
+        assert env.port == 2000
+        assert env.host == "0.0.0.0"
+        assert env.retry.dlq_path == ""
+
+        let flags = resolved([
+            "serve", "--config=/c.toml", "--compression=lz4", "--workers=7", "--listen=127.0.0.1:3000", "--gzip-level=3",
+            "--min-status=400", "--min-latency=5", "--min-severity=warn", "--match-any", "--include=a", "--exclude=b", "--tail=/b",
+        ])?
+        assert flags.batch.compression == chvein.model.Compression.Lz4
+        assert flags.batch.gzip_level == 3
+        assert flags.workers == 7
+        assert flags.host == "127.0.0.1"
+        assert flags.port == 3000
+        assert flags.filter.min_status == 400
+        assert flags.filter.min_latency_ms == 5
+        assert flags.filter.min_severity == 13
+        assert flags.filter.match_any
+        assert flags.filter.include_pattern == "a"
+        assert flags.filter.exclude_pattern == "b"
+        assert flags.tail_files == ["/a", "/b"]
+
+        // One-shot commands share the file, but not the daemon's own sections.
+        std.sys.Env.TestControl.unset("CHVEIN_WORKERS")
+        let ship = resolved(["ship", "--config=/c.toml"])?
+        assert ship.filter.min_status == 100
+        assert ship.workers == 1
+        assert ship.checkpoint_path == ""
+        assert !ship.create_table
+
+        // --listen HOST keeps the port of the layer below.
+        assert resolved(["serve", "--listen", "localhost"])?.port == 2000
+        // CHVEIN_CONFIG is used only without --config.
+        std.sys.Env.TestControl.set("CHVEIN_CONFIG", "/missing.toml")
+        assert problem(["serve"]).contains("/missing.toml")
+        assert problem(toml) == ""
     }
+}
+
+test "invalid environment values are errors" {
+    for row in [
+        ("CHVEIN_WORKERS", "many"), ("CHVEIN_WORKERS", "-1"), ("CHVEIN_LISTEN_PORT", "0"), ("CHVEIN_LISTEN_PORT", "70000"),
+        ("CHVEIN_LISTEN_PORT", "http"), ("CHVEIN_FORMAT", "xml"), ("CHVEIN_COMPRESSION", "zstd"), ("CHVEIN_SCHEMA", "x"), ("CHVEIN_AUTH_TOKEN", ""),
+    ] {
+        provide { std.sys.Env.Test, std.sys.MemFs } {
+            let (name, value) = row
+            std.sys.Env.TestControl.set(name, value)
+            assert problem(["serve"]).contains(name)
+        }
+    }
+}
+
+test "listen hosts that are not clear IPv4 addresses are refused" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        for value in ["127.0.0.l:4318", "127.1", "::1", "[::1]:4318", "example.com:4318", ":4318"] {
+            assert problem(["serve", "--listen", value.clone()]).contains("cannot listen on")
+            assert problem(["check-config", "--listen", value.clone()]).contains("cannot listen on")
+        }
+        assert problem(["serve", "--listen", "LOCALHOST:4318"]) == ""
+        assert problem(["serve", "--listen", "127.0.0.1:x"]).contains("invalid port")
+        // Commands that do not listen do not care.
+        std.sys.Env.TestControl.set("CHVEIN_LISTEN_HOST", "example.com")
+        assert problem(["ship"]) == ""
+    }
+}
+
+test "CLI diagnostics name the problem" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        for args in [["ship", "--frobnicate"].to_vec(), ["ship", "--frobnicate", "input.ndjson"].to_vec(), ["ship", "--frobnicate=1"].to_vec()] {
+            assert problem(args).contains("unknown flag '--frobnicate'")
+        }
+        assert problem(["ship", "--endpoint"]) == "missing value for flag '--endpoint'"
+        assert problem(["shpi", "file.ndjson"]).contains("unknown command 'shpi'")
+        assert problem(["--format", "json"]).contains("missing subcommand")
+        assert problem(["ship", "--format", "bogus"]).contains("--format")
+        assert problem(["ship", "--batch-rows", "abc"]).contains("--batch-rows")
+        assert problem(["ship", "--dry-run=1"]).contains("does not take a value")
+        assert problem(["ship", "a", "b"]).contains("unexpected argument 'b'")
+        assert problem(["ship", ""]).contains("empty argument")
+        assert problem(["otlp"]).contains("needs a path")
+        assert problem(["dlq-replay"]).contains("needs a path")
+        assert problem(["ship", "--exclude", "("]).contains("pattern")
+        assert problem(["serve", "--exclude", "("]).contains("pattern")
+
+        assert invocation(["ship", "--max-malformed-percent=25"])?.max_malformed_percent == 25
+        assert invocation(["ship"])?.max_malformed_percent == 10
+        assert problem(["ship", "--max-malformed-percent=101"]).len() > 0
+        assert problem(["ship", "--max-malformed-percent=-1"]).len() > 0
+    }
+}
+
+test "flags a command cannot use are refused" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        for args in [
+            ["ship", "--listen", "127.0.0.1:1"], ["serve", "--max-malformed-percent", "5"], ["init", "--format", "json"],
+            ["dlq-replay", "--min-status", "5"], ["bench", "--endpoint", "http://x"], ["otlp", "--workers", "2"],
+        ] {
+            assert problem(args).contains("does not apply to ${args[0]}")
+        }
+        assert problem(["init", "--dry-run"]).contains("does not apply")
+        assert problem(["serve", "file"]).contains("unexpected argument")
+        assert problem(["ship", "-", "--checkpoint", "/c"]).contains("stdin")
+    }
+}
+
+test "nothing that is not delivered moves a checkpoint" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert resolved(["ship", "f", "--checkpoint=/c"])?.checkpoint_path == "/c"
+        assert resolved(["ship", "f", "--checkpoint=/c", "--dry-run"])?.checkpoint_path == ""
+        std.sys.Env.TestControl.set("CHVEIN_CHECKPOINT_PATH", "/c")
+        assert resolved(["bench", "f"])?.checkpoint_path == ""
+    }
+}
+
+test "messages do not repeat secrets" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        for text in [
+            "[clickhouse]\npassword = S3cretPw\n", "[clickhouse]\npassword = \"S3cretPw\n", "[clickhouse]\npassword: S3cretPw\n",
+            "[clickhouse]\npassword = \"a\" S3cretPw\n", "[clickhouse]\nendpoint = \"http://u:S3cretPw@h:1\"\n",
+            "[server]\nauth_token = S3cretPw\n", "[server]\nauth_token = \"S3cretPw x\"\n", "[S3cretPw\n",
+        ] {
+            std.sys.write_text("/bad.toml", text)?
+            let msg = problem(["check-config", "--config=/bad.toml"])
+            assert msg.len() > 0
+            assert !msg.contains("S3cretPw")
+        }
+        for args in [["ship", "-pS3cretPw"], ["ship", "--pasword=S3cretPw"], ["ship", "--endpoint=http://u:S3cretPw@h"]] {
+            let msg = problem(args)
+            assert msg.len() > 0
+            assert !msg.contains("S3cretPw")
+        }
+        std.sys.Env.TestControl.set("CHVEIN_AUTH_TOKEN", "S3cretPw")
+        let shown = chvein.model.render_config(resolved(["check-config", "--password=S3cretPw"])?)
+        assert !shown.contains("S3cretPw")
+        assert shown.contains("password = \"********\"")
+        assert shown.contains("auth_token = \"********\"")
+    }
+}
+
+test "help shows each command its own options and real defaults" {
+    let all = help_text(.None)
+    for c in COMMANDS {
+        assert all.contains(command_name(c))
+        assert help_text(.Some(c)).contains("EXIT CODES")
+    }
+    let serve = help_text(.Some(Command.Serve))
+    assert serve.contains("[default: rowbinary; env: CHVEIN_FORMAT]")
+    assert serve.contains("[default: 50000]")
+    assert serve.contains("[default: 127.0.0.1:4318]")
+    assert serve.contains("CHVEIN_AUTH_TOKEN")
+    assert !serve.contains("--dry-run")
+    let ship = help_text(.Some(Command.Ship))
+    assert ship.contains("[default: json; env: CHVEIN_FORMAT]")
+    assert ship.contains("[default: 10000]")
+    assert !ship.contains("--listen")
 }
 
 test "malformed input threshold warns or fails as configured" {

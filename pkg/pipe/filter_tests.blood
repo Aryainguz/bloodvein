@@ -1,0 +1,13 @@
+namespace chvein.pipe
+
+test "min_severity trace keeps records without a severity" {
+    let cfg = chvein.model.default_filter_config()
+    cfg.min_severity = chvein.model.severity_number(chvein.model.Severity.Trace)
+    let log = chvein.model.ClickStackLog {
+        Timestamp: 1, SeverityText: "", SeverityNumber: 0, ServiceName: "", TraceId: "", SpanId: "",
+        StatusCode: 0, LatencyMs: 0, Path: "", Body: "x", LogAttributes: "{}",
+    }
+    assert compile_filter(cfg)?.matches(log)
+    cfg.min_severity = chvein.model.severity_number(chvein.model.Severity.Debug)
+    assert !compile_filter(cfg)?.matches(log)
+}

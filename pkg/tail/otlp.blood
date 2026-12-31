@@ -246,15 +246,27 @@ pub fn RowBuilder.finish_record(mut b: RowBuilder, filter: chvein.pipe.CompiledF
 }
 
 priv fn redact_attr(key: str, value: ValueText, policy: chvein.model.RedactPolicy) -> str {
-    if value.is_json && !is_sensitive_key(key, policy) {
+    if value.is_json && !chvein.pipe.is_secret_key(key, policy) {
         return value.text.clone()
     }
     chvein.pipe.redact_attr_value(key, value.text, policy)
 }
 
-// Whether the policy masks every value stored under `key`: ask it about a harmless one.
-priv fn is_sensitive_key(key: str, policy: chvein.model.RedactPolicy) -> bool {
-    chvein.pipe.redact_attr_value(key, "0", policy) != "0"
+// Mask the nested value rendered at out[at..] if `key` names a secret. Strings, arrays and maps
+// go whole; numbers and booleans follow the attribute rule, which keeps counts readable.
+priv fn mask_nested(key: str, at: u64, policy: chvein.model.RedactPolicy, mut out: std.bytes.Bytes) {
+    if at >= out.len() || !chvein.pipe.is_secret_key(key, policy) {
+        return
+    }
+    let lead = out.byte(at)
+    if lead != '"' && lead != '[' && lead != '{' {
+        let text = std.text.from_utf8_lossy(out.view_of()[at..out.len()])
+        if chvein.pipe.redact_attr_value(key, text, policy) == text {
+            return
+        }
+    }
+    out.truncate(at)
+    std.json.push_str(mut out, policy.replacement)
 }
 
 priv fn attr_i64(text: str) -> i64 {

@@ -31,7 +31,12 @@ pub fn run_serve_with_signals(
     if !paths_usable(cfg) {
         return false
     }
-    let addr = parse_ipv4_addr(cfg.host)
+    let addr = parse_listen_host(cfg.host) catch {
+        e => {
+            log_event("error", "listen_failed", chvein.model.describe_config_error(e))
+            return false
+        }
+    }
     let port = cfg.port
     let flush = flush_rules(cfg)
     let http_cfg = http.Config {
@@ -59,7 +64,11 @@ pub fn run_serve_with_signals(
     }
     defer shards.close()
 
-    log_event("info", "chvein_serve_started", "listen=${cfg.host}:$port shards=$num_shards table=${cfg.ch.database}.${cfg.ch.table} schema=${chvein.model.schema_mode_name(cfg.batch.schema)}")
+    log_event("info", "chvein_serve_started", "listen=${format_ipv4(addr)}:$port shards=$num_shards table=${cfg.ch.database}.${cfg.ch.table} schema=${chvein.model.schema_mode_name(cfg.batch.schema)}")
+
+    if !is_loopback(addr) && cfg.auth_token.len() == 0 {
+        log_event("warn", "ingest_open_to_network", "listening beyond this machine without authentication: anyone who can reach the port can write logs; set CHVEIN_AUTH_TOKEN or [server] auth_token, or listen on 127.0.0.1")
+    }
 
     let checkpointed = cfg.checkpoint_path.len() > 0 && cfg.tail_files.len() > 0
     let http_side = cfg.clone()

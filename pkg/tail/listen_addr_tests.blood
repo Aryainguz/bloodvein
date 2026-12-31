@@ -1,0 +1,46 @@
+namespace chvein.tail
+
+test "listen hosts parse strictly and never fall back to all interfaces" {
+    assert parse_listen_host("127.0.0.1")? == 2130706433
+    assert parse_listen_host("0.0.0.0")? == 0
+    assert parse_listen_host("10.1.2.3")? == 167838211
+    for host in ["localhost", "LOCALHOST", "Localhost"] {
+        assert parse_listen_host(host)? == http.LOOPBACK
+    }
+    for host in ["", " ", "127.0.0.l", "127.1", "127.0.0.1.", "::1", "::", "[::1]", "example.com", "256.0.0.1", "1.2.3.-4", "1.2.3.+4", "010.0.0.1", "0", "*", "127.0.0.1 "] {
+        assert (try { parse_listen_host(host)? }).is_err()
+    }
+}
+
+test "addresses print as bound and loopback is recognised" {
+    for host in ["127.0.0.1", "0.0.0.0", "255.254.253.1"] {
+        assert format_ipv4(parse_listen_host(host)?) == host
+    }
+    assert is_loopback(parse_listen_host("127.9.9.9")?)
+    assert !is_loopback(parse_listen_host("0.0.0.0")?)
+    assert !is_loopback(parse_listen_host("128.0.0.1")?)
+}
+
+test "ingest token check" {
+    let ok = [
+        "Authorization: Bearer s3cret\r\n",
+        "Host: x\r\nauthorization:bearer   s3cret  \r\nAccept: */*\r\n",
+        "AUTHORIZATION: BEARER s3cret",
+    ]
+    for h in ok { assert is_authorized("s3cret", h) }
+    let bad = [
+        "",
+        "Host: x\r\n",
+        "Authorization: s3cret\r\n",
+        "Authorization: Basic s3cret\r\n",
+        "Authorization: Bearer\r\n",
+        "Authorization: Bearer \r\n",
+        "Authorization: Bearer s3cre\r\n",
+        "Authorization: Bearer s3cret2\r\n",
+        "Authorization: Bearer S3cret\r\n",
+        "X-Authorization: Bearer s3cret\r\n",
+        "Authorization: Bearer wrong\r\nAuthorization: Bearer s3cret\r\n",
+    ]
+    for h in bad { assert !is_authorized("s3cret", h) }
+    assert is_authorized("", "")
+}

@@ -25,6 +25,7 @@ pub struct IngestRules {
     pub format: chvein.model.WireFormat,
     pub schema: chvein.model.SchemaMode,
     pub max_body_bytes: u64,
+    pub auth_token: str,
 }
 
 priv fn ingest_rules(cfg: chvein.model.ServeConfig) -> IngestRules {
@@ -34,11 +35,17 @@ priv fn ingest_rules(cfg: chvein.model.ServeConfig) -> IngestRules {
         format: cfg.batch.format,
         schema: cfg.batch.schema,
         max_body_bytes: cfg.max_body_bytes,
+        auth_token: cfg.auth_token.clone(),
     }
 }
 
 priv fn json_reply(status: u16, body: str) -> HttpReply {
     HttpReply { status: status, content_type: "application/json", body: body.clone(), retry_after: 0 }
+}
+
+priv fn unauthorized(state: std.sync.Shared<std.sync.Mutex<ServiceState>>) -> HttpReply {
+    std.sync.Shared.with_mutex(state, |mut st: ServiceState| { st.metrics.http_otlp_bad += 1 })
+    json_reply(401, "{\"error\":\"missing or wrong bearer token\"}\n")
 }
 
 // Not accepted, but worth sending again: OTLP clients retry 429 and 503.
@@ -59,6 +66,9 @@ priv fn accept_logs(
     headers_raw: [u8],
     body: [u8],
 ) -> HttpReply {
+    if !is_authorized(rules.auth_token, headers_raw) {
+        return unauthorized(state)
+    }
     // Checked before decoding too: while the queue is full, decoding is wasted work.
     let (full, now_ns) = std.sync.Shared.with_mutex(state, |mut st: ServiceState| -> (Option<HttpReply>, i64) {
         (if is_backpressured(st) { .Some(refuse_logs(mut st)) } else { .None }, st.wall_ns)
@@ -254,7 +264,7 @@ priv fn ShardHandler.free_receiving(mut h: ShardHandler, bytes: u64) {
 
 // Refuse a body before reading it when it is too large, or when it would only be refused or pile
 // up in memory after it arrived.
-priv fn ShardHandler.refuse_body(mut h: ShardHandler, head: http.RequestHead) -> Option<HttpReply> {
+priv fn ShardHandler.refuse_body(mut h: ShardHandler, head: http.RequestHead, rx: [u8]) -> Option<HttpReply> {
     if !head.chunked && head.content_length > h.rules.max_body_bytes {
         std.sync.Shared.with_mutex(h.state, |mut st: ServiceState| { st.metrics.http_otlp_too_large += 1 })
         return .Some(json_reply(413, "{\"error\":\"payload too large\"}\n"))
@@ -262,6 +272,10 @@ priv fn ShardHandler.refuse_body(mut h: ShardHandler, head: http.RequestHead) ->
     let bytes = body_charge(head)
     if bytes < COUNTED_BODY_BYTES {
         return .None
+    }
+    // Strangers must not use up the receive budget.
+    if !is_authorized(h.rules.auth_token, wire_slice(rx, head.headers.off.to_u64(), head.headers.len.to_u64())) {
+        return .Some(unauthorized(h.state))
     }
     let (now, full) = std.sync.Shared.with_mutex(h.state, |mut st: ServiceState| -> (u64, Option<HttpReply>) {
         (st.now_ns, if is_backpressured(st) { .Some(refuse_logs(mut st)) } else { .None })
@@ -327,8 +341,8 @@ priv fn wire_slice(rx: [u8], off: u64, len: u64) -> [u8] {
 }
 
 impl http.Handler for ShardHandler {
-    fn check_head(mut h: Self, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
-        if h.refuse_body(head) is .Some(reply) {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if h.refuse_body(head, rx) is .Some(reply) {
             write_reply(reply, date, true, mut tx)
             return false
         }

@@ -79,13 +79,9 @@ pub fn parse_ndjson_line(line: [u8], policy: chvein.model.RedactPolicy) -> chvei
         std.json.Bad { .. } => decode_partial(line)?,
     }
     let sev = chvein.model.parse_severity(raw.level)
-    let safe_email = if policy.redact_emails && raw.user_email.len() > 0 {
-        policy.replacement.clone()
-    } else {
-        raw.user_email
-    }
-    let safe_body = redact_text(raw.msg, policy)
-    let safe_path = redact_text(raw.path, policy)
+    let safe_email = redact_attr_value("user_email", raw.user_email, policy)
+    let safe_body = redact_owned(raw.msg, policy)
+    let safe_path = redact_owned(raw.path, policy)
     let escaped_email = escape_json_str(safe_email)
     let attrs = "{\"user_email\":\"$escaped_email\"}"
     chvein.model.ClickStackLog {

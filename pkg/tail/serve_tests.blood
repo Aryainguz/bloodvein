@@ -167,6 +167,19 @@ test "serve rejects unsupported Content-Encoding with 415" {
     }
 }
 
+test "logs without the configured token are refused before anything else" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = json_config()
+        cfg.auth_token = "0123456789abcdef"
+        let t = TestServer.new(move cfg)?
+        defer t.close()
+        std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| { st.draining = true })
+        assert t.post_sample().status == 401
+        assert t.post("Authorization: Bearer 0123456789abcdef\r\n", std.bytes.of_str("{}").view_of()).status == 503
+        assert t.get("/metrics").body.contains("status=\"400\"} 1\n")
+    }
+}
+
 test "serve keeps retrying an outage and loses nothing" {
     provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.FakeSink(200, 503) } {
         let t = TestServer.new(json_config())?

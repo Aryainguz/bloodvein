@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="620" viewBox="0 0 1120 620" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .card { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }
+      .title { fill: #f0f6fc; font-size: 20px; font-weight: 700; }
+      .subtitle { fill: #8b949e; font-size: 12.5px; }
+      .panel-title { fill: #e6edf3; font-size: 14.5px; font-weight: 600; }
+      .panel-sub { fill: #8b949e; font-size: 11px; }
+      .label { fill: #c9d1d9; font-size: 11.5px; font-weight: 500; }
+      .label-bold { fill: #f0f6fc; font-size: 11.5px; font-weight: 700; }
+      .val { fill: #f0f6fc; font-size: 11.5px; font-weight: 600; }
+      .val-muted { fill: #8b949e; font-size: 11px; }
+      .bar-vein-rb { fill: #f85149; }
+      .bar-vein-json { fill: #ff7b72; }
+      .bar-base { fill: #58a6ff; }
+      .bar-otel { fill: #d29922; }
+      .bar-vec { fill: #a371f7; }
+      .grid { stroke: #21262d; stroke-width: 1; }
+      .footer { fill: #6e7681; font-size: 11px; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="1120" height="620" rx="12"/>
+
+  <!-- Header -->
+  <text x="32" y="38" class="title">vein — Live ClickHouse 27.1.1 Benchmark (1,000,000 NDJSON Logs, 208.23 MiB)</text>
+  <text x="32" y="58" class="subtitle">3-run median into live ClickHouse MergeTree (default.otel_logs, HTTP 127.0.0.1:18123) · 100% row counts verified via SELECT count() · Intel Xeon 8 vCPU, Linux x86-64</text>
+
+  <!-- Panel 1: Throughput (rows/s) -->
+  <rect x="28" y="76" width="526" height="250" class="card"/>
+  <text x="46" y="102" class="panel-title">Throughput (rows / sec) — higher is better</text>
+  <text x="46" y="118" class="panel-sub">Filter (status≥400 | latency≥500ms | severity≥ERROR) + PII redaction · 50k batch (*100k batch)</text>
+
+  <!-- Bars Panel 1 (max 850k -> width 270px starting at x=212) -->
+  <g transform="translate(0, 134)">
+    <text x="46" y="14" class="label-bold">vein RowBinary+LZ4 (100k*)</text>
+    <rect x="220" y="2" width="254" height="17" rx="3" class="bar-vein-rb"/>
+    <text x="480" y="15" class="val">800,845/s</text>
+
+    <text x="46" y="42" class="label-bold">vein RowBinary+None (50k)</text>
+    <rect x="220" y="30" width="184" height="17" rx="3" class="bar-vein-rb"/>
+    <text x="410" y="43" class="val">580,192/s</text>
+
+    <text x="46" y="70" class="label-bold">vein RowBinary+LZ4 (50k)</text>
+    <rect x="220" y="58" width="171" height="17" rx="3" class="bar-vein-rb"/>
+    <text x="397" y="71" class="val">539,465/s</text>
+
+    <text x="46" y="98" class="label-bold">vein JSON+Gzip6 (50k)</text>
+    <rect x="220" y="86" width="134" height="17" rx="3" class="bar-vein-json"/>
+    <text x="360" y="99" class="val">422,353/s</text>
+
+    <text x="46" y="126" class="label">Go 1.27 / Rust 1.85 (Gzip6)</text>
+    <rect x="220" y="114" width="86" height="17" rx="3" class="bar-base"/>
+    <text x="312" y="127" class="val-muted">270,342/s</text>
+
+    <text x="46" y="154" class="label">OTelCol Contrib 0.167†</text>
+    <rect x="220" y="142" width="64" height="17" rx="3" class="bar-otel"/>
+    <text x="290" y="155" class="val-muted">201,514/s</text>
+
+    <text x="46" y="182" class="label">Vector 0.64.0 (VRL+Gzip)</text>
+    <rect x="220" y="170" width="59" height="17" rx="3" class="bar-vec"/>
+    <text x="285" y="183" class="val-muted">184,647/s</text>
+  </g>
+
+  <!-- Panel 2: CPU-seconds -->
+  <rect x="566" y="76" width="526" height="250" class="card"/>
+  <text x="584" y="102" class="panel-title">Total CPU Time (CPU-seconds) — lower is better</text>
+  <text x="584" y="118" class="panel-sub">User + Sys CPU via os.wait4 rusage across 1M logs · vein uses 15×–18× less CPU</text>
+
+  <!-- Bars Panel 2 (max 13.0s -> width 270px starting at x=758) -->
+  <g transform="translate(538, 134)">
+    <text x="46" y="14" class="label-bold">vein RowBinary+None</text>
+    <rect x="220" y="2" width="13" height="17" rx="3" class="bar-vein-rb"/>
+    <text x="240" y="15" class="val">0.64 s</text>
+
+    <text x="46" y="42" class="label-bold">vein RowBinary+LZ4</text>
+    <rect x="220" y="30" width="15" height="17" rx="3" class="bar-vein-rb"/>
+    <text x="242" y="43" class="val">0.71 s (17.6× less)</text>
+
+    <text x="46" y="70" class="label-bold">vein JSON+Gzip6</text>
+    <rect x="220" y="58" width="29" height="17" rx="3" class="bar-vein-json"/>
+    <text x="256" y="71" class="val">1.39 s</text>
+
+    <text x="46" y="98" class="label">Rust 1.85 baseline (Gzip6)</text>
+    <rect x="220" y="86" width="55" height="17" rx="3" class="bar-base"/>
+    <text x="282" y="99" class="val-muted">2.65 s</text>
+
+    <text x="46" y="126" class="label">Go 1.27 baseline (Gzip6)</text>
+    <rect x="220" y="114" width="56" height="17" rx="3" class="bar-base"/>
+    <text x="283" y="127" class="val-muted">2.70 s</text>
+
+    <text x="46" y="154" class="label">Vector 0.64.0 (VRL+Gzip)</text>
+    <rect x="220" y="142" width="215" height="17" rx="3" class="bar-vec"/>
+    <text x="442" y="155" class="val-muted">10.37 s</text>
+
+    <text x="46" y="182" class="label">OTelCol Contrib 0.167†</text>
+    <rect x="220" y="170" width="260" height="17" rx="3" class="bar-otel"/>
+    <text x="486" y="183" class="val-muted">12.51 s</text>
+  </g>
+
+  <!-- Panel 3: Peak RSS (MiB) -->
+  <rect x="28" y="340" width="526" height="236" class="card"/>
+  <text x="46" y="366" class="panel-title">Peak Memory / RSS (MiB) — lower is better</text>
+  <text x="46" y="382" class="panel-sub">50.6× less RAM than OTel Collector Contrib · 11.6× less RAM than Vector</text>
+
+  <!-- Bars Panel 3 (max 1200 MiB -> width 260px starting at x=220) -->
+  <g transform="translate(0, 398)">
+    <text x="46" y="14" class="label">Rust 1.85 minimal baseline</text>
+    <rect x="220" y="2" width="5" height="17" rx="3" class="bar-base"/>
+    <text x="232" y="15" class="val-muted">19.1 MiB</text>
+
+    <text x="46" y="42" class="label-bold">vein RowBinary+LZ4</text>
+    <rect x="220" y="30" width="6" height="17" rx="3" class="bar-vein-rb"/>
+    <text x="233" y="43" class="val">22.9 MiB (50.6× less)</text>
+
+    <text x="46" y="70" class="label-bold">vein JSON+Gzip6</text>
+    <rect x="220" y="58" width="6" height="17" rx="3" class="bar-vein-json"/>
+    <text x="233" y="71" class="val">24.3 MiB</text>
+
+    <text x="46" y="98" class="label">Go 1.27 minimal baseline</text>
+    <rect x="220" y="86" width="13" height="17" rx="3" class="bar-base"/>
+    <text x="240" y="99" class="val-muted">59.6 MiB</text>
+
+    <text x="46" y="126" class="label">Vector 0.64.0 (Rust)</text>
+    <rect x="220" y="114" width="57" height="17" rx="3" class="bar-vec"/>
+    <text x="284" y="127" class="val-muted">265.0 MiB</text>
+
+    <text x="46" y="154" class="label">OTelCol Contrib 0.167 (Go)</text>
+    <rect x="220" y="142" width="251" height="17" rx="3" class="bar-otel"/>
+    <text x="478" y="155" class="val-muted">1,159 MiB</text>
+  </g>
+
+  <!-- Panel 4: Stripped Binary Size (MiB) -->
+  <rect x="566" y="340" width="526" height="236" class="card"/>
+  <text x="584" y="366" class="panel-title">Release Binary Size (MiB) — lower is better</text>
+  <text x="584" y="382" class="panel-sub">Single self-contained binary · 189× smaller than OTel Collector · 78× smaller than Vector</text>
+
+  <!-- Bars Panel 4 (max 400 MiB -> width 260px starting at x=758) -->
+  <g transform="translate(538, 398)">
+    <text x="46" y="14" class="label">Rust 1.85 minimal baseline</text>
+    <rect x="220" y="2" width="3" height="17" rx="2" class="bar-base"/>
+    <text x="230" y="15" class="val-muted">0.68 MiB</text>
+
+    <text x="46" y="42" class="label-bold">vein (--opt=s --lto=full)</text>
+    <rect x="220" y="30" width="4" height="17" rx="2" class="bar-vein-json"/>
+    <text x="231" y="43" class="val">1.53 MiB</text>
+
+    <text x="46" y="70" class="label-bold">vein (--release --lto=full)</text>
+    <rect x="220" y="58" width="5" height="17" rx="2" class="bar-vein-rb"/>
+    <text x="232" y="71" class="val">2.07 MiB (189× smaller)</text>
+
+    <text x="46" y="98" class="label">Go 1.27 minimal baseline</text>
+    <rect x="220" y="86" width="7" height="17" rx="2" class="bar-base"/>
+    <text x="234" y="99" class="val-muted">9.59 MiB</text>
+
+    <text x="46" y="126" class="label">Vector 0.64.0 (official)</text>
+    <rect x="220" y="114" width="105" height="17" rx="3" class="bar-vec"/>
+    <text x="332" y="127" class="val-muted">161.7 MiB</text>
+
+    <text x="46" y="154" class="label">OTelCol Contrib 0.167</text>
+    <rect x="220" y="142" width="254" height="17" rx="3" class="bar-otel"/>
+    <text x="480" y="155" class="val-muted">390.8 MiB</text>
+  </g>
+
+  <text x="32" y="602" class="footer">† OTel Collector Contrib 0.167.0 used native TCP+LZ4 clickhouseexporter without drop/redact processors (inserted all 1,000,000 rows); all other runs filtered to 567,405 rows + redacted PII.</text>
+</svg>

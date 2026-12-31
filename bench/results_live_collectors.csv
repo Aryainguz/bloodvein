@@ -1,0 +1,5 @@
+dataset,input_lines,input_mib,implementation,median_ms,min_ms,max_ms,mib_per_s,rows_per_s,cpu_s,peak_rss_mib,bin_mib,ch_rows_verified
+100k,100000,20.83,"Vector 0.64.0 (Rust, VRL+Gzip)",1644.7,1642.4,1646.2,12.7,60803,1.22,191.2,161.7,56995
+1M,1000000,208.23,"Vector 0.64.0 (Rust, VRL+Gzip)",5415.7,5412.9,5456.0,38.4,184647,10.37,265.0,161.7,567405
+100k,100000,20.83,"OTel Collector Contrib 0.167.0 (Go, TCP+LZ4)",1426.7,1325.8,1430.2,14.6,70093,1.64,655.6,390.8,100000
+1M,1000000,208.23,"OTel Collector Contrib 0.167.0 (Go, TCP+LZ4)",4962.4,4955.8,4962.8,42.0,201514,12.51,1159.3,390.8,1000000

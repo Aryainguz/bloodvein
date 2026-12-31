@@ -29,3 +29,41 @@ test "retryable error classification" {
     assert !is_retryable(SinkError.Permanent { status: 400, detail: "bad schema" })
     assert !is_retryable(SinkError.Encode { detail: "invalid utf8" })
 }
+
+test "NDJSON timestamps scale by magnitude and never overflow" {
+    assert normalize_timestamp_ns(1767150000) == 1767150000000000000
+    assert normalize_timestamp_ns(1767150000123) == 1767150000123000000
+    assert normalize_timestamp_ns(1767150000123456) == 1767150000123456000
+    assert normalize_timestamp_ns(1767150000123456789) == 1767150000123456789
+    // Largest value of each unit that still fits in nanoseconds, and the one after it.
+    assert normalize_timestamp_ns(9223372036) == 9223372036000000000
+    assert normalize_timestamp_ns(9223372037) == 0
+    assert normalize_timestamp_ns(9223372036854) == 9223372036854000000
+    assert normalize_timestamp_ns(9223372036855) == 0
+    assert normalize_timestamp_ns(9223372036854775) == 9223372036854775000
+    assert normalize_timestamp_ns(9223372036854776) == 0
+    assert normalize_timestamp_ns(std.i64.MAX) == std.i64.MAX
+    for bad in [0i64, -1, std.i64.MIN, 9300000000, 50000000000, 9300000000000, 20261231131500, 9300000000000000] {
+        assert normalize_timestamp_ns(bad) == 0
+    }
+}
+
+test "OTLP timestamps prefer event, then observed, then ingest time" {
+    assert otlp_timestamp_ns(5, 6, 7) == 5
+    assert otlp_timestamp_ns(0, 6, 7) == 6
+    assert otlp_timestamp_ns(0, 0, 7) == 7
+    assert otlp_timestamp_ns(std.u64.MAX, 6, 7) == 6
+    assert otlp_timestamp_ns(std.u64.MAX, 9223372036854775808, 7) == 7
+    assert otlp_timestamp_ns(9223372036854775807, 6, 7) == std.i64.MAX
+}
+
+test "severity numbers come from OpenTelemetry names" {
+    assert severity_number_from_text("ERROR") == 17
+    assert severity_number_from_text("Error4") == 20
+    assert severity_number_from_text("SEVERITY_NUMBER_DEBUG2") == 6
+    assert severity_number_from_text("warning") == 13
+    assert severity_number_from_text("level3") == 9
+    assert severity_number_from_text("") == 9
+    assert severity_text_from_number(24) == "FATAL"
+    assert severity_text_from_number(1) == "TRACE"
+}

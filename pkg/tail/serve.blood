@@ -65,6 +65,7 @@ pub fn run_serve_with_signals(
     let http_side = cfg.clone()
     let state = ServiceState.new(move cfg, move filter)?
     state.now_ns = std.sys.Clock.now()
+    state.wall_ns = std.sys.Clock.wall().ns
     let shared = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex(move shared)
     let checkpoint = std.sync.Shared.new_mutex(CheckpointWriter.new())
@@ -113,6 +114,7 @@ pub fn run_serve_with_signals(
                     let now = std.sys.Clock.now()
                     let full = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
                         st.now_ns = now
+                        st.wall_ns = std.sys.Clock.wall().ns
                         is_backpressured(st)
                     })
                     // Files keep; what does not fit in the queue is read later.

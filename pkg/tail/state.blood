@@ -81,8 +81,10 @@ pub struct ServiceState {
     pub metrics: MetricsRegistry,
     pub cursors: Vec<TailCursor>,
     pub draining: bool,
-    // Clock.now() as of the last control tick, for request handlers, which have no clock.
+    // Clock.now() and wall time as of the last control tick, for request handlers, which have
+    // no clock.
     pub now_ns: u64,
+    pub wall_ns: i64,
     pub last_success_ns: u64,
     // Failed attempts since the last successful insert.
     pub failures: u64,
@@ -116,6 +118,7 @@ pub fn ServiceState.new(
         cursors: cursors,
         draining: false,
         now_ns: 0,
+        wall_ns: 0,
         last_success_ns: 0,
         failures: 0,
         failure_log: LogGate { next_ns: 0, muted: 0 },

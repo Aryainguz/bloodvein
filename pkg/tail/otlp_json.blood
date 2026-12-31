@@ -1,0 +1,467 @@
+namespace chvein.tail
+
+// OTLP/HTTP JSON decoder. Per the OTLP JSON mapping: keys are lowerCamelCase, unknown keys are
+// ignored, null means unset, 64-bit integers are strings or numbers, ids are hex, bytes base64.
+
+// Skip one value and return its bounds in the parser's input, to decode later.
+priv fn read_span(mut p: std.json.Pull) -> (u64, u64) fails { std.json.Bad } {
+    let len = p.read_raw()?.len()
+    let end = p.offset()
+    (end - len, end)
+}
+
+// Consume a null (unset) value, if that's what comes next.
+priv fn skip_null(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? != std.json.Kind.Null {
+        return false
+    }
+    p.read_null()?
+    true
+}
+
+priv fn read_text(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if skip_null(mut p)? { "" } else { p.read_str()? }
+}
+
+// A number that is written bare or inside a string.
+priv fn read_number_text(mut p: std.json.Pull) -> str fails { std.json.Bad, OtlpError } {
+    match p.peek_kind()? {
+        std.json.Kind.Str => p.read_str()?,
+        std.json.Kind.Number => std.text.from_utf8_lossy(p.read_raw()?),
+        std.json.Kind.Null => { p.read_null()?; "0" },
+        _ => fail OtlpError.InvalidJson { detail: "expected a number" },
+    }
+}
+
+// Timestamps, flags and severities: a value outside u64 counts as unset, so one odd field
+// doesn't reject the whole request.
+priv fn read_u64_lenient(mut p: std.json.Pull) -> u64 fails { std.json.Bad, OtlpError } {
+    number_or_zero(read_number_text(mut p)?)
+}
+
+priv fn number_or_zero(text: str) -> u64 {
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let x = std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 }
+            if x >= 1.0 && x < 18446744073709551616.0 { x.to_u64() } else { 0 }
+        },
+    }
+}
+
+priv fn read_i64(mut p: std.json.Pull) -> i64 fails { std.json.Bad, OtlpError } {
+    let text = read_number_text(mut p)?
+    std.num.parse_i64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            // Integral spellings such as 1e3 or 5.0 are valid JSON integers.
+            let x = std.num.parse_f64(text) catch { std.Malformed { .. } => std.f64.from_bits(9221120237041090560) }
+            if !(x >= -9223372036854775808.0 && x < 9223372036854775808.0) || std.f64.trunc(x) != x {
+                fail OtlpError.InvalidJson { detail: "intValue is not a 64-bit integer" }
+            }
+            x.to_i64()
+        },
+    }
+}
+
+priv fn read_f64(mut p: std.json.Pull) -> f64 fails { std.json.Bad, OtlpError } {
+    let text = read_number_text(mut p)?
+    match text {
+        "NaN" => std.f64.from_bits(9221120237041090560),
+        "Infinity" => std.f64.from_bits(9218868437227405312),
+        "-Infinity" => std.f64.from_bits(18442240474082181120),
+        _ => std.num.parse_f64(text) catch {
+            std.Malformed { .. } => fail OtlpError.InvalidJson { detail: "doubleValue is not a number" }
+        },
+    }
+}
+
+// Canonical base64 of a bytesValue; accepts the standard and URL alphabets, padded or not.
+priv fn read_bytes_text(mut p: std.json.Pull) -> str fails { std.json.Bad, OtlpError } {
+    let text = p.read_str()?
+    let url = text.contains("-") || text.contains("_")
+    let alphabet = if url { std.enc.Base64.Url } else { std.enc.Base64.Standard }
+    let data = std.enc.base64_decode_vec_with(text, alphabet, std.enc.Base64Mode.Lenient) catch {
+        std.Malformed { .. } => fail OtlpError.InvalidJson { detail: "bytesValue is not base64" }
+    }
+    bytes_text(data.view_of())
+}
+
+@derive(Copy, Eq)
+priv enum ValueField {
+    Text,
+    Int,
+    Bool,
+    Double,
+    Bytes,
+    Array,
+    KvList,
+    Unknown,
+}
+
+priv fn value_field(key: [u8]) -> ValueField {
+    if std.json.key_eq(key, "stringValue") { ValueField.Text }
+    else if std.json.key_eq(key, "intValue") { ValueField.Int }
+    else if std.json.key_eq(key, "boolValue") { ValueField.Bool }
+    else if std.json.key_eq(key, "doubleValue") { ValueField.Double }
+    else if std.json.key_eq(key, "bytesValue") { ValueField.Bytes }
+    else if std.json.key_eq(key, "arrayValue") { ValueField.Array }
+    else if std.json.key_eq(key, "kvlistValue") { ValueField.KvList }
+    else { ValueField.Unknown }
+}
+
+// The AnyValue at the parser: plain text for scalars, JSON text for arrays and maps.
+priv fn read_json_value(src: [u8], mut p: std.json.Pull, policy: chvein.model.RedactPolicy) -> ValueText fails { std.json.Bad, OtlpError } {
+    let v = ValueText { text: "" }
+    if skip_null(mut p)? {
+        return v
+    }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        let field = value_field(key)
+        if skip_null(mut p)? {
+            continue
+        }
+        match field {
+            ValueField.Text => v = ValueText { text: p.read_str()? },
+            ValueField.Int => v = ValueText { text: "${read_i64(mut p)?}" },
+            ValueField.Bool => v = ValueText { text: if p.read_bool()? { "true" } else { "false" } },
+            ValueField.Double => v = ValueText { text: otlp_f64_text(read_f64(mut p)?) },
+            ValueField.Bytes => v = ValueText { text: read_bytes_text(mut p)? },
+            ValueField.Array | ValueField.KvList => {
+                let out = std.bytes.Bytes.new()
+                push_json_list(src, mut p, field == ValueField.KvList, 1, policy, mut out)?
+                v = ValueText { text: std.bytes.Bytes.into_str_lossy(move out), is_json: true }
+            },
+            ValueField.Unknown => p.skip_value()?,
+        }
+    }
+    v
+}
+
+// The AnyValue at the parser as a JSON value inside an array or map.
+priv fn push_json_value(
+    src: [u8],
+    mut p: std.json.Pull,
+    depth: u64,
+    policy: chvein.model.RedactPolicy,
+    mut out: std.bytes.Bytes,
+) fails { std.json.Bad, OtlpError } {
+    let start = out.len()
+    out.push_str("null")
+    if skip_null(mut p)? {
+        return
+    }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        let field = value_field(key)
+        if skip_null(mut p)? {
+            continue
+        }
+        if field == ValueField.Unknown {
+            p.skip_value()?
+            continue
+        }
+        out.truncate(start)
+        match field {
+            ValueField.Text => push_json_text(mut out, p.read_str()?, policy),
+            ValueField.Int => out.push_i64(read_i64(mut p)?),
+            ValueField.Bool => out.push_str(if p.read_bool()? { "true" } else { "false" }),
+            ValueField.Double => push_json_f64(mut out, read_f64(mut p)?),
+            ValueField.Bytes => std.json.push_str(mut out, read_bytes_text(mut p)?),
+            _ => push_json_list(src, mut p, field == ValueField.KvList, depth + 1, policy, mut out)?,
+        }
+    }
+}
+
+// ArrayValue or KeyValueList (both `{"values": [..]}`) as a JSON array or object.
+priv fn push_json_list(
+    src: [u8],
+    mut p: std.json.Pull,
+    is_map: bool,
+    depth: u64,
+    policy: chvein.model.RedactPolicy,
+    mut out: std.bytes.Bytes,
+) fails { std.json.Bad, OtlpError } {
+    if depth > MAX_VALUE_DEPTH {
+        fail OtlpError.InvalidJson { detail: "value nested too deeply" }
+    }
+    out.push_byte(if is_map { 123 } else { 91 })
+    let first = true
+    p.enter_object()?
+    while p.next_field_key()? is .Some(field) {
+        if !std.json.key_eq(field, "values") {
+            p.skip_value()?
+            continue
+        }
+        if skip_null(mut p)? {
+            continue
+        }
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) {
+            if !first {
+                out.push_byte(44)
+            }
+            first = false
+            if is_map {
+                push_json_entry(src, mut p, depth, policy, mut out)?
+            } else {
+                push_json_value(src, mut p, depth, policy, mut out)?
+            }
+        }
+    }
+    out.push_byte(if is_map { 125 } else { 93 })
+}
+
+priv fn push_json_entry(
+    src: [u8],
+    mut p: std.json.Pull,
+    depth: u64,
+    policy: chvein.model.RedactPolicy,
+    mut out: std.bytes.Bytes,
+) fails { std.json.Bad, OtlpError } {
+    let (key, (s, e)) = read_json_key_value(mut p)?
+    std.json.push_str(mut out, key)
+    out.push_byte(58)
+    if is_sensitive_key(key, policy) {
+        std.json.push_str(mut out, policy.replacement)
+    } else if s == e {
+        out.push_str("null")
+    } else {
+        let raw = src[s..e]
+        let vp = std.json.Pull.new(raw)
+        push_json_value(raw, mut vp, depth, policy, mut out)?
+    }
+}
+
+// A KeyValue as its key and the bounds of its still encoded value (empty when absent), since
+// the two may come in either order.
+priv fn read_json_key_value(mut p: std.json.Pull) -> (str, (u64, u64)) fails { std.json.Bad } {
+    let key = ""
+    let value: (u64, u64) = (0, 0)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(field) {
+        if std.json.key_eq(field, "key") {
+            key = read_text(mut p)?
+        } else if std.json.key_eq(field, "value") {
+            value = read_span(mut p)?
+        } else {
+            p.skip_value()?
+        }
+    }
+    (key, value)
+}
+
+@derive(Copy, Eq)
+priv enum AttrOwner {
+    Resource,
+    Scope,
+    Record,
+}
+
+priv fn read_json_attributes(src: [u8], mut p: std.json.Pull, owner: AttrOwner, mut b: RowBuilder) fails { std.json.Bad, OtlpError } {
+    if skip_null(mut p)? {
+        return
+    }
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let (key, (s, e)) = read_json_key_value(mut p)?
+        let value = if s == e {
+            ValueText { text: "" }
+        } else {
+            let raw = src[s..e]
+            let vp = std.json.Pull.new(raw)
+            read_json_value(raw, mut vp, b.policy)?
+        }
+        match owner {
+            AttrOwner.Resource => b.resource_attr(key, value),
+            AttrOwner.Scope => b.scope_attr(key, value),
+            AttrOwner.Record => b.record_attr(key, value),
+        }
+    }
+}
+
+priv fn decode_json_record(src: [u8], mut p: std.json.Pull, mut b: RowBuilder) fails { std.json.Bad, OtlpError } {
+    b.begin_record()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "timeUnixNano") {
+            b.time_ns = read_u64_lenient(mut p)?
+        } else if std.json.key_eq(key, "observedTimeUnixNano") {
+            b.observed_ns = read_u64_lenient(mut p)?
+        } else if std.json.key_eq(key, "severityNumber") {
+            // Tolerate the enum name, which plain protobuf JSON printers emit.
+            let text = read_number_text(mut p)?
+            b.severity_number = if text.starts_with("SEVERITY_NUMBER_") && text != "SEVERITY_NUMBER_UNSPECIFIED" {
+                chvein.model.severity_number_from_text(text).to_u64()
+            } else {
+                number_or_zero(text)
+            }
+        } else if std.json.key_eq(key, "severityText") {
+            b.log.SeverityText = read_text(mut p)?
+        } else if std.json.key_eq(key, "body") {
+            let value = read_json_value(src, mut p, b.policy)?
+            b.set_body(move value)
+        } else if std.json.key_eq(key, "attributes") {
+            read_json_attributes(src, mut p, AttrOwner.Record, mut b)?
+        } else if std.json.key_eq(key, "flags") {
+            b.trace_flags = (read_u64_lenient(mut p)? & 255).to_u8()
+        } else if std.json.key_eq(key, "traceId") {
+            b.log.TraceId = normalize_id(read_text(mut p)?)
+        } else if std.json.key_eq(key, "spanId") {
+            b.log.SpanId = normalize_id(read_text(mut p)?)
+        } else if std.json.key_eq(key, "eventName") {
+            b.event_name = read_text(mut p)?
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+// Records are encoded as they are read, with the scope known so far. In the usual key order
+// that is all of it; when a scope or schemaUrl follows the records, they are encoded again.
+priv fn decode_json_scope_logs(src: [u8], mut p: std.json.Pull, filter: chvein.pipe.CompiledFilter, mut b: RowBuilder) fails { std.json.Bad, OtlpError } {
+    let schema_url = ""
+    let name = ""
+    let version = ""
+    let start = b.mark()
+    let records: Option<(u64, u64)> = .None
+    let stale = false
+    b.begin_scope()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "logRecords") {
+            b.rollback(start)
+            b.finish_scope(schema_url, name, version)
+            let s = p.offset()
+            decode_json_records(src, mut p, filter, mut b)?
+            records = .Some((s, p.offset()))
+            stale = false
+        } else if std.json.key_eq(key, "schemaUrl") {
+            schema_url = read_text(mut p)?
+            stale = stale || (records.is_some() && schema_url.len() > 0)
+        } else if std.json.key_eq(key, "scope") {
+            stale = records.is_some()
+            if skip_null(mut p)? {
+                continue
+            }
+            p.enter_object()?
+            while p.next_field_key()? is .Some(field) {
+                if std.json.key_eq(field, "name") {
+                    name = read_text(mut p)?
+                } else if std.json.key_eq(field, "version") {
+                    version = read_text(mut p)?
+                } else if std.json.key_eq(field, "attributes") {
+                    read_json_attributes(src, mut p, AttrOwner.Scope, mut b)?
+                } else {
+                    p.skip_value()?
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if stale && records is .Some((s, e)) {
+        b.rollback(start)
+        b.finish_scope(schema_url, name, version)
+        let raw = src[s..e]
+        let rp = std.json.Pull.new(raw)
+        decode_json_records(raw, mut rp, filter, mut b)?
+    }
+}
+
+priv fn decode_json_records(src: [u8], mut p: std.json.Pull, filter: chvein.pipe.CompiledFilter, mut b: RowBuilder) fails { std.json.Bad, OtlpError } {
+    if skip_null(mut p)? {
+        return
+    }
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        decode_json_record(src, mut p, mut b)?
+        b.finish_record(filter)?
+    }
+}
+
+// As with scopes, scopeLogs are encoded again if the resource or schemaUrl follows them.
+priv fn decode_json_resource_logs(src: [u8], mut p: std.json.Pull, filter: chvein.pipe.CompiledFilter, mut b: RowBuilder) fails { std.json.Bad, OtlpError } {
+    let schema_url = ""
+    let start = b.mark()
+    let scopes: Option<(u64, u64)> = .None
+    let stale = false
+    b.begin_resource()
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "scopeLogs") {
+            b.rollback(start)
+            b.finish_resource(schema_url)
+            let s = p.offset()
+            decode_json_scopes(src, mut p, filter, mut b)?
+            scopes = .Some((s, p.offset()))
+            stale = false
+        } else if std.json.key_eq(key, "schemaUrl") {
+            schema_url = read_text(mut p)?
+            stale = stale || (scopes.is_some() && schema_url.len() > 0)
+        } else if std.json.key_eq(key, "resource") {
+            stale = scopes.is_some()
+            if skip_null(mut p)? {
+                continue
+            }
+            p.enter_object()?
+            while p.next_field_key()? is .Some(field) {
+                if std.json.key_eq(field, "attributes") {
+                    read_json_attributes(src, mut p, AttrOwner.Resource, mut b)?
+                } else {
+                    p.skip_value()?
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if stale && scopes is .Some((s, e)) {
+        b.rollback(start)
+        b.finish_resource(schema_url)
+        let raw = src[s..e]
+        let sp = std.json.Pull.new(raw)
+        decode_json_scopes(raw, mut sp, filter, mut b)?
+    }
+}
+
+priv fn decode_json_scopes(src: [u8], mut p: std.json.Pull, filter: chvein.pipe.CompiledFilter, mut b: RowBuilder) fails { std.json.Bad, OtlpError } {
+    if skip_null(mut p)? {
+        return
+    }
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        decode_json_scope_logs(src, mut p, filter, mut b)?
+    }
+}
+
+priv fn walk_json_request(payload: [u8], filter: chvein.pipe.CompiledFilter, mut b: RowBuilder) fails { std.json.Bad, OtlpError } {
+    let p = std.json.Pull.new(payload)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if !std.json.key_eq(key, "resourceLogs") {
+            p.skip_value()?
+            continue
+        }
+        if skip_null(mut p)? {
+            continue
+        }
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) {
+            decode_json_resource_logs(payload, mut p, filter, mut b)?
+        }
+    }
+    if !p.at_end() {
+        fail OtlpError.InvalidJson { detail: "trailing data after the request" }
+    }
+}
+
+priv fn decode_json_request(payload: [u8], filter: chvein.pipe.CompiledFilter, mut b: RowBuilder) fails { OtlpError } {
+    // As in protobuf strings, invalid UTF-8 becomes U+FFFD rather than failing the request.
+    let is_utf8 = (try std.bytes.validate_utf8(payload)).is_ok()
+    let repaired = if is_utf8 { "" } else { std.text.from_utf8_lossy(payload) }
+    let text: [u8] = if is_utf8 { payload } else { repaired }
+    walk_json_request(text, filter, mut b) catch {
+        std.json.Bad { expected, .. } => fail OtlpError.InvalidJson { detail: "expected $expected" },
+        _ => ?,
+    }
+}

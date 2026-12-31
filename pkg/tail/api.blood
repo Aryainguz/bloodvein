@@ -60,8 +60,8 @@ priv fn accept_logs(
     body: [u8],
 ) -> HttpReply {
     // Checked before decoding too: while the queue is full, decoding is wasted work.
-    let full = std.sync.Shared.with_mutex(state, |mut st: ServiceState| -> Option<HttpReply> {
-        if is_backpressured(st) { .Some(refuse_logs(mut st)) } else { .None }
+    let (full, now_ns) = std.sync.Shared.with_mutex(state, |mut st: ServiceState| -> (Option<HttpReply>, i64) {
+        (if is_backpressured(st) { .Some(refuse_logs(mut st)) } else { .None }, st.wall_ns)
     })
     if full is .Some(reply) {
         return reply
@@ -70,12 +70,12 @@ priv fn accept_logs(
         std.sync.Shared.with_mutex(decode_turn, |mut turns: u64| {
             turns += 1
             decode_and_encode_otlp_local(
-                headers_raw, body, rules.max_body_bytes, rules.filter, rules.policy, rules.format, rules.schema,
+                headers_raw, body, now_ns, rules.max_body_bytes, rules.filter, rules.policy, rules.format, rules.schema,
             )
         })
     } else {
         decode_and_encode_otlp_local(
-            headers_raw, body, rules.max_body_bytes, rules.filter, rules.policy, rules.format, rules.schema,
+            headers_raw, body, now_ns, rules.max_body_bytes, rules.filter, rules.policy, rules.format, rules.schema,
         )
     }
     match decoded {

@@ -495,7 +495,7 @@ pub fn run_serve(
                     std.sys.IoError { .. } => (false, last_flush)
                 }
                 last_flush = next_ts
-                std.sys.Clock.sleep(std.time.millis(50))
+                std.sys.Clock.sleep(std.time.millis(10))
             }
             // Final drain flush before exiting background worker
             let _ = flush_shared_state(bg_state, true, last_flush) catch {

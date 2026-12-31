@@ -1,0 +1,4 @@
+collector,rows,median_ms,min_ms,max_ms,rows_per_sec,cpu_sec,peak_rss_mib,bin_mib,ch_rows_verified
+"vein serve (RowBinary+LZ4, PII redact)",100000,596.9,547.2,604.8,167520,0.15,32.4,2.47,100000
+"vein serve (RowBinary+LZ4, no-redact)",100000,557.5,505.7,569.2,179377,0.12,35.4,2.47,100000
+OTelCol Contrib 0.167.0 (otlp->ch TCP+LZ4),100000,319.5,264.9,371.2,312981,0.75,407.6,390.78,100000

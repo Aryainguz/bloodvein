@@ -22,6 +22,8 @@ Raw CSV files committed in `bench/`:
 - `bench/results_live_matrix.csv` — 10k, 100k, 1M, 5M dataset matrix
 - `bench/results_live_collectors.csv` — Vector `0.64.0` & OTel Collector Contrib `0.167.0` (100k & 1M)
 - `bench/results_batch_sweep.csv` — Batch-size sweep (10k, 50k, 100k) on 1M logs
+- `bench/results_otlp_protobuf.csv` — Live OTLP/HTTP protobuf+gzip ingestion into ClickStack `otel_logs` (`vein serve` vs OTelCol Contrib)
+- `bench/results_worker_scaling.csv` — Multi-core `--workers 1, 2, 4, 8` scaling (dry-run + live ClickHouse)
 
 ---
 
@@ -112,6 +114,52 @@ Tested on the 1M-log RowBinary+LZ4 dry-run pipeline to verify zero throughput re
 | *Removed unused `kv` dep from `vein.tail`* | — | cleaner dep graph | 0% change | **Yes** |
 
 Comparison release binaries: `vein` **2.07 MiB** · Rust minimal baseline **0.68 MiB** · Go minimal baseline **9.59 MiB** · Vector `0.64.0` **161.7 MiB** · OTel Collector Contrib `0.167.0` **390.8 MiB**.
+
+---
+
+
+---
+
+## 5. Live OTLP/HTTP Protobuf + Gzip Ingestion (ClickStack Swap Demo)
+
+100,000 realistic OTLP protobuf log records (100 gzipped `application/x-protobuf` HTTP POST batches of 1,000 records each, 1.59 MiB compressed wire) sent with 4 concurrent HTTP clients into live **ClickHouse `27.1.1.2884`** using the official 16-column ClickStack/HyperDX `otel_logs` schema (`DateTime64(9)` + `Map(LowCardinality(String), String)`). Both collectors configured with `50,000` batch size and `200 ms` flush timeout. 3-run median, 100% `SELECT count()` verified:
+
+| Collector | Median Wall (min / max) | Throughput | CPU-sec | Peak RSS | Binary Size | CH Rows Verified |
+|---|---:|---:|---:|---:|---:|---:|
+| **`vein serve` (RowBinary+LZ4, PII redact)** | 596.9 ms (547.2 / 604.8) | 167,520 rows/s | **0.15 s** | **32.4 MiB** | **2.47 MiB** | 100,000 |
+| **`vein serve` (RowBinary+LZ4, `--no-redact`)** | 557.5 ms (505.7 / 569.2) | 179,377 rows/s | **0.12 s** | **35.4 MiB** | **2.47 MiB** | 100,000 |
+| **OTel Collector Contrib `0.167.0`** (`otlp`→`ch` TCP+LZ4) | **319.5 ms** (264.9 / 371.2) | **312,981 rows/s** | 0.75 s | 407.6 MiB | 390.78 MiB | 100,000 |
+
+*Takeaway:* On live OTLP/HTTP protobuf ingestion into ClickStack, swapping OTel Collector Contrib for `vein serve` cuts **CPU by 6.3×** (`0.12s` vs `0.75s`), **Peak RAM by 11.5×** (`35.4 MiB` vs `407.6 MiB`), and **binary size by 158×** (`2.47 MiB` vs `390.8 MiB`). OTelCol achieves lower burst wall-time (`319.5 ms` vs `557.5 ms`) by fanning concurrent HTTP handlers across all 8 cores, whereas `vein serve` currently runs a single-reactor HTTP listener + one background ClickHouse flusher (`0.12 CPU-s`).
+
+---
+
+## 6. Multi-Core Worker Scaling (`--workers 1, 2, 4, 8`)
+
+1,000,000 NDJSON logs (208.23 MiB, `RowBinary + LZ4`, `100k` batch, filter + PII redaction), 3-run median:
+
+| Mode | `--workers` | Median Wall (min / max) | Throughput | Ingestion | CPU-sec | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `--dry-run` | 1 | **654.8 ms** (650.3 / 661.4) | **1,527,175 rows/s** | 318.0 MiB/s | 0.65 s | 28.5 MiB |
+| `--dry-run` | 2 | 655.8 ms (651.4 / 665.2) | 1,524,828 rows/s | 317.5 MiB/s | 0.66 s | 28.5 MiB |
+| `--dry-run` | 4 | 659.7 ms (655.4 / 663.1) | 1,515,835 rows/s | 315.6 MiB/s | 0.66 s | 28.5 MiB |
+| `--dry-run` | 8 | 662.2 ms (660.8 / 663.8) | 1,510,217 rows/s | 314.5 MiB/s | 0.66 s | 28.4 MiB |
+| **Live ClickHouse** | 1 | **1,178.6 ms** (1,160.1 / 1,241.9) | **848,437 rows/s** | **176.7 MiB/s** | 0.68 s | 36.5 MiB |
+| **Live ClickHouse** | 2 | 1,208.3 ms (1,181.7 / 1,211.2) | 827,631 rows/s | 172.3 MiB/s | 0.68 s | 36.6 MiB |
+| **Live ClickHouse** | 4 | 1,184.2 ms (1,168.6 / 1,252.0) | 844,418 rows/s | 175.8 MiB/s | 0.68 s | 36.6 MiB |
+| **Live ClickHouse** | 8 | 1,197.1 ms (1,186.2 / 1,304.0) | 835,351 rows/s | 173.9 MiB/s | 0.68 s | 36.6 MiB |
+
+*Honest note:* Single-worker `vein` already saturates 1.53M rows/s (318 MiB/s) in dry-run and 848k rows/s (176.7 MiB/s) into live ClickHouse. With `--workers > 1`, chunk-splitting and buffer copying currently offset `std.tasks.par_map` gains on 8 MiB blocks; keeping `--workers 1` (default) gives the best latency/throughput today, while `--workers N` is available and verified byte-for-byte identical for future zero-copy chunking.
+
+---
+
+## 7. Phase 3 Release Binary Sizes (Full `vein serve` + OTLP Protobuf + ClickStack DDL)
+
+| Build Profile | Size | SHA-256 |
+|---|---:|---|
+| `vein-native` (`--release --lto=full` + `strip -s`) | **2.47 MiB** (2,591 KB) | `bin/SHA256SUMS` |
+| `vein-generic` (`BLOOD_CPU=generic --release --lto=full` + `strip -s`) | **2.78 MiB** | `bin/SHA256SUMS` |
+| `vein-small` (`--release --opt=s --lto=full` + `strip -s`) | **1.89 MiB** | `bin/SHA256SUMS` |
 
 ---
 

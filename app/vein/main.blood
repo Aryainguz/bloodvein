@@ -120,6 +120,9 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         } else if a == "--schema" && i + 1 < n {
             i += 1
             cfg.batch.schema = vein.model.parse_schema_mode(args[i])
+        } else if a == "--flush-ms" && i + 1 < n {
+            i += 1
+            cfg.batch.flush_interval_ms = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => 1000 }
         } else if a == "--workers" && i + 1 < n {
             i += 1
             cfg.workers = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
@@ -250,6 +253,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("  --compression none|gzip|lz4    Batch compression (default: gzip)\n")?
     print_out("  --batch-rows N                 Max rows per batch (default: 10000)\n")?
     print_out("  --batch-bytes N                Max uncompressed bytes per batch (default: 4194304)
+  --flush-ms N                   Max flush interval in ms for vein serve (default: 1000)
   --workers N                    Parallel parse/filter/encode workers (0=auto cores, default: 1)
   --config FILE                  TOML config file for serve/check-config (env: VEIN_CONFIG)
   --listen HOST:PORT             HTTP bind address for vein serve (default: 0.0.0.0:4318)

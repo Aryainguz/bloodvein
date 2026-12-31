@@ -1,0 +1,50 @@
+# Rerun the benchmarks with nothing installed but Docker.
+#
+#   docker compose -f bench/compose.yml run --rm --build quick   # chvein vs OTel Collector and Vector
+#   docker compose -f bench/compose.yml run --rm --build full    # 3 runs of everything, plus Go and Rust shippers
+#   docker compose -f bench/compose.yml down -v                  # clean up
+#
+# The first build compiles chvein from this checkout. CSVs are written to bench/results-local/.
+name: chvein-bench
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.11
+    environment:
+      CLICKHOUSE_SKIP_USER_SETUP: 1
+    ulimits:
+      nofile: 262144
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 1s
+      retries: 60
+
+  chvein:   # only built, never started: the source of the binary under test
+    image: chvein:bench
+    build:
+      context: ..
+    profiles: [build]
+
+  quick: &bench
+    build: &build
+      context: ..
+      dockerfile: bench/Dockerfile
+      target: quick
+      additional_contexts:
+        chvein: service:chvein
+    command: ["--quick"]
+    profiles: [bench]
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      CLICKHOUSE_URL: http://clickhouse:8123
+    volumes:
+      - ..:/repo
+
+  full:
+    <<: *bench
+    build:
+      <<: *build
+      target: full
+    command: []

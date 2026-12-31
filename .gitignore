@@ -20,3 +20,9 @@ Thumbs.db
 .idea/
 __pycache__/
 *.pyc
+bench/results-local/
+bench/*.expected
+dist/
+site/docs/
+site/public/sitemap.xml
+.env

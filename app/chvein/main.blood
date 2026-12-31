@@ -212,7 +212,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         let inline_val = if has_inline_val { raw_arg[eq_pos + 1..raw_arg.len()].clone() } else { "" }
 
         // Boolean flags
-        if flag == "--create-table" || flag == "--dry-run" || flag == "--match-any" || flag == "--no-redact" {
+        if flag == "--create-table" || flag == "--dry-run" || flag == "--match-any" || flag == "--no-redact" || flag == "--raw-text" {
             if has_inline_val {
                 cfg.parse_error = .Some("flag '$flag' does not take a value")
                 return cfg
@@ -220,6 +220,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
             if flag == "--create-table" { cfg.create_table = true }
             else if flag == "--dry-run" { cfg.dry_run = true }
             else if flag == "--match-any" { cfg.filter.match_any = true }
+            else if flag == "--raw-text" { cfg.batch.raw_text = true }
             else if flag == "--no-redact" {
                 cfg.policy.redact_emails = false
                 cfg.policy.redact_bearer_tokens = false
@@ -406,7 +407,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("  --workers N                    Parallel parse/filter/encode workers (0=auto cores, default: 1)\n")?
     print_out("  --config FILE                  TOML config file for serve/check-config (env: CHVEIN_CONFIG)\n")?
     print_out("  --listen HOST:PORT             HTTP bind address for chvein serve (default: 0.0.0.0:4318)\n")?
-    print_out("  --tail FILE                    File path to live-tail in chvein serve (repeatable)\n")?
+    print_out("  --tail FILE                    File or pattern such as '/var/log/*.log' to live-tail in chvein serve (repeatable)\n")?
     print_out("  --min-status N                 Filter minimum HTTP status\n")?
     print_out("  --min-latency N                Filter minimum latency_ms\n")?
     print_out("  --min-severity LVL             Filter minimum severity (trace|debug|info|warn|error|fatal)\n")?
@@ -417,6 +418,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("  --dlq DIR                      Dead-letter queue directory for failed batches and malformed lines\n")?
     print_out("  --max-malformed-percent N      Max malformed NDJSON percentage for ship (0..100, default: 10)\n")?
     print_out("  --no-redact                    Disable PII redaction\n")?
+    print_out("  --raw-text                     Keep lines that are not JSON as plain text instead of rejecting them\n")?
     print_out("  --dry-run                      Execute full pipeline without HTTP POST\n")?
 }
 
@@ -517,6 +519,7 @@ priv fn resolve_serve_config(cfg: CliConfig) -> Result<chvein.model.ServeConfig,
     if cfg.schema_set { scfg.batch.schema = cfg.batch.schema }
     if cfg.batch_rows_set { scfg.batch.max_rows = cfg.batch.max_rows }
     if cfg.batch_bytes_set { scfg.batch.max_bytes = cfg.batch.max_bytes }
+    if cfg.batch.raw_text { scfg.batch.raw_text = true }
     if cfg.flush_ms_set { scfg.batch.flush_interval_ms = cfg.batch.flush_interval_ms }
     if cfg.listen_set {
         scfg.host = cfg.listen_host.clone()
@@ -551,13 +554,13 @@ priv fn resolve_serve_config(cfg: CliConfig) -> Result<chvein.model.ServeConfig,
 priv fn run_ship_with_sink(
     cfg: CliConfig,
     filter: chvein.pipe.CompiledFilter,
-) -> chvein.tail.ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> chvein.tail.ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
     if cfg.input_path.len() > 0 && cfg.input_path != "-" {
         if cfg.workers != 1 {
             return chvein.tail.ship_file_parallel(
                 cfg.input_path,
                 cfg.checkpoint_path,
-                cfg.filter,
+                filter,
                 cfg.policy,
                 cfg.batch,
                 cfg.retry.clone(),

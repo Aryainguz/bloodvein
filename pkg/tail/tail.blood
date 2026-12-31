@@ -1,7 +1,6 @@
 namespace chvein.tail
 
 const CHUNK_BYTES: u64 = 1048576
-const MAX_LINE_BYTES: u64 = 1048576
 
 pub struct ShipReport {
     pub stats: chvein.model.PipeStats,
@@ -16,6 +15,163 @@ priv fn signal_pending(watcher: view std.sys.SignalWatcher) -> bool needs { std.
         std.sys.IoError { .. } => return false,
     }
     sig.is_some()
+}
+
+// The part of a file one `ship` run reads: from its checkpoint to the size it had at the start.
+priv struct FileSpan {
+    pub path: str,
+    pub ckpt_path: str,
+    pub start: u64,
+    pub cursor: u64,
+    pub total: u64,
+    pub inode: u64,
+    pub dev: u64,
+}
+
+// The open descriptor answers for size and identity, so a symlink counts as the file it points to.
+priv fn FileSpan.of(fd: std.os.Fd, path: str, ckpt_path: str) -> FileSpan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != std.sys.FileKind.File {
+        // A pipe or device has no size to read up to; `ship -` reads those.
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    let saved = load_position(ckpt_path, path)?
+    let replaced = saved.inode != 0 && saved.dev != 0 && (st.inode != saved.inode || st.dev != saved.dev)
+    let start = if replaced || saved.offset > st.len { 0 } else { saved.offset }
+    FileSpan {
+        path: path.clone(),
+        ckpt_path: ckpt_path.clone(),
+        start: start,
+        cursor: start,
+        total: st.len,
+        inode: st.inode,
+        dev: st.dev,
+    }
+}
+
+// Append the next `want` bytes to `into`. A file that shrank meanwhile fails UnexpectedEof.
+priv fn FileSpan.read(
+    mut s: FileSpan,
+    fd: std.os.Fd,
+    want: u64,
+    mut into: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left = s.total - s.cursor
+    let block = std.sys.Fs.read_exact_at(fd, s.cursor, if left < want { left } else { want })?
+    s.cursor += block.len()
+    into.push_bytes(block.view_of())
+    if s.cursor < s.total || block.len() == 0 || block[block.len() - 1] == 10 {
+        return
+    }
+    // The size was taken in the middle of a line. If the file is still growing, read that line to its end.
+    let extra: u64 = 0
+    while extra <= chvein.pipe.MAX_LINE_BYTES {
+        let grown = std.sys.Fs.stat_fd(fd)?.len
+        if grown <= s.total {
+            return
+        }
+        let more = std.sys.Fs.read_exact_at(fd, s.total, if grown - s.total < 65536 { grown - s.total } else { 65536 })?
+        let nl = std.bytes.find_byte(more, 0, more.len(), 10)
+        let take = if nl < more.len() { nl + 1 } else { nl }
+        into.push_bytes(more.view_of()[0..take])
+        extra += take
+        s.total += take
+        s.cursor = s.total
+        if nl < more.len() {
+            return
+        }
+    }
+}
+
+priv fn FileSpan.save(s: FileSpan, offset: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_position(s.ckpt_path, s.path, offset, s.inode, s.dev)?
+}
+
+// Serial shipping of one input, shared by file and stdin.
+priv struct Shipment {
+    pub opts: chvein.pipe.LineOptions,
+    pub batcher: chvein.sink.Batcher,
+    pub rejected: chvein.sink.RejectedLines,
+    pub stats: chvein.model.PipeStats,
+    pub state: chvein.pipe.LineState,
+    pub input: std.bytes.Bytes,
+    pub used: u64,
+}
+
+priv fn Shipment.new(
+    policy: chvein.model.RedactPolicy,
+    bcfg: chvein.model.BatchConfig,
+    move rcfg: chvein.model.RetryConfig,
+    offset: u64,
+) -> Shipment needs { std.sys.Clock } {
+    Shipment {
+        opts: chvein.pipe.LineOptions.new(bcfg, policy, rcfg.dlq_path),
+        rejected: chvein.sink.RejectedLines.new(rcfg.dlq_path),
+        batcher: chvein.sink.Batcher.new(bcfg, move rcfg),
+        stats: chvein.model.empty_stats(),
+        state: chvein.pipe.LineState.at(offset),
+        input: std.bytes.Bytes.with_capacity(CHUNK_BYTES + 65536),
+        used: 0,
+    }
+}
+
+// Work through the buffered input until a batch is due (true) or no complete line is left (false).
+priv fn Shipment.advance(mut s: Shipment, filter: chvein.pipe.CompiledFilter) -> bool needs { std.sys.Clock } {
+    let before = s.stats.lines_matched
+    let cfg = s.batcher.cfg
+    let room = if cfg.max_rows > s.batcher.pending_rows { cfg.max_rows - s.batcher.pending_rows } else { cfg.max_rows }
+    s.used += chvein.pipe.process_lines(
+        s.input.view_of()[s.used..s.input.len()],
+        chvein.pipe.LineLimit { rows: room, bytes: cfg.max_bytes },
+        filter,
+        s.opts,
+        mut s.state,
+        mut s.batcher.buf,
+        mut s.rejected.buf,
+        mut s.stats,
+    )
+    s.batcher.pending_rows += s.stats.lines_matched - before
+    s.batcher.should_flush()
+}
+
+// Keep only the unfinished last line.
+priv fn Shipment.compact(mut s: Shipment) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let rest = s.input.view_of()[s.used..s.input.len()].to_vec()
+    s.input.clear()
+    s.input.push_bytes(rest.view_of())
+    s.used = 0
+    if s.rejected.buf.len() >= 1048576 {
+        s.rejected.flush()?
+    }
+}
+
+// The input is complete: the last line needs no newline.
+priv fn Shipment.finish(mut s: Shipment, filter: chvein.pipe.CompiledFilter) needs { std.sys.Clock } {
+    let before = s.stats.lines_matched
+    chvein.pipe.finish_lines(
+        s.input.view_of()[s.used..s.input.len()],
+        filter,
+        s.opts,
+        mut s.state,
+        mut s.batcher.buf,
+        mut s.rejected.buf,
+        mut s.stats,
+    )
+    s.used = s.input.len()
+    s.batcher.pending_rows += s.stats.lines_matched - before
+}
+
+// Malformed lines go to disk before the rows around them count as delivered. False when the batch was lost.
+priv fn Shipment.flush(
+    mut s: Shipment,
+) -> bool needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    s.rejected.flush()?
+    s.batcher.flush_outcome(mut s.stats)? != chvein.sink.SendOutcome.Failed
+}
+
+priv fn Shipment.report(s: Shipment, stopped: bool) -> ShipReport {
+    let (p50, p99, p999) = s.batcher.latency_summary_us()
+    ShipReport { stats: s.stats.clone(), p50_us: p50, p99_us: p99, p999_us: p999, stopped_by_signal: stopped }
 }
 
 // Stream complete newline-delimited JSON lines from a file in 1 MiB chunks
@@ -43,477 +199,341 @@ pub fn ship_file_watched(
     move rcfg: chvein.model.RetryConfig,
     sig_watcher: view std.sys.SignalWatcher,
 ) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
-    let st = std.sys.Fs.lstat(path)?
-    let total = st.len
-    let saved = load_position(ckpt_path, path)?
-    let rotated = (saved.inode != 0 && saved.dev != 0 && (st.inode != saved.inode || st.dev != saved.dev)) || saved.offset > total
-    let start_offset = if rotated { 0 } else { saved.offset }
-
-    let stats = chvein.model.empty_stats()
-    if start_offset >= total {
-        return ShipReport { stats: stats, p50_us: 0, p99_us: 0, p999_us: 0, stopped_by_signal: false }
-    }
-
-    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move fd)
-
-    let rejected = chvein.sink.RejectedLines.new(rcfg.dlq_path)
-    let batcher = chvein.sink.Batcher.new(bcfg, move rcfg)
-    let carry = std.bytes.Bytes.with_capacity(CHUNK_BYTES + 65536)
-    let read_cursor = start_offset
-    let stream_offset = start_offset
-    let committed_offset = start_offset
-    let checkpoint_halted = false
+    let span = FileSpan.of(fd, path, ckpt_path)?
+    let s = Shipment.new(policy, bcfg, move rcfg, span.start)
+    let committed = span.start
+    let halted = false
     let stopped = false
+    let read_error: Option<std.sys.IoError> = .None
 
-    while read_cursor < total {
+    while span.cursor < span.total && !stopped {
         if signal_pending(sig_watcher) {
             stopped = true
             break
         }
-        let remaining = total - read_cursor
-        let to_read = if remaining > CHUNK_BYTES { CHUNK_BYTES } else { remaining }
-        let chunk = std.sys.Fs.read_exact_at(fd, read_cursor, to_read)?
-        read_cursor += chunk.len()
-        carry.push_bytes(chunk.view_of())
-
-        let v = carry.view_of()
-        let len = v.len()
-        let pos: u64 = 0
-        let consumed: u64 = 0
-
-        while pos < len {
-            let line_start = pos
-            let found_nl = false
-            while pos < len {
-                if v[pos] == 10 {
-                    found_nl = true
-                    break
-                }
-                pos += 1
-            }
-            if !found_nl {
-                break
-            }
-            let line_end = pos
-            pos += 1
-            consumed = pos
-            stream_offset += pos - line_start
-            if line_end > line_start {
-                ship_line(v[line_start..line_end], filter, policy, mut batcher, mut stats, mut rejected)?
-            }
-            if batcher.should_flush() {
-                rejected.flush()?
-        let outcome = batcher.flush_outcome(mut stats)?
-                if outcome == chvein.sink.SendOutcome.Failed {
-                    checkpoint_halted = true
-                } else if !checkpoint_halted {
-                    committed_offset = stream_offset
-                    save_position(ckpt_path, path, committed_offset, st.inode, st.dev)?
-                }
-                if signal_pending(sig_watcher) {
-                    stopped = true
-                    break
-                }
-            }
-        }
-
-        if stopped {
+        let got = try span.read(fd, CHUNK_BYTES, mut s.input)
+        if got is .Err(e) {
+            read_error = .Some(e)
             break
         }
-        if consumed > 0 {
-            let rem = v[consumed..len].to_vec()
-            carry.clear()
-            carry.push_bytes(rem.view_of())
-        } else if carry.len() > MAX_LINE_BYTES {
-            // Bound memory on pathological newline-free input (counted as malformed).
-            rejected.add(carry.view_of(), policy)?
-            stream_offset += carry.len()
-            carry.clear()
-            stats.lines_read += 1
-            stats.lines_malformed += 1
+        while s.advance(filter) {
+            if !s.flush()? {
+                halted = true
+            } else if !halted {
+                committed = s.state.safe_offset()
+                span.save(committed)?
+            }
+            if signal_pending(sig_watcher) {
+                stopped = true
+                break
+            }
         }
+        s.compact()?
     }
 
-    if !stopped && carry.len() > 0 {
-        ship_line(carry.view_of(), filter, policy, mut batcher, mut stats, mut rejected)?
-        stream_offset += carry.len()
+    if !stopped && read_error.is_none() {
+        s.finish(filter)
     }
-
-    if batcher.pending_rows > 0 {
-        rejected.flush()?
-        let outcome = batcher.flush_outcome(mut stats)?
-        if outcome == chvein.sink.SendOutcome.Failed {
-            checkpoint_halted = true
-        }
+    if !s.flush()? {
+        halted = true
     }
-    rejected.flush()?
-    if !checkpoint_halted && stream_offset > committed_offset {
-        save_position(ckpt_path, path, stream_offset, st.inode, st.dev)?
+    if !halted && s.state.safe_offset() > committed {
+        span.save(s.state.safe_offset())?
     }
-    let (p50, p99, p999) = batcher.latency_summary_us()
-    ShipReport {
-        stats: stats,
-        p50_us: p50,
-        p99_us: p99,
-        p999_us: p999,
-        stopped_by_signal: stopped,
+    // What was read before the failure is delivered and checkpointed; the run still fails.
+    if read_error is .Some(e) {
+        fail e
     }
+    s.report(stopped)
 }
 
-// Stream NDJSON from stdin in chunks, carrying partial lines across read boundaries.
+const STDIN_READ_BYTES: u64 = 65536
+// Most a pipe can hold (Linux fs.pipe-max-size), so a stop loses nothing already written to it.
+const STOP_DRAIN_BYTES: u64 = 1048576
+
+// Stream NDJSON from stdin until it ends or a signal arrives. Waits on both, so a quiet pipe
+// still flushes on time and stops at once.
 pub fn ship_stdin(
     filter: chvein.pipe.CompiledFilter,
     policy: chvein.model.RedactPolicy,
     bcfg: chvein.model.BatchConfig,
     move rcfg: chvein.model.RetryConfig,
-) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
-    let stats = chvein.model.empty_stats()
+) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
     let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer std.sys.Signals.close(move sig_watcher)?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    let readable = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    if std.sys.Signals.poll_fd(sig_watcher) is .Some(sfd) {
+        std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: 1 }, readable)?
+    }
+    // A redirected file cannot be polled, but reading it never blocks either.
+    let can_wait = (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, readable)).is_ok()
 
-    let rejected = chvein.sink.RejectedLines.new(rcfg.dlq_path)
-    let batcher = chvein.sink.Batcher.new(bcfg, move rcfg)
-    let carry = std.bytes.Bytes.with_capacity(65536)
-    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let s = Shipment.new(policy, bcfg, move rcfg, 0)
+    let events: Vec<std.sys.PollEvent> = []
     let stopped = false
+    let drained: u64 = 0
 
     while true {
-        if signal_pending(sig_watcher) {
+        if !stopped && signal_pending(sig_watcher) {
             stopped = true
+        }
+        if stopped && (!can_wait || drained >= STOP_DRAIN_BYTES) {
             break
         }
-        chunk.clear()
-        let n = std.sys.Stdio.read_in(mut chunk)?
+        if can_wait {
+            let timeout = if stopped { Option.Some(0u64) } else { flush_wait_ns(s.batcher) }
+            let _ = std.sys.Poll.wait(mut poller, mut events, timeout)?
+            let ready = false
+            for ev in events {
+                if ev.token.raw == 0 {
+                    ready = true
+                }
+            }
+            if !ready {
+                if stopped {
+                    break
+                }
+                if s.batcher.should_flush() {
+                    let _ = s.flush()?
+                }
+                continue
+            }
+        }
+        let n = std.sys.Stdio.read_in_max(mut s.input, STDIN_READ_BYTES)?
         if n == 0 {
             break
         }
-        carry.push_bytes(chunk.view_of())
-        let v = carry.view_of()
-        let len = v.len()
-        let pos: u64 = 0
-        let consumed: u64 = 0
-        while pos < len {
-            let start = pos
-            let found_nl = false
-            while pos < len {
-                if v[pos] == 10 {
-                    found_nl = true
-                    break
-                }
-                pos += 1
-            }
-            if !found_nl {
-                break
-            }
-            let end = pos
-            pos += 1
-            consumed = pos
-            if end > start {
-                ship_line(v[start..end], filter, policy, mut batcher, mut stats, mut rejected)?
-                if batcher.should_flush() {
-                    rejected.flush()?
-                    let _ = batcher.flush_outcome(mut stats)?
-                }
-            }
+        if stopped {
+            drained += n
         }
-        if consumed > 0 {
-            let rem = v[consumed..len].to_vec()
-            carry.clear()
-            carry.push_bytes(rem.view_of())
-        } else if carry.len() > MAX_LINE_BYTES {
-            rejected.add(carry.view_of(), policy)?
-            carry.clear()
-            stats.lines_read += 1
-            stats.lines_malformed += 1
+        while s.advance(filter) {
+            let _ = s.flush()?
         }
+        s.compact()?
     }
 
-    if carry.len() > 0 && !stopped {
-        ship_line(carry.view_of(), filter, policy, mut batcher, mut stats, mut rejected)?
+    s.finish(filter)
+    let _ = s.flush()?
+    s.report(stopped)
+}
+
+// Time until the pending rows are due, or None when nothing is waiting.
+priv fn flush_wait_ns(b: chvein.sink.Batcher) -> Option<u64> needs { std.sys.Clock } {
+    if b.pending_rows == 0 || b.cfg.flush_interval_ms == 0 {
+        return .None
     }
-    if batcher.pending_rows > 0 {
-        rejected.flush()?
-        let _ = batcher.flush_outcome(mut stats)?
-    }
-    rejected.flush()?
-    let (p50, p99, p999) = batcher.latency_summary_us()
-    ShipReport {
-        stats: stats,
-        p50_us: p50,
-        p99_us: p99,
-        p999_us: p999,
-        stopped_by_signal: stopped,
-    }
+    let due = b.last_flush_ns + b.cfg.flush_interval_ms * 1000000
+    let now = std.sys.Clock.now()
+    .Some(if due > now { due - now } else { 0 })
 }
 
 priv struct QueuedBatch {
-    pub raw: Vec<u8>,
+    pub raw: std.bytes.Bytes,
     pub row_count: u64,
     pub seq: u64,
-    pub stream_offset: u64,
+    pub safe_offset: u64,
 }
 
-// Parallel & pipelined multi-core NDJSON file shipper.
+priv struct FlushResult {
+    pub stats: chvein.model.PipeStats,
+    pub latencies: Vec<u64>,
+    pub halted: bool,
+    pub error: Option<std.sys.IoError>,
+}
+
+// Parallel & pipelined multi-core NDJSON file shipper. Counts, saved lines, checkpoints and
+// failures match ship_file; only batch boundaries differ.
 pub fn ship_file_parallel(
     path: str,
-    checkpoint_path: str,
-    filter_cfg: chvein.model.FilterConfig,
+    ckpt_path: str,
+    filter: chvein.pipe.CompiledFilter,
     policy: chvein.model.RedactPolicy,
-    batch_cfg: chvein.model.BatchConfig,
-    move retry_cfg: chvein.model.RetryConfig,
+    bcfg: chvein.model.BatchConfig,
+    move rcfg: chvein.model.RetryConfig,
     workers: u64,
-) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let st = std.sys.Fs.lstat(path)?
-    let total = st.len
-    let file_inode = st.inode
-    let file_dev = st.dev
-    let saved = load_position(checkpoint_path, path)?
-    let rotated = (saved.inode != 0 && saved.dev != 0 && (file_inode != saved.inode || file_dev != saved.dev)) || saved.offset > total
-    let start_offset = if rotated { 0 } else { saved.offset }
-
-    let stats = chvein.model.empty_stats()
-    if start_offset >= total {
-        return ShipReport { stats: stats, p50_us: 0, p99_us: 0, p999_us: 0, stopped_by_signal: false }
-    }
-
-    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.Signals.close(move sig_watcher)?
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move fd)
+    let span = FileSpan.of(fd, path, ckpt_path)?
 
     let ch = std.sync.Channel.new<QueuedBatch>(2)
     defer std.sync.Channel.release(move ch)
+    let flush_failed = std.sync.Atomic.new<bool>(false)
+    let ckpt_span = span.clone()
 
-    let flusher_retry = retry_cfg
-    let flusher_ckpt = checkpoint_path.clone()
-    let flusher_path = path.clone()
-
-    let flush_stats = chvein.model.empty_stats()
-    let latencies: Vec<u64> = []
+    let opts = chvein.pipe.LineOptions.new(bcfg, policy, rcfg.dlq_path)
+    let rejected = chvein.sink.RejectedLines.new(rcfg.dlq_path)
+    let stats = chvein.model.empty_stats()
+    let state = chvein.pipe.LineState.at(span.start)
+    let stopped = false
+    let error: Option<std.sys.IoError> = .None
+    let sent = FlushResult { stats: chvein.model.empty_stats(), latencies: [], halted: false, error: .None }
 
     scope {
         let flusher = fork {
-            let f_stats = chvein.model.empty_stats()
-            let f_lats: Vec<u64> = []
-            let ckpt_halted = false
+            let r = FlushResult { stats: chvein.model.empty_stats(), latencies: [], halted: false, error: .None }
             while true {
                 let item = std.sync.Channel.recv(ch) catch {
                     std.sync.ChannelClosed { .. } => break
                 }
-                let t0 = std.sys.Clock.now()
-                let compressed = chvein.sink.compress_payload(item.raw.view_of(), batch_cfg.compression, batch_cfg.gzip_level)
-                f_stats.bytes_compressed += compressed.len()
-                let enc = chvein.model.EncodedBatch {
-                    row_count: item.row_count,
-                    payload: compressed,
-                    format: batch_cfg.format,
-                    compression: batch_cfg.compression,
+                // After an I/O error, only empty the queue so the reader never blocks on it.
+                if r.error.is_some() {
+                    continue
                 }
-                let outcome = chvein.sink.send_batch_with_retry(enc, flusher_retry, item.seq, mut f_stats) catch {
-                    std.sys.IoError { .. } => chvein.sink.SendOutcome.Failed
-                }
-                let elapsed_us = (std.sys.Clock.now() - t0) / 1000
-                f_lats.push(elapsed_us)
-                if outcome == chvein.sink.SendOutcome.Failed {
-                    ckpt_halted = true
-                } else if !ckpt_halted && flusher_ckpt.len() > 0 {
-                    save_position(flusher_ckpt, flusher_path, item.stream_offset, file_inode, file_dev) catch { std.sys.IoError { .. } => ckpt_halted = true }
+                let done = try deliver_queued(item, bcfg, rcfg, ckpt_span, mut r)
+                if done is .Err(e) {
+                    r.error = .Some(e)
+                    flush_failed.store(true, std.sync.Ordering.Release)
                 }
             }
-            (f_stats, f_lats)
+            r
         }
 
-        let est_block = if batch_cfg.max_rows > 0 { batch_cfg.max_rows * 240 } else { 8388608 }
-        let block_target: u64 = if est_block < 4194304 { 4194304 } else if est_block > 33554432 { 33554432 } else { est_block }
+        let est_block = if bcfg.max_rows > 0 { bcfg.max_rows * 240 } else { 8388608 }
+        let block_target = std.num.clamp(est_block, 4194304u64, 33554432u64)
         let pending = std.bytes.Bytes.with_capacity(block_target + 262144)
-        let enc_buf = std.bytes.Bytes.with_capacity(block_target)
-        let rejected = chvein.sink.RejectedLines.new(retry_cfg.dlq_path)
-        let pending_rows: u64 = 0
+        let encoded = std.bytes.Bytes.with_capacity(block_target)
+        let queued_rows: u64 = 0
         let batch_seq: u64 = 0
-        let read_cursor = start_offset
-        let stream_offset = start_offset
-        let read_failed = false
-        let rejected_error: Option<std.sys.IoError> = .None
-        let rejected_failed = false
 
-        while read_cursor < total {
-            let remaining = total - read_cursor
-            let to_read = if remaining > block_target { block_target } else { remaining }
-            let chunk_res = try { std.sys.Fs.read_exact_at(fd, read_cursor, to_read)? }
-            let chunk = match chunk_res {
-                .Ok(c) => c,
-                .Err(_) => {
-                    read_failed = true
-                    break
-                },
+        while span.cursor < span.total {
+            if signal_pending(sig_watcher) {
+                stopped = true
+                break
             }
-            read_cursor += chunk.len()
-            pending.push_bytes(chunk.view_of())
-
-            let at_eof = read_cursor >= total
-            let pv = pending.view_of()
-            let cut: u64 = 0
-            let i = pv.len()
-            while i > 0 {
-                i -= 1
-                if pv[i] == 10 {
-                    cut = i + 1
-                    break
-                }
+            if flush_failed.load(std.sync.Ordering.Acquire) {
+                break
             }
-            if cut > 0 {
-                let before_mal = stats.lines_malformed
-                let matched = chvein.pipe.process_buffer_parallel(
-                    pv[0..cut],
-                    workers,
-                    filter_cfg,
-                    policy,
-                    batch_cfg.format,
-                    batch_cfg.schema,
-                    mut enc_buf,
-                    mut stats,
+            let got = try span.read(fd, block_target, mut pending)
+            if got is .Err(e) {
+                error = .Some(e)
+                break
+            }
+            let used = process_block(pending.view_of(), workers, filter, opts, mut state, mut encoded, mut rejected.buf, mut stats)
+            let rest = pending.view_of()[used..pending.len()].to_vec()
+            pending.clear()
+            pending.push_bytes(rest.view_of())
+            if span.cursor >= span.total {
+                let tail_used = chvein.pipe.process_lines(
+                    pending.view_of(), chvein.pipe.LineLimit {}, filter, opts, mut state, mut encoded, mut rejected.buf, mut stats,
                 )
-                pending_rows += matched
-                if stats.lines_malformed != before_mal && rejected.dir.len() > 0 {
-                    let saved_rejected = try { save_rejected_buffer(pv[0..cut], policy, mut rejected)? }
-                    match saved_rejected {
-                        .Ok(_) => (),
-                        .Err(e) => {
-                            rejected_error = .Some(e)
-                            rejected_failed = true
-                        },
-                    }
-                }
-                if rejected_failed {
-                    read_failed = true
-                    enc_buf.clear()
-                    pending_rows = 0
-                    break
-                }
-                stream_offset += cut
-                let tail_rem = pv[cut..pv.len()].to_vec()
-                pending.clear()
-                if tail_rem.len() > 0 {
-                    pending.push_bytes(tail_rem.view_of())
-                }
-                let hit_rows = batch_cfg.max_rows > 0 && pending_rows >= batch_cfg.max_rows
-                let hit_bytes = batch_cfg.max_bytes > 0 && enc_buf.len() >= batch_cfg.max_bytes
-                if pending_rows > 0 && (hit_rows || hit_bytes) {
-                    batch_seq += 1
-                    let raw = enc_buf.view_of().to_vec()
-                    enc_buf.clear()
-                    let qb = QueuedBatch { raw: raw, row_count: pending_rows, seq: batch_seq, stream_offset: stream_offset }
-                    pending_rows = 0
-                    let _ = std.sync.Channel.send(ch, move qb)
-                }
-            }
-            if at_eof && pending.len() > 0 {
-                let before_mal = stats.lines_malformed
-                let matched = chvein.pipe.process_buffer_parallel(
-                    pending.view_of(),
-                    workers,
-                    filter_cfg,
-                    policy,
-                    batch_cfg.format,
-                    batch_cfg.schema,
-                    mut enc_buf,
-                    mut stats,
+                chvein.pipe.finish_lines(
+                    pending.view_of()[tail_used..pending.len()], filter, opts, mut state, mut encoded, mut rejected.buf, mut stats,
                 )
-                pending_rows += matched
-                if stats.lines_malformed != before_mal && rejected.dir.len() > 0 {
-                    let saved_rejected = try { save_rejected_buffer(pending.view_of(), policy, mut rejected)? }
-                    match saved_rejected {
-                        .Ok(_) => (),
-                        .Err(e) => {
-                            rejected_error = .Some(e)
-                            rejected_failed = true
-                        },
-                    }
-                }
-                if rejected_failed {
-                    read_failed = true
-                    enc_buf.clear()
-                    pending_rows = 0
-                    break
-                }
-                stream_offset += pending.len()
-                pending.clear()
+            }
+            let saved = try rejected.flush()
+            if saved is .Err(e) {
+                error = .Some(e)
+                // The rows of this block are read again with its malformed lines on the next run.
+                encoded.clear()
+                break
+            }
+            let rows = stats.lines_matched - queued_rows
+            let full = (bcfg.max_rows > 0 && rows >= bcfg.max_rows) || (bcfg.max_bytes > 0 && encoded.len() >= bcfg.max_bytes)
+            if rows > 0 && full {
+                batch_seq += 1
+                queued_rows = stats.lines_matched
+                let raw = std.mem.replace(mut encoded, std.bytes.Bytes.with_capacity(block_target))
+                let _ = std.sync.Channel.send(ch, QueuedBatch { raw: move raw, row_count: rows, seq: batch_seq, safe_offset: state.safe_offset() })
             }
         }
 
-        if pending_rows > 0 {
+        if encoded.len() > 0 {
             batch_seq += 1
-            let raw = enc_buf.view_of().to_vec()
-            enc_buf.clear()
-            let qb = QueuedBatch { raw: raw, row_count: pending_rows, seq: batch_seq, stream_offset: stream_offset }
-            let _ = std.sync.Channel.send(ch, move qb)
+            let rows = stats.lines_matched - queued_rows
+            let _ = std.sync.Channel.send(ch, QueuedBatch { raw: move encoded, row_count: rows, seq: batch_seq, safe_offset: state.safe_offset() })
         }
-
         std.sync.Channel.close(ch)
-        let (fs, fl) = std.tasks.Task.join_ok(move flusher)
-        flush_stats = fs
-        latencies = fl
-        if rejected_error is .Some(e) {
-            fail e
-        }
-        if !read_failed && batch_seq == 0 && stream_offset > start_offset && checkpoint_path.len() > 0 {
-            save_position(checkpoint_path, path, stream_offset, file_inode, file_dev)?
-        }
+        sent = std.tasks.Task.join_ok(move flusher)
     }
 
-    stats.bytes_compressed += flush_stats.bytes_compressed
-    stats.batches_sent += flush_stats.batches_sent
-    stats.batches_retried += flush_stats.batches_retried
-    stats.batches_dlq += flush_stats.batches_dlq
-    stats.batches_dropped += flush_stats.batches_dropped
+    if error.is_none() {
+        error = sent.error.clone()
+    }
+    if error is .Some(e) {
+        fail e
+    }
+    // Lines after the last batch may have been filtered out or malformed.
+    if !sent.halted && state.safe_offset() > span.start {
+        span.save(state.safe_offset())?
+    }
 
-    let p50 = chvein.sink.percentile_us(latencies, 500)
-    let p99 = chvein.sink.percentile_us(latencies, 990)
-    let p999 = chvein.sink.percentile_us(latencies, 999)
+    stats.bytes_compressed += sent.stats.bytes_compressed
+    stats.batches_sent += sent.stats.batches_sent
+    stats.batches_retried += sent.stats.batches_retried
+    stats.batches_dlq += sent.stats.batches_dlq
+    stats.batches_dropped += sent.stats.batches_dropped
     ShipReport {
         stats: stats,
-        p50_us: p50,
-        p99_us: p99,
-        p999_us: p999,
-        stopped_by_signal: false,
+        p50_us: chvein.sink.percentile_us(sent.latencies, 500),
+        p99_us: chvein.sink.percentile_us(sent.latencies, 990),
+        p999_us: chvein.sink.percentile_us(sent.latencies, 999),
+        stopped_by_signal: stopped,
     }
 }
 
-// Shared line handler for serial file and stdin shipping.
-priv fn ship_line(
-    line: [u8],
-    filter: chvein.pipe.CompiledFilter,
-    policy: chvein.model.RedactPolicy,
-    mut batcher: chvein.sink.Batcher,
-    mut stats: chvein.model.PipeStats,
-    mut rejected: chvein.sink.RejectedLines,
-) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    let before = stats.lines_malformed
-    let emitted = chvein.pipe.process_line_with_schema(
-        line, filter, policy, batcher.cfg.format, batcher.cfg.schema, mut batcher.buf, mut stats,
-    )
-    if emitted {
-        batcher.pending_rows += 1
-    } else if stats.lines_malformed != before && rejected.dir.len() > 0 {
-        rejected.add(line, policy)?
+priv fn deliver_queued(
+    item: QueuedBatch,
+    bcfg: chvein.model.BatchConfig,
+    rcfg: chvein.model.RetryConfig,
+    span: FileSpan,
+    mut r: FlushResult,
+) needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let t0 = std.sys.Clock.now()
+    let compressed = chvein.sink.compress_payload(item.raw.view_of(), bcfg.compression, bcfg.gzip_level)
+    r.stats.bytes_compressed += compressed.len()
+    let batch = chvein.model.EncodedBatch {
+        row_count: item.row_count,
+        payload: compressed,
+        format: bcfg.format,
+        compression: bcfg.compression,
+    }
+    let outcome = chvein.sink.send_batch_with_retry(batch, rcfg, item.seq, mut r.stats)?
+    r.latencies.push((std.sys.Clock.now() - t0) / 1000)
+    if outcome == chvein.sink.SendOutcome.Failed {
+        r.halted = true
+    } else if !r.halted {
+        span.save(item.safe_offset)?
     }
 }
 
-// Only runs for a parallel block that contained malformed lines and has a DLQ.
-priv fn save_rejected_buffer(
+// Run the complete lines of a block through the workers. A record that a container runtime split
+// over the end of the block stays behind for the next one.
+priv fn process_block(
     data: [u8],
-    policy: chvein.model.RedactPolicy,
-    mut rejected: chvein.sink.RejectedLines,
-) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    let pos: u64 = 0
+    workers: u64,
+    filter: chvein.pipe.CompiledFilter,
+    opts: chvein.pipe.LineOptions,
+    mut state: chvein.pipe.LineState,
+    mut out: std.bytes.Bytes,
+    mut rejected: std.bytes.Bytes,
+    mut stats: chvein.model.PipeStats,
+) -> u64 needs { std.sys.Clock, std.tasks.Tasks } {
     let n = data.len()
-    while pos < n {
-        let ls = pos
-        while pos < n && data[pos] != 10 { pos += 1 }
-        let le = if pos > ls && data[pos - 1] == 13 { pos - 1 } else { pos }
-        if pos < n && data[pos] == 10 { pos += 1 }
-        if le > ls && !chvein.pipe.is_valid_ndjson_line(data[ls..le]) {
-            rejected.add(data[ls..le], policy)?
+    let from = state.skip_long(data, mut stats)
+    let lines_end = match std.bytes.rfind_byte(data[from..n], 10) {
+        .Some(i) => from + i + 1,
+        .None => from,
+    }
+    let cut = lines_end
+    while cut > from && chvein.pipe.ends_in_open_record(data[from..cut], opts.policy) {
+        cut = from + chvein.pipe.last_line_start(data[from..cut])
+        if lines_end - cut > 2 * chvein.pipe.MAX_LINE_BYTES {
+            // Longer than a joined record may get, so it is divided somewhere anyway.
+            cut = lines_end
+            break
         }
     }
-    rejected.flush()?
+    chvein.pipe.process_buffer_parallel(data[from..cut], workers, filter, opts, mut out, mut rejected, mut stats)
+    state.offset += cut - from
+    if cut < lines_end {
+        return cut
+    }
+    cut + state.begin_long(data[cut..n], opts, mut rejected, mut stats)
 }

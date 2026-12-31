@@ -1,0 +1,313 @@
+namespace chvein.pipe
+
+// Longer lines are dropped and counted as malformed in every input mode.
+pub const MAX_LINE_BYTES: u64 = 1048576
+
+pub struct LineOptions {
+    pub policy: chvein.model.RedactPolicy,
+    pub format: chvein.model.WireFormat,
+    pub schema: chvein.model.SchemaMode,
+    pub raw_text: bool,
+    pub keep_rejected: bool,
+}
+
+pub fn LineOptions.new(batch: chvein.model.BatchConfig, policy: chvein.model.RedactPolicy, dlq_path: str) -> LineOptions {
+    LineOptions {
+        policy: policy.clone(),
+        format: batch.format,
+        schema: batch.schema,
+        raw_text: batch.raw_text,
+        keep_rejected: dlq_path.len() > 0,
+    }
+}
+
+// Stop once a batch is full; 0 means no limit.
+@derive(Copy)
+pub struct LineLimit {
+    pub rows: u64 = 0,
+    pub bytes: u64 = 0,
+}
+
+priv struct HeldFrame {
+    pub frame: Frame,
+    pub start: u64,
+}
+
+// Position in one input stream, plus what must survive between two reads of it.
+pub struct LineState {
+    pub offset: u64,
+    // Start of an over-long line whose end has not been read yet.
+    priv long_from: Option<u64>,
+    // Container output split over several lines: at most one open record per stream.
+    priv held: Vec<HeldFrame>,
+}
+
+pub fn LineState.at(offset: u64) -> LineState {
+    LineState { offset: offset, long_from: .None, held: [] }
+}
+
+// Where a restart must resume so that nothing unfinished is skipped.
+pub fn LineState.safe_offset(s: LineState) -> u64 {
+    let safe = s.long_from ?? s.offset
+    for h in s.held {
+        if h.start < safe {
+            safe = h.start
+        }
+    }
+    safe
+}
+
+pub fn LineState.at_line_start(s: LineState) -> bool {
+    s.long_from.is_none()
+}
+
+// Continue dropping an over-long line; answers how many bytes of `data` belong to it.
+pub fn LineState.skip_long(mut s: LineState, data: [u8], mut stats: chvein.model.PipeStats) -> u64 {
+    if s.long_from.is_none() {
+        return 0
+    }
+    let n = data.len()
+    let nl = std.bytes.find_byte(data, 0, n, 10)
+    stats.bytes_in += nl
+    if nl == n {
+        s.offset += n
+        return n
+    }
+    s.long_from = .None
+    s.offset += nl + 1
+    nl + 1
+}
+
+// `rest` has no newline. Past the limit (plus a possible CR) it can only be an over-long line.
+pub fn LineState.begin_long(
+    mut s: LineState,
+    rest: [u8],
+    opts: LineOptions,
+    mut rejected: std.bytes.Bytes,
+    mut stats: chvein.model.PipeStats,
+) -> u64 {
+    if rest.len() <= MAX_LINE_BYTES + 1 {
+        return 0
+    }
+    reject_line(rest, opts, mut rejected, mut stats)
+    s.long_from = .Some(s.offset)
+    s.offset += rest.len()
+    rest.len()
+}
+
+// Run every complete line of `data` through parse -> filter -> encode. Answers the bytes consumed:
+// all of them, except an unfinished last line or what follows once `limit` is reached.
+pub fn process_lines(
+    data: [u8],
+    limit: LineLimit,
+    filter: CompiledFilter,
+    opts: LineOptions,
+    mut state: LineState,
+    mut out: std.bytes.Bytes,
+    mut rejected: std.bytes.Bytes,
+    mut stats: chvein.model.PipeStats,
+) -> u64 needs { std.sys.Clock } {
+    let n = data.len()
+    let first_row = stats.lines_matched
+    let pos = state.skip_long(data, mut stats)
+    while pos < n {
+        if limit.rows > 0 && stats.lines_matched - first_row >= limit.rows {
+            break
+        }
+        if limit.bytes > 0 && out.len() >= limit.bytes {
+            break
+        }
+        let nl = std.bytes.find_byte(data, pos, n, 10)
+        if nl == n {
+            pos += state.begin_long(data[pos..n], opts, mut rejected, mut stats)
+            break
+        }
+        process_line(data[pos..nl], filter, opts, mut state, mut out, mut rejected, mut stats)
+        state.offset += nl + 1 - pos
+        pos = nl + 1
+    }
+    pos
+}
+
+// The input ended: `rest` is its unterminated last line, and no open container record will be completed.
+pub fn finish_lines(
+    rest: [u8],
+    filter: CompiledFilter,
+    opts: LineOptions,
+    mut state: LineState,
+    mut out: std.bytes.Bytes,
+    mut rejected: std.bytes.Bytes,
+    mut stats: chvein.model.PipeStats,
+) needs { std.sys.Clock } {
+    if state.long_from.is_some() {
+        stats.bytes_in += rest.len()
+    } else {
+        process_line(rest, filter, opts, mut state, mut out, mut rejected, mut stats)
+    }
+    state.offset += rest.len()
+    state.long_from = .None
+    for h in state.held {
+        emit_record(frame_record(h.frame, opts.policy), filter, opts, mut out, mut stats)
+    }
+    state.held.clear()
+}
+
+// Handle one line without its newline. Blank lines are not counted.
+pub fn process_line(
+    raw: [u8],
+    filter: CompiledFilter,
+    opts: LineOptions,
+    mut state: LineState,
+    mut out: std.bytes.Bytes,
+    mut rejected: std.bytes.Bytes,
+    mut stats: chvein.model.PipeStats,
+) needs { std.sys.Clock } {
+    let n = raw.len()
+    let line = if n > 0 && raw[n - 1] == 13 { raw[0..n - 1] } else { raw }
+    if line.len() == 0 {
+        return
+    }
+    if line.len() > MAX_LINE_BYTES {
+        reject_line(line, opts, mut rejected, mut stats)
+        return
+    }
+    match classify_line(line, opts.policy) {
+        .Record { log: p } => {
+            stats.bytes_in += line.len()
+            emit_record(move p, filter, opts, mut out, mut stats)
+        },
+        .Wrapped { frame: f } => {
+            stats.bytes_in += line.len()
+            process_frame(move f, filter, opts, mut state, mut out, mut stats)
+        },
+        .Unknown => {
+            if opts.raw_text {
+                stats.bytes_in += line.len()
+                emit_record(text_record(std.text.from_utf8_lossy(line), .None, opts.policy), filter, opts, mut out, mut stats)
+            } else {
+                reject_line(line, opts, mut rejected, mut stats)
+            }
+        },
+    }
+}
+
+// Join output the container runtime split. A record that outgrows the line limit is emitted in pieces.
+priv fn process_frame(
+    move next: Frame,
+    filter: CompiledFilter,
+    opts: LineOptions,
+    mut state: LineState,
+    mut out: std.bytes.Bytes,
+    mut stats: chvein.model.PipeStats,
+) needs { std.sys.Clock } {
+    let open: Option<u64> = .None
+    for i in 0..state.held.len() {
+        if state.held[i].frame.stderr == next.stderr {
+            open = .Some(i)
+        }
+    }
+    if open is .Some(i) {
+        if state.held[i].frame.text.len() + next.text.len() <= MAX_LINE_BYTES {
+            state.held[i].frame.text.push(next.text)
+            if !next.partial {
+                emit_record(frame_record(state.held[i].frame, opts.policy), filter, opts, mut out, mut stats)
+                let _ = std.Vec.swap_remove(mut state.held, i) catch { std.NotFound { .. } => return }
+            }
+            return
+        }
+        emit_record(frame_record(state.held[i].frame, opts.policy), filter, opts, mut out, mut stats)
+        let _ = std.Vec.swap_remove(mut state.held, i) catch { std.NotFound { .. } => return }
+    }
+    if next.partial {
+        state.held.push(HeldFrame { frame: move next, start: state.offset })
+    } else if next.text.trim().len() > 0 {
+        emit_record(frame_record(next, opts.policy), filter, opts, mut out, mut stats)
+    }
+}
+
+priv fn emit_record(
+    move p: ParsedLog,
+    filter: CompiledFilter,
+    opts: LineOptions,
+    mut out: std.bytes.Bytes,
+    mut stats: chvein.model.PipeStats,
+) {
+    stats.lines_read += 1
+    stats.lines_parsed += 1
+    if !filter.matches(p.log) {
+        stats.lines_dropped += 1
+        return
+    }
+    let before = out.len()
+    encode_parsed(move p, opts, mut out)
+    stats.lines_matched += 1
+    stats.bytes_out += out.len() - before
+}
+
+priv fn reject_line(
+    line: [u8],
+    opts: LineOptions,
+    mut rejected: std.bytes.Bytes,
+    mut stats: chvein.model.PipeStats,
+) {
+    stats.lines_read += 1
+    stats.lines_malformed += 1
+    stats.bytes_in += line.len()
+    if !opts.keep_rejected {
+        return
+    }
+    let kept = line[0..kept_prefix(line)]
+    let text = try std.text.from_utf8_slice(kept)
+    match text {
+        .Ok(t) => rejected.push_str(redact_text(t, opts.policy)),
+        .Err(_) => rejected.push_bytes(kept),
+    }
+    rejected.push_byte(10)
+}
+
+// Only the start of an over-long line is saved. Cut it between words, so that no half of a
+// secret gets past the redactor.
+priv fn kept_prefix(line: [u8]) -> u64 {
+    if line.len() <= MAX_LINE_BYTES {
+        return line.len()
+    }
+    let end = MAX_LINE_BYTES
+    while end > MAX_LINE_BYTES - 4096 {
+        let c = line[end - 1]
+        if c == 32 || c == 34 || c == 44 {
+            return end
+        }
+        end -= 1
+    }
+    MAX_LINE_BYTES
+}
+
+// True when the last line of `data` (which ends in a newline) is container output that continues
+// on the next line, so the input should not be divided here.
+pub fn ends_in_open_record(data: [u8], policy: chvein.model.RedactPolicy) -> bool needs { std.sys.Clock } {
+    let n = data.len()
+    if n < 2 {
+        return false
+    }
+    let start = last_line_start(data)
+    if data[start] != 123 && (data[start] < 48 || data[start] > 57) {
+        return false
+    }
+    if data[start] == 123 && n - start < DOCKER_SPLIT_BYTES {
+        return false
+    }
+    match classify_line(data[start..n - 1], policy) {
+        .Wrapped { frame: f } => f.partial,
+        _ => false,
+    }
+}
+
+pub fn last_line_start(data: [u8]) -> u64 {
+    if data.len() < 2 {
+        return 0
+    }
+    match std.bytes.rfind_byte(data[0..data.len() - 1], 10) {
+        .Some(i) => i + 1,
+        .None => 0,
+    }
+}

@@ -1,157 +1,27 @@
 namespace chvein.pipe
 
-// Complete records use this decoder on the hot path.
-@derive(std.Json)
-pub struct RawLog {
-    pub ts: i64,
-    pub level: str,
-    pub service: str,
-    pub trace_id: str,
-    pub status: i64,
-    pub latency_ms: i64,
-    pub user_email: str,
-    pub path: str,
-    pub msg: str,
-}
-
-// Records that omit optional fields fall back to this decoder. Only msg is required.
-@derive(std.Json)
-priv struct PartialRawLog {
-    pub ts: i64 = MISSING_TIMESTAMP,
-    pub level: str = "info",
-    pub service: str = "",
-    pub trace_id: str = "",
-    pub status: i64 = 0,
-    pub latency_ms: i64 = 0,
-    pub user_email: str = "",
-    pub path: str = "",
-    pub msg: str,
-}
-
-// Distinguishes an absent timestamp; explicit null remains invalid.
-const MISSING_TIMESTAMP: i64 = -9223372036854775807
-
-priv fn decode_partial(line: [u8]) -> RawLog needs { std.sys.Clock } fails { std.json.Bad } {
-    let p = std.json.decode_bytes<PartialRawLog>(line)?
-    RawLog {
-        ts: if p.ts == MISSING_TIMESTAMP { std.sys.Clock.wall().ns } else { p.ts },
-        level: p.level,
-        service: p.service,
-        trace_id: p.trace_id,
-        status: p.status,
-        latency_ms: p.latency_ms,
-        user_email: p.user_email,
-        path: p.path,
-        msg: p.msg,
+// Append one parsed record in the configured schema and wire format.
+priv fn encode_parsed(move p: ParsedLog, opts: LineOptions, mut out: std.bytes.Bytes) {
+    match opts.schema {
+        chvein.model.SchemaMode.Compact => {
+            let json = "{"
+            for kv in p.attrs {
+                if json.len() > 1 {
+                    json.push(",")
+                }
+                json.push(std.json.encode<str>(kv.key))
+                json.push(":")
+                json.push(std.json.encode<str>(kv.value))
+            }
+            json.push("}")
+            p.log.LogAttributes = json
+            encode_log(p.log, opts.format, mut out)
+        },
+        chvein.model.SchemaMode.ClickStack => {
+            let row = chvein.model.to_otel_log_row(p.log)
+            row.Timestamp = p.ts_ns
+            row.LogAttributes.append_move(move p.attrs)
+            encode_otel_log(row, opts.format, mut out)
+        },
     }
-}
-
-priv fn escape_json_str(s: str) -> str {
-    let b = std.bytes.of_str(s)
-    let v = b.view_of()
-    let out = std.bytes.Bytes.with_capacity(v.len() + 8)
-    let i: u64 = 0
-    while i < v.len() {
-        let c = v[i]
-        if c == 34 {
-            out.push_str("\\\"")
-        } else if c == 92 {
-            out.push_str("\\\\")
-        } else if c == 10 {
-            out.push_str("\\n")
-        } else if c == 13 {
-            out.push_str("\\r")
-        } else if c == 9 {
-            out.push_str("\\t")
-        } else if c < 32 {
-            out.push_byte(32)
-        } else {
-            out.push_byte(c)
-        }
-        i += 1
-    }
-    out.to_str() ?? ""
-}
-
-// Parse a single NDJSON line into a normalized, PII-redacted ClickStackLog.
-pub fn parse_ndjson_line(line: [u8], policy: chvein.model.RedactPolicy) -> chvein.model.ClickStackLog needs { std.sys.Clock } fails { std.json.Bad } {
-    let raw = std.json.decode_bytes<RawLog>(line) catch {
-        std.json.Bad { .. } => decode_partial(line)?,
-    }
-    let sev = chvein.model.parse_severity(raw.level)
-    let safe_email = if policy.redact_emails && raw.user_email.len() > 0 {
-        policy.replacement.clone()
-    } else {
-        raw.user_email
-    }
-    let safe_body = redact_text(raw.msg, policy)
-    let safe_path = redact_text(raw.path, policy)
-    let escaped_email = escape_json_str(safe_email)
-    let attrs = "{\"user_email\":\"$escaped_email\"}"
-    chvein.model.ClickStackLog {
-        Timestamp: raw.ts,
-        SeverityText: chvein.model.severity_text(sev),
-        SeverityNumber: chvein.model.severity_number(sev),
-        ServiceName: raw.service,
-        TraceId: raw.trace_id,
-        SpanId: "",
-        StatusCode: raw.status,
-        LatencyMs: raw.latency_ms,
-        Path: safe_path,
-        Body: safe_body,
-        LogAttributes: attrs,
-    }
-}
-
-// Full single-line hot path: parse -> filter -> encode into reusable buffer.
-// Returns true if the line matched and was emitted.
-pub fn process_line(
-    line: [u8],
-    filter: CompiledFilter,
-    policy: chvein.model.RedactPolicy,
-    format: chvein.model.WireFormat,
-    mut out: std.bytes.Bytes,
-    mut stats: chvein.model.PipeStats,
-) -> bool needs { std.sys.Clock } {
-    process_line_with_schema(line, filter, policy, format, chvein.model.SchemaMode.Compact, mut out, mut stats)
-}
-
-pub fn process_line_with_schema(
-    line: [u8],
-    filter: CompiledFilter,
-    policy: chvein.model.RedactPolicy,
-    format: chvein.model.WireFormat,
-    schema: chvein.model.SchemaMode,
-    mut out: std.bytes.Bytes,
-    mut stats: chvein.model.PipeStats,
-) -> bool needs { std.sys.Clock } {
-    if line.len() == 0 {
-        return false
-    }
-    stats.lines_read += 1
-    stats.bytes_in += line.len()
-
-    let log = parse_ndjson_line(line, policy) catch {
-        std.json.Bad { .. } => {
-            stats.lines_malformed += 1
-            return false
-        }
-    }
-    stats.lines_parsed += 1
-
-    if !filter.matches(log) {
-        stats.lines_dropped += 1
-        return false
-    }
-
-    let before = out.len()
-    encode_log_with_schema(log, format, schema, mut out)
-    stats.lines_matched += 1
-    stats.bytes_out += out.len() - before
-    true
-}
-
-pub fn is_valid_ndjson_line(line: [u8]) -> bool {
-    let decoded = try std.json.decode_bytes<PartialRawLog>(line)
-    decoded.is_ok()
 }

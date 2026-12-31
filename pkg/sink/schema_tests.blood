@@ -31,7 +31,7 @@ test "encode_otel_row_binary and encode_otel_json_each_row encode ClickStack row
     assert row.Timestamp == 1700000000000000000
     assert row.ServiceName == "checkout"
     assert row.ResourceAttributes.len() == 1
-    assert row.LogAttributes.len() == 4
+    assert row.LogAttributes.len() == 3
 
     let rb = std.bytes.Bytes.new()
     chvein.pipe.encode_otel_row_binary(row, mut rb)

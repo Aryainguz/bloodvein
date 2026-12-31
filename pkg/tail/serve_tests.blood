@@ -7,7 +7,7 @@ test "chvein serve dispatches /healthz, /readyz, /metrics, OTLP protobuf+gzip, a
         cfg.batch.max_rows = 100
         cfg.max_queue_rows = 2
         let filter = chvein.pipe.compile_filter(cfg.filter)?
-        let st = ServiceState.new(move cfg, move filter)?
+        let st = ServiceState.new(move cfg, move filter)
         let shared = std.sync.Shared.new_mutex(move st)
         defer std.sync.Shared.release_mutex(move shared)
 
@@ -75,7 +75,9 @@ test "chvein serve live file tailer follows appends and file rotation without lo
         cfg.checkpoint_path = ckpt_path
         cfg.batch.max_rows = 1
         let filter = chvein.pipe.compile_filter(cfg.filter)?
-        let st = ServiceState.new(move cfg, move filter)?
+        let tailer = Tailer.new(cfg)
+        defer tailer.close()
+        let st = ServiceState.new(move cfg, move filter)
         let shared = std.sync.Shared.new_mutex(move st)
         defer std.sync.Shared.release_mutex(move shared)
 
@@ -84,14 +86,15 @@ test "chvein serve live file tailer follows appends and file rotation without lo
         let initial = l1
         initial.push(l2)
         std.sys.Fs.write(log_path, std.bytes.of_str(initial))?
-        poll_tail_files_shared(shared)?
+        tailer.poll(shared)
         let (ok1, _) = flush_shared_state(shared, true, 0)?
         assert ok1
 
         // Simulate log rotation (smaller file with 1 new line)
         let l3 = "{\"ts\":1767150002000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t3\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/c\",\"msg\":\"rotated\"}\n"
         std.sys.Fs.write(log_path, std.bytes.of_str(l3))?
-        poll_tail_files_shared(shared)?
+        // The old file is watched a moment longer before the new one is read.
+        poll_times(mut tailer, shared, 60)
         let (ok2, _) = flush_shared_state(shared, true, 0)?
         assert ok2
 
@@ -104,7 +107,7 @@ test "serve rejects unsupported Content-Encoding with 415" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let cfg = chvein.model.default_serve_config()
         let f = chvein.pipe.compile_filter(cfg.filter)?
-        let st = ServiceState.new(move cfg, move f)?
+        let st = ServiceState.new(move cfg, move f)
         let hdrs = std.bytes.of_str("Content-Type: application/json\r\nContent-Encoding: br\r\n")
         let body = std.bytes.of_str("{}")
         let (code, _, _) = dispatch_service_request(mut st, http.Method.Post, "/v1/logs", hdrs.view_of(), body.view_of())
@@ -116,7 +119,7 @@ test "serve ordered checkpointing waits for earlier sequence and halts on failed
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let cfg = chvein.model.default_serve_config()
         let f = chvein.pipe.compile_filter(cfg.filter)?
-        let st = ServiceState.new(move cfg, move f)?
+        let st = ServiceState.new(move cfg, move f)
         let c1: Vec<TailCursor> = [TailCursor { path: "/a.log", offset: 100, inode: 1, dev: 1 }]
         let c2: Vec<TailCursor> = [TailCursor { path: "/a.log", offset: 200, inode: 1, dev: 1 }]
 

@@ -35,11 +35,11 @@ pub fn severity_text(s: Severity) -> str {
 pub fn parse_severity(raw: str) -> Severity {
     let lower = std.text.ascii_lower_str(raw)
     match lower {
-        "trace" | "trc" => Severity.Trace,
+        "trace" | "trc" | "verbose" => Severity.Trace,
         "debug" | "dbg" => Severity.Debug,
-        "warn" | "warning" => Severity.Warn,
+        "warn" | "warning" | "wrn" => Severity.Warn,
         "error" | "err" => Severity.Error,
-        "fatal" | "crit" | "critical" | "panic" => Severity.Fatal,
+        "fatal" | "crit" | "critical" | "panic" | "alert" | "emerg" | "emergency" | "dpanic" => Severity.Fatal,
         _ => Severity.Info,
     }
 }
@@ -134,22 +134,23 @@ pub struct OtelLogRow {
     pub EventName: str,
 }
 
-// Normalize Unix timestamps (seconds, milliseconds, microseconds, or nanoseconds) to nanoseconds
-// for ClickHouse DateTime64(9).
+// Normalize a Unix timestamp in seconds, milliseconds, microseconds, or nanoseconds (guessed
+// from its magnitude) to nanoseconds for ClickHouse DateTime64(9). Returns 0, meaning "use the
+// ingest time", for values <= 0 and for values past 2262-04-11, which nanoseconds cannot hold.
 pub fn normalize_timestamp_ns(ts: i64) -> i64 {
     if ts <= 0 {
         return 0
     }
-    if ts < 100000000000 {
-        return ts * 1000000000
+    let scale: i64 = if ts < 100000000000 {
+        1000000000
+    } else if ts < 100000000000000 {
+        1000000
+    } else if ts < 100000000000000000 {
+        1000
+    } else {
+        1
     }
-    if ts < 100000000000000 {
-        return ts * 1000000
-    }
-    if ts < 100000000000000000 {
-        return ts * 1000
-    }
-    ts
+    if ts > std.i64.MAX / scale { 0 } else { ts * scale }
 }
 
 // Convert a normalized ClickStackLog into the full 16-column ClickStack/HyperDX OtelLogRow.
@@ -163,9 +164,6 @@ pub fn to_otel_log_row(log: ClickStackLog) -> OtelLogRow {
     }
     if log.Path.len() > 0 {
         attrs.push(KvPair { key: "url.path", value: log.Path.clone() })
-    }
-    if log.LogAttributes.len() > 0 && log.LogAttributes != "{}" {
-        attrs.push(KvPair { key: "raw.attributes", value: log.LogAttributes.clone() })
     }
     let res_attrs: Vec<KvPair> = []
     if log.ServiceName.len() > 0 {
@@ -236,6 +234,8 @@ pub struct BatchConfig {
     pub compression: Compression,
     pub gzip_level: u8,
     pub schema: SchemaMode = SchemaMode.ClickStack,
+    // Accept lines that are not JSON as plain text bodies instead of counting them malformed.
+    pub raw_text: bool = false,
 }
 
 pub fn default_batch_config() -> BatchConfig {

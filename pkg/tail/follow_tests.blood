@@ -1,0 +1,213 @@
+namespace chvein.tail
+
+priv fn poll_times(
+    mut t: Tailer,
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    times: u64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for _ in 0..times {
+        t.poll(shared)
+    }
+}
+
+priv fn tail_config(files: Vec<str>) -> chvein.model.ServeConfig {
+    let cfg = chvein.model.default_serve_config()
+    cfg.tail_files = files.clone()
+    cfg.checkpoint_path = "/state/offsets.json"
+    cfg.batch.format = chvein.model.WireFormat.JsonEachRow
+    cfg
+}
+
+priv fn shared_state(cfg: chvein.model.ServeConfig) -> std.sync.Shared<std.sync.Mutex<ServiceState>> {
+    std.sync.Shared.new_mutex(ServiceState.new(cfg.clone(), chvein.pipe.compile_filter_or_default(cfg.filter)))
+}
+
+// Bodies queued so far, in order.
+priv fn queued(shared: std.sync.Shared<std.sync.Mutex<ServiceState>>) -> str {
+    let text = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| std.text.from_utf8_lossy(st.buf.view_of()))
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let at = (line.find("\"Body\":\"") catch { std.NotFound { .. } => continue }) + 8
+        let end = line.find_from("\"", at) catch { std.NotFound { .. } => continue }
+        out.push(line[at..end].clone())
+    }
+    std.text.join(out, " ")
+}
+
+priv fn write_msgs(path: str, msgs: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for m in msgs {
+        out.push_str("{\"msg\":\"$m\"}\n")
+    }
+    append(path, out.view_of())?
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn truncate(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, 0)?
+}
+
+test "wildcards match within one path component" {
+    assert wildcard_match("*.log", "a.log")
+    assert wildcard_match("app-?.l*", "app-1.log")
+    assert wildcard_match("*a*b*", "xxaYYbZZ")
+    assert wildcard_match("*", "x")
+    assert !wildcard_match("*.log", "a.log.1")
+    assert !wildcard_match("*.log", ".hidden.log")
+    assert !wildcard_match("a?", "a")
+    assert !wildcard_match("*ab", "aab.")
+    provide { std.sys.MemFs } {
+        for d in ["/pods/a", "/pods/b", "/pods/.c"] {
+            std.sys.Fs.make_dir_all(d)?
+            write_msgs(std.path.join(d, "0.log"), ["x"])?
+        }
+        assert expand_glob("/pods/*/0.log")? == ["/pods/a/0.log", "/pods/b/0.log"]
+        assert expand_glob("/pods/*/*.txt")?.len() == 0
+        assert (try expand_glob("/none/*.log")).is_err()
+    }
+}
+
+test "tailer picks up new pattern matches and one missing file does not stop the others" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/logs/dir.log")?
+        write_msgs("/logs/a.log", ["a1"])?
+        let cfg = tail_config(["/gone/missing.log", "/logs/dir.log", "/logs/*.log"])
+        let shared = shared_state(cfg)
+        defer std.sync.Shared.release_mutex(move shared)
+        let t = Tailer.new(cfg)
+        defer t.close()
+        t.poll(shared)
+        assert queued(shared) == "a1"
+        write_msgs("/logs/b.log", ["b1"])?
+        write_msgs("/logs/a.log", ["a2"])?
+        poll_times(mut t, shared, 60)
+        assert queued(shared) == "a1 a2 b1"
+
+        // A deleted file is dropped; one with the same name later starts from its beginning.
+        std.sys.Fs.remove("/logs/a.log")?
+        poll_times(mut t, shared, 400)
+        write_msgs("/logs/a.log", ["a3"])?
+        poll_times(mut t, shared, 60)
+        assert queued(shared) == "a1 a2 b1 a3"
+    } }
+}
+
+test "tailer finishes a renamed file, its unterminated last line and later rotations in order" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/logs")?
+        write_msgs("/logs/app.log", ["1", "2"])?
+        // The pattern also matches the rotated name, which must not be read twice.
+        let cfg = tail_config(["/logs/app.log*"])
+        let shared = shared_state(cfg)
+        defer std.sync.Shared.release_mutex(move shared)
+        let t = Tailer.new(cfg)
+        defer t.close()
+        t.poll(shared)
+        write_msgs("/logs/app.log", ["3"])?
+        std.sys.Fs.rename("/logs/app.log", "/logs/app.log.1")?
+        write_msgs("/logs/app.log", ["5"])?
+        poll_times(mut t, shared, 11)
+        // The writer still had the old file open.
+        append("/logs/app.log.1", "{\"msg\":\"4\"}")?
+        poll_times(mut t, shared, 200)
+        assert queued(shared) == "1 2 3 4 5"
+    } }
+}
+
+test "tailer restarts a truncated file even after it has grown past the old position" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/logs")?
+        write_msgs("/logs/app.log", ["old1", "old2"])?
+        let cfg = tail_config(["/logs/app.log"])
+        let shared = shared_state(cfg)
+        defer std.sync.Shared.release_mutex(move shared)
+        let t = Tailer.new(cfg)
+        defer t.close()
+        t.poll(shared)
+        truncate("/logs/app.log")?
+        write_msgs("/logs/app.log", ["a-much-longer-new-first-line-than-before", "new2"])?
+        poll_times(mut t, shared, 2)
+        assert queued(shared) == "old1 old2 a-much-longer-new-first-line-than-before new2"
+    } }
+}
+
+test "tailer resumes a rotation that happened while it was down" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/logs")?
+        std.sys.Fs.make_dir_all("/state")?
+        write_msgs("/logs/app.log", ["1", "2"])?
+        let st = std.sys.Fs.lstat("/logs/app.log")?
+        // Line 1 was delivered before the stop.
+        save_position("/state/offsets.json", "/logs/app.log", st.len / 2, st.inode, st.dev)?
+        std.sys.Fs.rename("/logs/app.log", "/logs/app.log.2")?
+        write_msgs("/logs/app.log.1", ["3"])?
+        write_msgs("/logs/app.log", ["4"])?
+        let cfg = tail_config(["/logs/app.log"])
+        let shared = shared_state(cfg)
+        defer std.sync.Shared.release_mutex(move shared)
+        let t = Tailer.new(cfg)
+        defer t.close()
+        t.poll(shared)
+        assert queued(shared) == "2"
+        let cursor = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| s.cursors[0].inode)
+        assert cursor == st.inode
+        poll_times(mut t, shared, 200)
+        assert queued(shared) == "2 3 4"
+    } }
+}
+
+test "tailer stops reading while the queue is full and keeps lines while the DLQ is unwritable" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/logs")?
+        write_msgs("/logs/a.log", ["a"])?
+        write_msgs("/logs/b.log", ["b"])?
+        let cfg = tail_config(["/logs/a.log", "/logs/b.log"])
+        cfg.max_queue_rows = 1
+        cfg.retry.dlq_path = "/dlq"
+        let shared = shared_state(cfg)
+        defer std.sync.Shared.release_mutex(move shared)
+        let t = Tailer.new(cfg)
+        defer t.close()
+        poll_times(mut t, shared, 5)
+        assert queued(shared) == "a"
+        std.sync.Shared.with_mutex(shared, |mut st: ServiceState| { st.pending_rows = 0 })
+        std.sys.Fs.write("/dlq", std.bytes.of_str("a file, not a directory"))?
+        append("/logs/b.log", "broken\n")?
+        poll_times(mut t, shared, 5)
+        assert queued(shared) == "a"
+        std.sys.Fs.remove("/dlq")?
+        poll_times(mut t, shared, 5)
+        assert queued(shared) == "a b"
+        let saved = std.sys.Fs.list("/dlq")?
+        assert saved.len() == 1
+        assert std.sys.Fs.read_text(std.path.join("/dlq", saved[0].name))? == "broken\n"
+    } }
+}
+
+test "tailer skips an over-long line and does not checkpoint inside it" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/logs")?
+        write_msgs("/logs/a.log", ["a"])?
+        append("/logs/a.log", Vec.filled(5000000, 120u8).view_of())?
+        let cfg = tail_config(["/logs/a.log"])
+        let shared = shared_state(cfg)
+        defer std.sync.Shared.release_mutex(move shared)
+        let t = Tailer.new(cfg)
+        defer t.close()
+        poll_times(mut t, shared, 5)
+        let at = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| s.cursors[0].offset)
+        assert at == 12
+        append("/logs/a.log", "\n{\"msg\":\"b\"}\n")?
+        poll_times(mut t, shared, 5)
+        assert queued(shared) == "a b"
+        let bad = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| s.stats.lines_malformed)
+        assert bad == 1
+    } }
+}

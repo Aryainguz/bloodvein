@@ -49,12 +49,7 @@ pub struct ServiceState {
 pub fn ServiceState.new(
     move cfg: chvein.model.ServeConfig,
     move filter: chvein.pipe.CompiledFilter,
-) -> ServiceState needs { std.sys.Fs } fails { std.sys.IoError } {
-    let cursors: Vec<TailCursor> = []
-    for p in cfg.tail_files {
-        let pos = load_position(cfg.checkpoint_path, p)?
-        cursors.push(TailCursor { path: p.clone(), offset: pos.offset, inode: pos.inode, dev: pos.dev })
-    }
+) -> ServiceState {
     let cap = if cfg.batch.max_bytes > 0 { cfg.batch.max_bytes } else { 4194304 }
     ServiceState {
         cfg: cfg,
@@ -69,7 +64,8 @@ pub fn ServiceState.new(
         checkpoint_halted: false,
         stats: chvein.model.empty_stats(),
         metrics: MetricsRegistry.new(),
-        cursors: cursors,
+        // Filled by the Tailer as it opens files; patterns are not known until then.
+        cursors: [],
         draining: false,
     }
 }
@@ -454,7 +450,8 @@ pub fn run_serve_with_signals(
 
     log_event("info", "chvein_serve_started", "listen=${cfg.host}:$port shards=$num_shards table=${cfg.ch.database}.${cfg.ch.table} schema=${chvein.model.schema_mode_name(cfg.batch.schema)}")
 
-    let state = ServiceState.new(move cfg, move filter)?
+    let tail_cfg = cfg.clone()
+    let state = ServiceState.new(move cfg, move filter)
     let shared = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex(move shared)
 
@@ -492,6 +489,7 @@ pub fn run_serve_with_signals(
                 .Err(_) => .None,
             }
             let last_flush = std.sys.Clock.now()
+            let tailer = Tailer.new(tail_cfg)
             while !stop_atom.load(std.sync.Ordering.Acquire) {
                 let sig: Option<std.sys.Signal> = if maybe_sw is .Some(sw) {
                     std.sys.Signals.try_recv(sw) catch {
@@ -504,9 +502,7 @@ pub fn run_serve_with_signals(
                     stop_atom.store(true, std.sync.Ordering.Release)
                     break
                 }
-                poll_tail_files_shared(st_c) catch {
-                    std.sys.IoError { .. } => log_event("warn", "tail_poll_io_error", "retrying on next tick")
-                }
+                tailer.poll(st_c)
                 let now = std.sys.Clock.now()
                 let maybe_b: Option<ServeBatch> = std.sync.Shared.with_mutex(st_c, |mut st: ServiceState| {
                     let elapsed_ns = if now >= last_flush { now - last_flush } else { 0 }
@@ -519,6 +515,7 @@ pub fn run_serve_with_signals(
                 }
                 std.sys.Clock.sleep(std.time.millis(25))
             }
+            tailer.close()
             match move maybe_sw {
                 .Some(sw) => {
                     std.sys.Signals.close(move sw) catch {

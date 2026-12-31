@@ -1,5 +1,5 @@
-# vein production configuration (TOML)
-# Environment variables (VEIN_CLICKHOUSE_*, VEIN_LISTEN_*, VEIN_SCHEMA, VEIN_DLQ_PATH, VEIN_CHECKPOINT_PATH)
+# chvein production configuration (TOML)
+# Environment variables (CHVEIN_CLICKHOUSE_*, CHVEIN_LISTEN_*, CHVEIN_SCHEMA, CHVEIN_DLQ_PATH, CHVEIN_CHECKPOINT_PATH)
 # override values in this file.
 
 [server]
@@ -45,8 +45,8 @@ replacement = "[REDACTED]"
 max_retries = 3
 base_backoff_ms = 100
 max_backoff_ms = 5000
-dlq_path = "/var/spool/vein/dlq"
+dlq_path = "/var/spool/chvein/dlq"
 
 [tail]
 files = []
-checkpoint_path = "/var/lib/vein/vein.ckpt"
+checkpoint_path = "/var/lib/chvein/chvein.ckpt"

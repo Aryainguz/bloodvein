@@ -1,10 +1,10 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: vein-config
+  name: chvein-config
   namespace: observability
 data:
-  vein.toml: |
+  chvein.toml: |
     [server]
     host = "0.0.0.0"
     port = 4318
@@ -35,47 +35,47 @@ data:
     max_retries = 3
     base_backoff_ms = 100
     max_backoff_ms = 5000
-    dlq_path = "/var/lib/vein/dlq"
+    dlq_path = "/var/lib/chvein/dlq"
 ---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: vein
+  name: chvein
   namespace: observability
   labels:
-    app: vein
+    app: chvein
 spec:
   selector:
     matchLabels:
-      app: vein
+      app: chvein
   template:
     metadata:
       labels:
-        app: vein
+        app: chvein
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "4318"
         prometheus.io/path: "/metrics"
     spec:
       containers:
-        - name: vein
-          image: ghcr.io/aryainguz/bloodvein:latest
-          args: ["serve", "--config", "/etc/vein/vein.toml"]
+        - name: chvein
+          image: ghcr.io/aryainguz/chchvein:latest
+          args: ["serve", "--config", "/etc/chvein/chvein.toml"]
           ports:
             - name: otlp-http
               containerPort: 4318
               hostPort: 4318
           env:
-            - name: VEIN_CLICKHOUSE_USER
+            - name: CHVEIN_CLICKHOUSE_USER
               valueFrom:
                 secretKeyRef:
-                  name: vein-clickhouse-creds
+                  name: chvein-clickhouse-creds
                   key: user
                   optional: true
-            - name: VEIN_CLICKHOUSE_PASSWORD
+            - name: CHVEIN_CLICKHOUSE_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: vein-clickhouse-creds
+                  name: chvein-clickhouse-creds
                   key: password
                   optional: true
           livenessProbe:
@@ -103,20 +103,20 @@ spec:
             allowPrivilegeEscalation: false
           volumeMounts:
             - name: config
-              mountPath: /etc/vein
+              mountPath: /etc/chvein
               readOnly: true
             - name: state
-              mountPath: /var/lib/vein
+              mountPath: /var/lib/chvein
             - name: varlog
               mountPath: /var/log/pods
               readOnly: true
       volumes:
         - name: config
           configMap:
-            name: vein-config
+            name: chvein-config
         - name: state
           hostPath:
-            path: /var/lib/vein
+            path: /var/lib/chvein
             type: DirectoryOrCreate
         - name: varlog
           hostPath:

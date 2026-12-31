@@ -1,13 +1,7 @@
-import React from 'react';
-import ReactDOM from 'react-dom/client';
-import { ClickUIProvider } from '@clickhouse/click-ui';
-import App from './App';
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { App } from './App';
 import './styles/theme.css';
+import './styles/landing.css';
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <ClickUIProvider theme="dark">
-      <App />
-    </ClickUIProvider>
-  </React.StrictMode>
-);
+createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);

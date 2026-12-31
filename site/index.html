@@ -1,48 +1,31 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>chvein — 2.69 MiB ClickStack-native OTLP & NDJSON Log Gateway for ClickHouse</title>
-    <meta
-      name="description"
-      content="Zero-GC, 2.69 MiB OTLP/HTTP protobuf and NDJSON log gateway for ClickHouse and ClickStack (HyperDX), written in Blood. 1.43M rows/s live OTLP ingest, 1.35x faster than OTel Collector with 7.6x less RAM."
-    />
+    <title>chvein: a log gateway for ClickHouse, written in Blood</title>
+    <!-- bench:meta -->
+    <meta name="description" content="What can a pre-alpha language do against the OpenTelemetry Collector? A log gateway for ClickHouse in one 2.6 MiB binary: 3.0x less CPU and 8.7x less memory on 1M logs, with redaction on. Rerun it yourself." />
+    <meta property="og:description" content="What can a pre-alpha language do against the OpenTelemetry Collector? A log gateway for ClickHouse in one 2.6 MiB binary: 3.0x less CPU and 8.7x less memory on 1M logs, with redaction on. Rerun it yourself." />
+    <meta name="twitter:description" content="What can a pre-alpha language do against the OpenTelemetry Collector? A log gateway for ClickHouse in one 2.6 MiB binary: 3.0x less CPU and 8.7x less memory on 1M logs, with redaction on. Rerun it yourself." />
+    <!-- /bench:meta -->
     <meta name="theme-color" content="#111111" />
     <link rel="canonical" href="https://aryainguz.github.io/chvein/" />
-    <link rel="icon" type="image/svg+xml" href="/chvein/favicon.svg" />
-
-    <!-- Open Graph -->
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="chvein" />
-    <meta property="og:title" content="chvein — 2.69 MiB ClickStack-native OTLP & NDJSON Log Gateway for ClickHouse" />
-    <meta
-      property="og:description"
-      content="1.43M rows/s live OTLP/HTTP protobuf ingest into ClickHouse 27.1 ClickStack otel_logs. 1.35x faster wall-time, 3.03x-3.87x less CPU, 7.6x less RAM than OTel Collector Contrib."
-    />
+    <meta property="og:title" content="chvein: a log gateway for ClickHouse, written in Blood" />
     <meta property="og:url" content="https://aryainguz.github.io/chvein/" />
     <meta property="og:image" content="https://aryainguz.github.io/chvein/og-image.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="chvein — 2.69 MiB ClickStack-native OTLP & NDJSON Log Gateway for ClickHouse benchmark card" />
-
-    <!-- Twitter / X Card -->
+    <meta property="og:image:alt" content="chvein, a log gateway for ClickHouse" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="chvein — 2.69 MiB ClickStack-native OTLP & NDJSON Log Gateway" />
-    <meta
-      name="twitter:description"
-      content="1.43M rows/s OTLP/HTTP protobuf ingest into ClickHouse 27.1. 2.69 MiB binary, zero GC, RowBinary+LZ4, built-in PII redaction."
-    />
-    <meta name="twitter:image" content="https://aryainguz.github.io/chvein/og-image.png" />
-
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
   </head>
-  <body style="background:#111111;color:#ffffff;margin:0">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -1,0 +1,42 @@
+.docs { display: grid; grid-template-columns: 210px minmax(0, 1fr) 190px; gap: 52px; padding-top: 40px; padding-bottom: 80px; }
+.side, .toc { position: sticky; top: 104px; align-self: start; max-height: calc(100vh - 124px); overflow-y: auto; font-size: 14.5px; }
+.docs nav ul { margin: 0 0 22px; padding: 0; list-style: none; }
+.side p, .side-small p, .toc p { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--text-3); }
+.side a, .side-small a, .toc a { display: block; padding: 5px 0; color: var(--text-2); text-decoration: none; line-height: 1.4; }
+.docs nav a:hover { color: var(--accent); }
+.side [aria-current], .side-small [aria-current] { color: var(--accent); font-weight: 600; }
+.toc { font-size: 13.5px; }
+.side-small { display: none; }
+
+article { overflow-wrap: break-word; color: var(--text-2); }
+article h1, article h2, article h3 { color: var(--text); }
+article h1 { margin: 0 0 20px; font-size: clamp(30px, 4vw, 40px); }
+article h2 { margin: 52px 0 16px; font-size: 25px; }
+article h3 { margin: 34px 0 12px; font-size: 18.5px; }
+article strong { color: var(--text); }
+article li { margin: 6px 0; }
+article ul, article ol { padding-left: 22px; }
+article pre, article .table { margin: 18px 0; }
+article a { color: var(--text); }
+article a:hover { color: var(--accent); }
+article .anchor { text-decoration: none; }
+article :not(pre) > code { padding: 2px 5px; border-radius: 4px; background: #232323; color: #ececec; }
+article th, article td { min-width: 84px; }
+
+.steps { display: flex; justify-content: space-between; gap: 20px; margin-top: 60px; padding-top: 22px; border-top: 1px solid var(--line); }
+.steps a { text-decoration: none; font-weight: 600; }
+.steps a:last-child { text-align: right; }
+.steps small { display: block; font-weight: 400; color: var(--text-3); }
+.edit { margin-top: 28px; font-size: 14px; color: var(--text-3); }
+
+@media (max-width: 1100px) {
+  .docs { grid-template-columns: 200px minmax(0, 1fr); gap: 44px; }
+  .toc { display: none; }
+}
+@media (max-width: 800px) {
+  .docs { display: block; padding-top: 20px; }
+  .side { display: none; }
+  .side-small { display: block; margin-bottom: 32px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 6px; }
+  .side-small summary { cursor: pointer; font-size: 15px; }
+  .side-small nav { margin-top: 16px; }
+}

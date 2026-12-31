@@ -1,11 +1,9 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { buildDocs } from './docs.mjs';
 
 export default defineConfig({
   base: '/chvein/',
   plugins: [react()],
-  build: {
-    outDir: 'dist',
-    sourcemap: false,
-  },
+  build: { rollupOptions: { input: buildDocs() } },
 });

@@ -1,10 +1,10 @@
-namespace vein.tail
+namespace chvein.tail
 
 const CHUNK_BYTES: u64 = 1048576
 const MAX_LINE_BYTES: u64 = 1048576
 
 pub struct ShipReport {
-    pub stats: vein.model.PipeStats,
+    pub stats: chvein.model.PipeStats,
     pub p50_us: u64,
     pub p99_us: u64,
     pub p999_us: u64,
@@ -24,11 +24,11 @@ priv fn signal_pending(watcher: view std.sys.SignalWatcher) -> bool needs { std.
 pub fn ship_file(
     path: str,
     ckpt_path: str,
-    filter: vein.pipe.CompiledFilter,
-    policy: vein.model.RedactPolicy,
-    bcfg: vein.model.BatchConfig,
-    move rcfg: vein.model.RetryConfig,
-) -> ShipReport needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    bcfg: chvein.model.BatchConfig,
+    move rcfg: chvein.model.RetryConfig,
+) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
     let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer std.sys.Signals.close(move sig_watcher)?
     ship_file_watched(path, ckpt_path, filter, policy, bcfg, move rcfg, sig_watcher)?
@@ -37,12 +37,12 @@ pub fn ship_file(
 pub fn ship_file_watched(
     path: str,
     ckpt_path: str,
-    filter: vein.pipe.CompiledFilter,
-    policy: vein.model.RedactPolicy,
-    bcfg: vein.model.BatchConfig,
-    move rcfg: vein.model.RetryConfig,
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    bcfg: chvein.model.BatchConfig,
+    move rcfg: chvein.model.RetryConfig,
     sig_watcher: view std.sys.SignalWatcher,
-) -> ShipReport needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
+) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
     let st = std.sys.Fs.lstat(path)?
     let total = st.len
     let start_offset = load_offset(ckpt_path, path)?
@@ -51,7 +51,7 @@ pub fn ship_file_watched(
         start_offset = 0
     }
 
-    let stats = vein.model.empty_stats()
+    let stats = chvein.model.empty_stats()
     if start_offset >= total {
         return ShipReport { stats: stats, p50_us: 0, p99_us: 0, p999_us: 0, stopped_by_signal: false }
     }
@@ -59,7 +59,7 @@ pub fn ship_file_watched(
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
 
-    let batcher = vein.sink.Batcher.new(bcfg, move rcfg)
+    let batcher = chvein.sink.Batcher.new(bcfg, move rcfg)
     let carry = std.bytes.Bytes.with_capacity(CHUNK_BYTES + 65536)
     let read_cursor = start_offset
     let stream_offset = start_offset
@@ -100,7 +100,7 @@ pub fn ship_file_watched(
             consumed = pos
             stream_offset += pos - line_start
             if line_end > line_start {
-                let emitted = vein.pipe.process_line_with_schema(
+                let emitted = chvein.pipe.process_line_with_schema(
                     v[line_start..line_end],
                     filter,
                     policy,
@@ -157,16 +157,16 @@ pub fn ship_file_watched(
 
 // Stream NDJSON from stdin in chunks, carrying partial lines across read boundaries.
 pub fn ship_stdin(
-    filter: vein.pipe.CompiledFilter,
-    policy: vein.model.RedactPolicy,
-    bcfg: vein.model.BatchConfig,
-    move rcfg: vein.model.RetryConfig,
-) -> ShipReport needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
-    let stats = vein.model.empty_stats()
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    bcfg: chvein.model.BatchConfig,
+    move rcfg: chvein.model.RetryConfig,
+) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+    let stats = chvein.model.empty_stats()
     let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer std.sys.Signals.close(move sig_watcher)?
 
-    let batcher = vein.sink.Batcher.new(bcfg, move rcfg)
+    let batcher = chvein.sink.Batcher.new(bcfg, move rcfg)
     let carry = std.bytes.Bytes.with_capacity(65536)
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let stopped = false
@@ -203,7 +203,7 @@ pub fn ship_stdin(
             pos += 1
             consumed = pos
             if end > start {
-                let emitted = vein.pipe.process_line_with_schema(
+                let emitted = chvein.pipe.process_line_with_schema(
                     v[start..end],
                     filter,
                     policy,
@@ -231,7 +231,7 @@ pub fn ship_stdin(
     }
 
     if carry.len() > 0 && !stopped {
-        let emitted = vein.pipe.process_line_with_schema(
+        let emitted = chvein.pipe.process_line_with_schema(
             carry.view_of(),
             filter,
             policy,
@@ -272,19 +272,19 @@ priv struct QueuedBatch {
 pub fn ship_file_parallel(
     path: str,
     checkpoint_path: str,
-    filter_cfg: vein.model.FilterConfig,
-    policy: vein.model.RedactPolicy,
-    batch_cfg: vein.model.BatchConfig,
-    move retry_cfg: vein.model.RetryConfig,
+    filter_cfg: chvein.model.FilterConfig,
+    policy: chvein.model.RedactPolicy,
+    batch_cfg: chvein.model.BatchConfig,
+    move retry_cfg: chvein.model.RetryConfig,
     workers: u64,
-) -> ShipReport needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let st = std.sys.Fs.lstat(path)?
     let total = st.len
     let start_offset = load_offset(checkpoint_path, path)?
     if start_offset > total {
         start_offset = 0
     }
-    let stats = vein.model.empty_stats()
+    let stats = chvein.model.empty_stats()
     if start_offset >= total {
         return ShipReport { stats: stats, p50_us: 0, p99_us: 0, p999_us: 0, stopped_by_signal: false }
     }
@@ -300,28 +300,28 @@ pub fn ship_file_parallel(
     let flusher_ckpt = checkpoint_path.clone()
     let flusher_path = path.clone()
 
-    let flush_stats = vein.model.empty_stats()
+    let flush_stats = chvein.model.empty_stats()
     let latencies: Vec<u64> = []
 
     scope {
         let flusher = fork {
-            let f_stats = vein.model.empty_stats()
+            let f_stats = chvein.model.empty_stats()
             let f_lats: Vec<u64> = []
             while true {
                 let item = std.sync.Channel.recv(ch) catch {
                     std.sync.ChannelClosed { .. } => break
                 }
                 let t0 = std.sys.Clock.now()
-                let compressed = vein.sink.compress_payload(item.raw.view_of(), batch_cfg.compression, batch_cfg.gzip_level)
+                let compressed = chvein.sink.compress_payload(item.raw.view_of(), batch_cfg.compression, batch_cfg.gzip_level)
                 f_stats.bytes_compressed += compressed.len()
-                let enc = vein.model.EncodedBatch {
+                let enc = chvein.model.EncodedBatch {
                     row_count: item.row_count,
                     raw_bytes: item.raw.len(),
                     payload: compressed,
                     format: batch_cfg.format,
                     compression: batch_cfg.compression,
                 }
-                let ok = vein.sink.send_with_retry(enc, flusher_retry, item.seq, mut f_stats) catch {
+                let ok = chvein.sink.send_with_retry(enc, flusher_retry, item.seq, mut f_stats) catch {
                     std.sys.IoError { .. } => false
                 }
                 let elapsed_us = (std.sys.Clock.now() - t0) / 1000
@@ -373,7 +373,7 @@ pub fn ship_file_parallel(
                 }
             }
             if cut > 0 {
-                let matched = vein.pipe.process_buffer_parallel(
+                let matched = chvein.pipe.process_buffer_parallel(
                     pv[0..cut],
                     workers,
                     filter_cfg,
@@ -402,7 +402,7 @@ pub fn ship_file_parallel(
                 }
             }
             if at_eof && pending.len() > 0 && checkpoint_path.len() == 0 {
-                let matched = vein.pipe.process_buffer_parallel(
+                let matched = chvein.pipe.process_buffer_parallel(
                     pending.view_of(),
                     workers,
                     filter_cfg,
@@ -440,9 +440,9 @@ pub fn ship_file_parallel(
     stats.batches_retried += flush_stats.batches_retried
     stats.batches_dlq += flush_stats.batches_dlq
 
-    let p50 = vein.sink.percentile_us(latencies, 50)
-    let p99 = vein.sink.percentile_us(latencies, 99)
-    let p999 = vein.sink.percentile_us(latencies, 999)
+    let p50 = chvein.sink.percentile_us(latencies, 50)
+    let p99 = chvein.sink.percentile_us(latencies, 99)
+    let p999 = chvein.sink.percentile_us(latencies, 999)
     ShipReport {
         stats: stats,
         p50_us: p50,

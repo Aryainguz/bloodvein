@@ -1,4 +1,4 @@
-namespace vein.tail
+namespace chvein.tail
 
 pub const MAX_OTLP_PAYLOAD_BYTES: u64 = 16777216
 
@@ -72,11 +72,11 @@ priv fn extract_service_name(res: Option<OtlpResource>) -> str {
 // apply filter + PII redaction, and emit directly into the Batcher.
 pub fn ingest_otlp_json(
     payload: [u8],
-    filter: vein.pipe.CompiledFilter,
-    policy: vein.model.RedactPolicy,
-    mut batcher: vein.sink.Batcher,
-    mut stats: vein.model.PipeStats,
-) -> u64 needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { OtlpError, std.sys.IoError } {
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    mut batcher: chvein.sink.Batcher,
+    mut stats: chvein.model.PipeStats,
+) -> u64 needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { OtlpError, std.sys.IoError } {
     if payload.len() == 0 {
         fail OtlpError.EmptyPayload
     }
@@ -108,13 +108,13 @@ pub fn ingest_otlp_json(
                         } else {
                             ""
                         }
-                        let safe_body = vein.pipe.redact_text(raw_body, policy)
+                        let safe_body = chvein.pipe.redact_text(raw_body, policy)
                         let sev_txt = rec.severityText ?? "INFO"
-                        let sev_enum = vein.model.parse_severity(sev_txt)
-                        let sev_num = rec.severityNumber ?? vein.model.severity_number(sev_enum)
-                        let log = vein.model.ClickStackLog {
+                        let sev_enum = chvein.model.parse_severity(sev_txt)
+                        let sev_num = rec.severityNumber ?? chvein.model.severity_number(sev_enum)
+                        let log = chvein.model.ClickStackLog {
                             Timestamp: ts,
-                            SeverityText: vein.model.severity_text(sev_enum),
+                            SeverityText: chvein.model.severity_text(sev_enum),
                             SeverityNumber: sev_num,
                             ServiceName: svc.clone(),
                             TraceId: (rec.traceId ?? "").clone(),
@@ -130,7 +130,7 @@ pub fn ingest_otlp_json(
                             continue
                         }
                         let before = batcher.buf.len()
-                        vein.pipe.encode_log_with_schema(log, batcher.cfg.format, batcher.cfg.schema, mut batcher.buf)
+                        chvein.pipe.encode_log_with_schema(log, batcher.cfg.format, batcher.cfg.schema, mut batcher.buf)
                         batcher.pending_rows += 1
                         stats.lines_matched += 1
                         stats.bytes_out += batcher.buf.len() - before

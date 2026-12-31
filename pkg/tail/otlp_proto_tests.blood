@@ -1,7 +1,7 @@
-namespace vein.tail
+namespace chvein.tail
 
 priv fn pb_varint(mut out: std.bytes.Bytes, v: u64) {
-    vein.pipe.push_varuint(mut out, v)
+    chvein.pipe.push_varuint(mut out, v)
 }
 
 priv fn pb_len_field(mut out: std.bytes.Bytes, field: u64, payload: [u8]) {
@@ -88,9 +88,9 @@ priv fn build_sample_otlp_proto() -> Vec<u8> {
 
 test "OTLP protobuf decodes full ResourceLogs, hex trace/span IDs, unknown fields, and redacts PII" {
     let payload = build_sample_otlp_proto()
-    let filter = vein.pipe.compile_filter(vein.model.default_filter_config())?
-    let stats = vein.model.empty_stats()
-    let rows = decode_otlp_protobuf(payload.view_of(), filter, vein.model.default_redact_policy(), mut stats)?
+    let filter = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
+    let stats = chvein.model.empty_stats()
+    let rows = decode_otlp_protobuf(payload.view_of(), filter, chvein.model.default_redact_policy(), mut stats)?
     assert rows.len() == 1
     assert rows[0].Timestamp == 1767150000123456789
     assert rows[0].ServiceName == "payments-api"
@@ -111,37 +111,37 @@ test "OTLP protobuf decodes full ResourceLogs, hex trace/span IDs, unknown field
 test "OTLP protobuf transparently decompresses gzipped request bodies" {
     let raw = build_sample_otlp_proto()
     let gz = std.compress.gzip.compress_level(raw.view_of(), 6)
-    let filter = vein.pipe.compile_filter(vein.model.default_filter_config())?
-    let stats = vein.model.empty_stats()
-    let rows = decode_otlp_protobuf(gz.view_of(), filter, vein.model.default_redact_policy(), mut stats)?
+    let filter = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
+    let stats = chvein.model.empty_stats()
+    let rows = decode_otlp_protobuf(gz.view_of(), filter, chvein.model.default_redact_policy(), mut stats)?
     assert rows.len() == 1
     assert rows[0].ServiceName == "payments-api"
 }
 
 test "OTLP protobuf rejects truncated, varint-overflow, invalid-wire-type, and empty payloads" {
-    let filter = vein.pipe.compile_filter(vein.model.default_filter_config())?
-    let policy = vein.model.default_redact_policy()
+    let filter = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
+    let policy = chvein.model.default_redact_policy()
 
     // 1. Empty payload
-    let s1 = vein.model.empty_stats()
+    let s1 = chvein.model.empty_stats()
     let empty: Vec<u8> = []
     let r1 = try { decode_otlp_protobuf(empty.view_of(), filter, policy, mut s1)? }
     assert r1.is_err()
 
     // 2. Truncated length-delimited field (claims 500 bytes, only 3 follow)
-    let s2 = vein.model.empty_stats()
+    let s2 = chvein.model.empty_stats()
     let trunc: Vec<u8> = [10, 244, 3, 1, 2, 3]
     let r2 = try { decode_otlp_protobuf(trunc.view_of(), filter, policy, mut s2)? }
     assert r2.is_err()
 
     // 3. Varint overflow (>10 continuation bytes)
-    let s3 = vein.model.empty_stats()
+    let s3 = chvein.model.empty_stats()
     let ovf: Vec<u8> = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1]
     let r3 = try { decode_otlp_protobuf(ovf.view_of(), filter, policy, mut s3)? }
     assert r3.is_err()
 
     // 4. Invalid wire type 3 (deprecated group start)
-    let s4 = vein.model.empty_stats()
+    let s4 = chvein.model.empty_stats()
     let bad_wt: Vec<u8> = [11, 0]
     let r4 = try { decode_otlp_protobuf(bad_wt.view_of(), filter, policy, mut s4)? }
     assert r4.is_err()
@@ -150,7 +150,7 @@ test "OTLP protobuf rejects truncated, varint-overflow, invalid-wire-type, and e
     let valid = build_sample_otlp_proto()
     let cut: u64 = 1
     while cut < valid.len() {
-        let sc = vein.model.empty_stats()
+        let sc = chvein.model.empty_stats()
         let rc = try { decode_otlp_protobuf(valid.view_of()[0..cut], filter, policy, mut sc)? }
         assert rc.is_err()
         cut += 7

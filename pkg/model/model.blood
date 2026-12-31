@@ -1,4 +1,4 @@
-namespace vein.model
+namespace chvein.model
 
 @derive(Copy, Eq, Show)
 pub enum Severity {

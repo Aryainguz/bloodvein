@@ -1,4 +1,4 @@
-namespace vein.tail
+namespace chvein.tail
 
 // Structured JSON self-logging to stderr (never pollutes stdout).
 pub fn log_event(level: str, msg: str, detail: str) needs { std.sys.Clock, std.sys.Stdio } {
@@ -23,20 +23,20 @@ pub struct ServeBatch {
 // Heavy work (gzip inflate, OTLP protobuf/JSON decode, filter, PII redaction, RowBinary/JSON encode)
 // runs LOCK-FREE on each HTTP shard thread BEFORE acquiring this mutex just to append encoded bytes.
 pub struct ServiceState {
-    pub cfg: vein.model.ServeConfig,
-    pub filter: vein.pipe.CompiledFilter,
+    pub cfg: chvein.model.ServeConfig,
+    pub filter: chvein.pipe.CompiledFilter,
     pub buf: std.bytes.Bytes,
     pub pending_rows: u64,
     pub batch_seq: u64,
-    pub stats: vein.model.PipeStats,
+    pub stats: chvein.model.PipeStats,
     pub metrics: MetricsRegistry,
     pub cursors: Vec<TailCursor>,
     pub draining: bool,
 }
 
 pub fn ServiceState.new(
-    move cfg: vein.model.ServeConfig,
-    move filter: vein.pipe.CompiledFilter,
+    move cfg: chvein.model.ServeConfig,
+    move filter: chvein.pipe.CompiledFilter,
 ) -> ServiceState needs { std.sys.Fs } fails { std.sys.IoError } {
     let cursors: Vec<TailCursor> = []
     for p in cfg.tail_files {
@@ -50,7 +50,7 @@ pub fn ServiceState.new(
         buf: std.bytes.Bytes.with_capacity(cap),
         pending_rows: 0,
         batch_seq: 0,
-        stats: vein.model.empty_stats(),
+        stats: chvein.model.empty_stats(),
         metrics: MetricsRegistry.new(),
         cursors: cursors,
         draining: false,
@@ -58,15 +58,15 @@ pub fn ServiceState.new(
 }
 
 priv fn encode_otel_row_into(
-    row: vein.model.OtelLogRow,
-    format: vein.model.WireFormat,
-    schema: vein.model.SchemaMode,
+    row: chvein.model.OtelLogRow,
+    format: chvein.model.WireFormat,
+    schema: chvein.model.SchemaMode,
     mut out: std.bytes.Bytes,
 ) {
     match schema {
-        vein.model.SchemaMode.ClickStack => vein.pipe.encode_otel_log(row, format, mut out),
-        vein.model.SchemaMode.Compact => {
-            let compact = vein.model.ClickStackLog {
+        chvein.model.SchemaMode.ClickStack => chvein.pipe.encode_otel_log(row, format, mut out),
+        chvein.model.SchemaMode.Compact => {
+            let compact = chvein.model.ClickStackLog {
                 Timestamp: row.Timestamp,
                 SeverityText: row.SeverityText.clone(),
                 SeverityNumber: row.SeverityNumber,
@@ -79,7 +79,7 @@ priv fn encode_otel_row_into(
                 Body: row.Body.clone(),
                 LogAttributes: "{}",
             }
-            vein.pipe.encode_log(compact, format, mut out)
+            chvein.pipe.encode_log(compact, format, mut out)
         },
     }
 }
@@ -104,10 +104,10 @@ priv fn decode_and_encode_otlp_local(
     headers_raw: [u8],
     body: [u8],
     max_body_bytes: u64,
-    filter: vein.pipe.CompiledFilter,
-    policy: vein.model.RedactPolicy,
-    format: vein.model.WireFormat,
-    schema: vein.model.SchemaMode,
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    format: chvein.model.WireFormat,
+    schema: chvein.model.SchemaMode,
 ) -> Result<LocalEncodedOtlp, (u16, str)> {
     if body.len() > max_body_bytes {
         return .Err((413, "{\"error\":\"payload too large\"}\n"))
@@ -131,7 +131,7 @@ priv fn decode_and_encode_otlp_local(
     let local_out = std.bytes.Bytes.with_capacity(payload.len() * 2 + 256)
 
     if use_protobuf {
-        let lstats = vein.model.empty_stats()
+        let lstats = chvein.model.empty_stats()
         let rows_res = try { decode_otlp_protobuf(payload, filter, policy, mut lstats)? }
         match rows_res {
             .Ok(rows) => {
@@ -176,10 +176,10 @@ priv fn decode_and_encode_otlp_local(
                                 std.num.parse_i64(tstr) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
                             } else { 0 }
                             let sev_num: u8 = rec.severityNumber ?? 9
-                            let sev_txt = (rec.severityText ?? vein.model.severity_text(vein.model.Severity.Info)).clone()
+                            let sev_txt = (rec.severityText ?? chvein.model.severity_text(chvein.model.Severity.Info)).clone()
                             let raw_body = if rec.body is .Some(b) { b.stringValue ?? "" } else { "" }
-                            let safe_body = vein.pipe.redact_text(raw_body, policy)
-                            let log = vein.model.ClickStackLog {
+                            let safe_body = chvein.pipe.redact_text(raw_body, policy)
+                            let log = chvein.model.ClickStackLog {
                                 Timestamp: ts,
                                 SeverityText: sev_txt,
                                 SeverityNumber: sev_num,
@@ -196,7 +196,7 @@ priv fn decode_and_encode_otlp_local(
                                 r_drop += 1
                                 continue
                             }
-                            encode_otel_row_into(vein.model.to_otel_log_row(log), format, schema, mut local_out)
+                            encode_otel_row_into(chvein.model.to_otel_log_row(log), format, schema, mut local_out)
                             r_out += 1
                         }
                     }
@@ -310,22 +310,22 @@ pub fn dispatch_service_request(
 priv fn send_serve_batch(
     shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
     batch: ServeBatch,
-    bcfg: vein.model.BatchConfig,
-    rcfg: vein.model.RetryConfig,
+    bcfg: chvein.model.BatchConfig,
+    rcfg: chvein.model.RetryConfig,
     ckpt_path: str,
-) -> bool needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+) -> bool needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let t0 = std.sys.Clock.now()
-    let compressed = vein.sink.compress_payload(batch.raw.view_of(), bcfg.compression, bcfg.gzip_level)
+    let compressed = chvein.sink.compress_payload(batch.raw.view_of(), bcfg.compression, bcfg.gzip_level)
     let comp_len = compressed.len()
-    let enc = vein.model.EncodedBatch {
+    let enc = chvein.model.EncodedBatch {
         row_count: batch.row_count,
         raw_bytes: batch.raw.len(),
         payload: compressed,
         format: bcfg.format,
         compression: bcfg.compression,
     }
-    let delta_stats = vein.model.empty_stats()
-    let ok = vein.sink.send_with_retry(enc, rcfg, batch.seq, mut delta_stats)?
+    let delta_stats = chvein.model.empty_stats()
+    let ok = chvein.sink.send_with_retry(enc, rcfg, batch.seq, mut delta_stats)?
     let elapsed_us = (std.sys.Clock.now() - t0) / 1000
 
     std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
@@ -355,9 +355,9 @@ pub fn flush_shared_state(
     shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
     force: bool,
     last_flush_ns: u64,
-) -> (bool, u64) needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+) -> (bool, u64) needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let now = std.sys.Clock.now()
-    let extracted: Option<(ServeBatch, vein.model.BatchConfig, vein.model.RetryConfig, str)> =
+    let extracted: Option<(ServeBatch, chvein.model.BatchConfig, chvein.model.RetryConfig, str)> =
         std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
             let elapsed_ns = if now >= last_flush_ns { now - last_flush_ns } else { 0 }
             let interval_hit = st.cfg.batch.flush_interval_ms > 0 && elapsed_ns >= st.cfg.batch.flush_interval_ms * 1000000
@@ -440,7 +440,7 @@ pub fn poll_tail_files_shared(
                         let prev_in = st.stats.lines_read
                         let prev_drop = st.stats.lines_dropped
                         let prev_mal = st.stats.lines_malformed
-                        let emitted = vein.pipe.process_line_with_schema(
+                        let emitted = chvein.pipe.process_line_with_schema(
                             v[ls..le],
                             st.filter,
                             st.cfg.policy,
@@ -477,10 +477,10 @@ pub fn poll_tail_files_shared(
 priv linear struct ShardedVeinHandler {
     pub state: std.sync.Shared<std.sync.Mutex<ServiceState>>,
     pub batch_tx: std.sync.Sink<ServeBatch>,
-    pub filter: vein.pipe.CompiledFilter,
-    pub policy: vein.model.RedactPolicy,
-    pub format: vein.model.WireFormat,
-    pub schema: vein.model.SchemaMode,
+    pub filter: chvein.pipe.CompiledFilter,
+    pub policy: chvein.model.RedactPolicy,
+    pub format: chvein.model.WireFormat,
+    pub schema: chvein.model.SchemaMode,
     pub max_body_bytes: u64,
     pub max_queue_rows: u64,
 }
@@ -583,13 +583,13 @@ priv fn parse_ipv4_addr(host: str) -> u32 {
     http.ANY_ADDR
 }
 
-// Run long-lived `vein serve` daemon with SO_REUSEPORT sharded multi-core HTTP OTLP receivers,
+// Run long-lived `chvein serve` daemon with SO_REUSEPORT sharded multi-core HTTP OTLP receivers,
 // lock-free decode/encode, 2 concurrent pipelined ClickHouse flushers, live file tailing,
 // Prometheus /metrics, /healthz, /readyz, and graceful SIGTERM/SIGINT drain.
 pub fn run_serve(
-    move cfg: vein.model.ServeConfig,
-    move filter: vein.pipe.CompiledFilter,
-) needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    move cfg: chvein.model.ServeConfig,
+    move filter: chvein.pipe.CompiledFilter,
+) needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let addr = parse_ipv4_addr(cfg.host)
     let port = cfg.port
     let max_body = cfg.max_body_bytes
@@ -609,7 +609,7 @@ pub fn run_serve(
     let shards = http.listen_shards(addr, port, num_shards)?
     defer shards.close()
 
-    log_event("info", "vein_serve_started", "listen=${cfg.host}:$port shards=$num_shards table=${cfg.ch.database}.${cfg.ch.table} schema=${vein.model.schema_mode_name(cfg.batch.schema)}")
+    log_event("info", "chvein_serve_started", "listen=${cfg.host}:$port shards=$num_shards table=${cfg.ch.database}.${cfg.ch.table} schema=${chvein.model.schema_mode_name(cfg.batch.schema)}")
 
     let state = ServiceState.new(move cfg, move filter)?
     let shared = std.sync.Shared.new_mutex(move state)
@@ -726,7 +726,7 @@ pub fn run_serve(
                 stop_atom,
                 25,
                 |_shard_id: u64| -> ShardedVeinHandler {
-                    let cf = vein.pipe.compile_filter_or_default(fcfg_copy)
+                    let cf = chvein.pipe.compile_filter_or_default(fcfg_copy)
                     ShardedVeinHandler {
                         state: shared.share(),
                         batch_tx: std.sync.Channel.sink(batch_ch),
@@ -764,7 +764,7 @@ pub fn run_serve(
         let _ = std.tasks.Task.join_ok(move flusher4)
 
         std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
-            log_event("info", "vein_serve_stopped", "rows_in=${st.metrics.rows_in} rows_out=${st.metrics.rows_out} batches=${st.metrics.batches_flushed} dlq=${st.metrics.dlq_batches}")
+            log_event("info", "chvein_serve_stopped", "rows_in=${st.metrics.rows_in} rows_out=${st.metrics.rows_out} batches=${st.metrics.batches_flushed} dlq=${st.metrics.dlq_batches}")
         })
         if srv_res is .Err(e) {
             fail e

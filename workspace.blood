@@ -5,7 +5,7 @@ Workspace {
         "pkg/pipe",
         "pkg/sink",
         "pkg/tail",
-        "app/vein",
+        "app/chvein",
     ],
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },

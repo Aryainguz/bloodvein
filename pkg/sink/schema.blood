@@ -1,4 +1,4 @@
-namespace vein.sink
+namespace chvein.sink
 
 // Official ClickStack / HyperDX / OpenTelemetry ClickHouse exporter otel_logs DDL.
 // Verified against OpenTelemetry Collector Contrib 0.167.0 clickhouseexporter on ClickHouse 27.1.1.
@@ -53,18 +53,18 @@ pub fn compact_otel_logs_ddl(database: str, table: str) -> str {
     s
 }
 
-pub fn ddl_for_schema(database: str, table: str, schema: vein.model.SchemaMode) -> str {
+pub fn ddl_for_schema(database: str, table: str, schema: chvein.model.SchemaMode) -> str {
     match schema {
-        vein.model.SchemaMode.ClickStack => clickstack_otel_logs_ddl(database, table),
-        vein.model.SchemaMode.Compact => compact_otel_logs_ddl(database, table),
+        chvein.model.SchemaMode.ClickStack => clickstack_otel_logs_ddl(database, table),
+        chvein.model.SchemaMode.Compact => compact_otel_logs_ddl(database, table),
     }
 }
 
 // Execute CREATE DATABASE IF NOT EXISTS + CREATE TABLE IF NOT EXISTS against ClickHouse HTTP.
 pub fn create_table_in_clickhouse(
-    cfg: vein.model.ClickHouseConfig,
-    schema: vein.model.SchemaMode,
-) needs { http.Client } fails { vein.model.SinkError } {
+    cfg: chvein.model.ClickHouseConfig,
+    schema: chvein.model.SchemaMode,
+) needs { http.Client } fails { chvein.model.SinkError } {
     let base = if cfg.endpoint.ends_with("/") {
         cfg.endpoint[0..cfg.endpoint.len() - 1].clone()
     } else {
@@ -78,28 +78,28 @@ pub fn create_table_in_clickhouse(
 
 priv fn post_ddl(
     base: str,
-    cfg: vein.model.ClickHouseConfig,
+    cfg: chvein.model.ClickHouseConfig,
     sql: str,
-) needs { http.Client } fails { vein.model.SinkError } {
+) needs { http.Client } fails { chvein.model.SinkError } {
     let req = http.ClientRequest.post("$base/")
         .with_bytes_body(std.bytes.of_str(sql))
     if cfg.user.len() > 0 {
         req = req.with_header("X-ClickHouse-User", cfg.user) catch {
-            _ => fail vein.model.SinkError.Encode { detail: "invalid user header" }
+            _ => fail chvein.model.SinkError.Encode { detail: "invalid user header" }
         }
     }
     if cfg.password.len() > 0 {
         req = req.with_header("X-ClickHouse-Key", cfg.password) catch {
-            _ => fail vein.model.SinkError.Encode { detail: "invalid key header" }
+            _ => fail chvein.model.SinkError.Encode { detail: "invalid key header" }
         }
     }
     let resp = http.Client.execute(req) catch {
-        e => fail vein.model.SinkError.Transport { detail: "$e" }
+        e => fail chvein.model.SinkError.Transport { detail: "$e" }
     }
     if resp.is_ok() {
         return
     }
     let code = resp.status
     let body = resp.text() catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => "unreadable error response" }
-    fail vein.model.SinkError.Permanent { status: code, detail: body }
+    fail chvein.model.SinkError.Permanent { status: code, detail: body }
 }

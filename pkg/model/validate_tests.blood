@@ -1,4 +1,4 @@
-namespace vein.model
+namespace chvein.model
 
 test "validate_clickhouse_config accepts valid http config and rejects https or injection" {
     let ok_cfg = default_clickhouse_config()

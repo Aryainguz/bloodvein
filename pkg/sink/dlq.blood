@@ -1,4 +1,4 @@
-namespace vein.sink
+namespace chvein.sink
 
 @derive(Copy, Eq)
 pub struct DlqReplayResult {
@@ -11,17 +11,17 @@ pub struct DlqReplayResult {
 // Each file is removed only after the Sink accepts the batch.
 pub fn replay_dlq_dir(
     dir: str,
-    format: vein.model.WireFormat,
-    compression: vein.model.Compression,
-    retry: vein.model.RetryConfig,
-    mut stats: vein.model.PipeStats,
+    format: chvein.model.WireFormat,
+    compression: chvein.model.Compression,
+    retry: chvein.model.RetryConfig,
+    mut stats: chvein.model.PipeStats,
 ) -> DlqReplayResult needs { Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let res = DlqReplayResult { replayed: 0, failed: 0, bytes_replayed: 0 }
     if !std.sys.Fs.exists(dir)? {
         return res
     }
     let entries = std.sys.Fs.list(dir)?
-    let no_dlq_retry = vein.model.RetryConfig {
+    let no_dlq_retry = chvein.model.RetryConfig {
         max_retries: retry.max_retries,
         base_backoff_ms: retry.base_backoff_ms,
         max_backoff_ms: retry.max_backoff_ms,
@@ -36,7 +36,7 @@ pub fn replay_dlq_dir(
         let payload = std.sys.Fs.read(full_path)?
         let plen = payload.len()
         seq += 1
-        let batch = vein.model.EncodedBatch {
+        let batch = chvein.model.EncodedBatch {
             row_count: 0,
             raw_bytes: plen,
             payload: payload,

@@ -1,46 +1,54 @@
-# Contributing to `chvein`
+# Contributing
 
-## Toolchain
+Bug reports, log formats chvein reads badly, and benchmark results from other machines are as welcome as code.
 
-`chvein` is built with **Blood `0.0.28`** (pinned in CI). Install the exact version:
+## Build and test
 
-```bash
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
-export PATH="$HOME/.blood/bin:$PATH"
-```
-
-## Local Verification
-
-Run before opening a PR:
+You need Linux, or Docker on other systems. chvein is written in Blood 0.0.28; newer versions may not compile it.
 
 ```bash
-# 1. Typecheck, unit/fuzz tests, and lint (must be 0 findings)
-blood check && blood test && blood lint
+sudo apt-get install -y binutils clang curl git lld
+./scripts/install-blood.sh && export PATH="$HOME/.blood/bin:$PATH"
 
-# 2. Build portable release binaries & verify binary size budget (+10% guard)
-BLOOD_CPU=generic blood build chvein.main --release --lto=full -o bin/chvein-generic && strip -s bin/chvein-generic
-BLOOD_CPU=generic blood build chvein.main --release --opt=s --lto=full -o bin/chvein-small && strip -s bin/chvein-small
-./scripts/check-size-budget.sh ./bin
-
-# 3. Live ClickHouse smoke & E2E tests (point CHVEIN_TEST_CH_URL at a local ClickHouse HTTP endpoint)
-CHVEIN_BIN=./bin/chvein-generic CHVEIN_TEST_CH_URL=http://127.0.0.1:8123 ./scripts/smoke.sh
-CHVEIN_BIN=./bin/chvein-generic CHVEIN_TEST_CH_URL=http://127.0.0.1:8123 python3 bench/e2e_live_clickhouse.py
+blood check && blood lint && blood test   # no ClickHouse needed
+./scripts/build-release.sh                # bin/chvein-generic and bin/chvein-small
 ```
 
-For website changes under `site/`:
+On macOS, `blood check` works, but linking does not. Build with `docker build -t chvein .`.
+
+The live tests need a ClickHouse. Each one creates and drops its own database:
 
 ```bash
-cd site && npm ci && npm run build
+docker run -d --name clickhouse -p 127.0.0.1:8123:8123 -p 127.0.0.1:9000:9000 -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:26.11
+pip install -r test/live/requirements.txt
+./scripts/live-tests.sh
 ```
 
-## CI / CD Workflows
+## Documentation and website
 
-| Workflow | Trigger | What it runs |
+The pages under `docs/` are the documentation, on GitHub and on the website.
+
+- `test/live/test_docs.py` compares settings, defaults, flags, metrics and masking examples in the docs with the binary. Change both together.
+- Benchmark numbers come from `bench/*.csv`. Do not type them by hand: run `python3 bench/render.py`.
+- `./scripts/set-version.sh vX.Y.Z` points all download links at a release.
+
+```bash
+cd site && npm ci && npm run dev
+```
+
+## What CI checks
+
+| Workflow | When | What |
 |---|---|---|
-| `.github/workflows/ci.yml` | Push & PR to `main` | Pinned Blood `0.0.28` `check` / `test` / `lint`, `BLOOD_CPU=generic` release builds, +10% binary size budget guard, live ClickHouse `26.11` service-container smoke + 8/8 E2E suite, and `site/` TypeScript + Vite build |
-| `.github/workflows/pages.yml` | Push to `main` (`site/**`, `bench/RESULTS.md`, `bench/*.csv`) & manual dispatch | Builds `site/` and deploys to GitHub Pages via `actions/deploy-pages` |
-| `.github/workflows/release.yml` | Git tag `v*` | Runs full checks, builds `chvein-linux-x86_64`, `chvein-small-linux-x86_64`, and `SHA256SUMS`, publishes a GitHub Release, and pushes the versioned image to GHCR |
+| `ci.yml` | Push to `main`, pull requests | Unit tests, build and live tests on x86_64 and arm64; container image and demo; manifests, scripts, generated files; website |
+| `release.yml` | Tag `v*` | All of the above on the tagged commit, then publishes the image and the binaries |
+| `bench.yml` | By hand | The full benchmark on a public runner; results are uploaded, not committed |
+| `pages.yml` | Changes to `site/` or `docs/` on `main` | Publishes the website |
 
-### Updating the Binary Size Baseline
+The build fails if a binary grows more than 10% over `scripts/size-baseline.json`. If the growth is worth it, say why in the pull request and update the file.
 
-If an intentional feature increases binary size past the +10% guard in `scripts/size-baseline.json`, explain the growth in your PR and update `scripts/size-baseline.json` in the same change.
+## Releasing
+
+1. Set the version in `pkg/model/version.blood` and run `scripts/set-version.sh`.
+2. Date the entry in `CHANGELOG.md` and write `docs/release-notes/<tag>.md`.
+3. Push the tag. Nothing is published unless every check passes.

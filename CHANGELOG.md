@@ -2,6 +2,34 @@
 
 All notable changes to chvein are documented here.
 
+## [v0.2.0-alpha] - Unreleased
+
+### Breaking
+- `serve` listens on `127.0.0.1` by default. Use `--listen 0.0.0.0:4318` to accept logs from other machines.
+- Unknown TOML keys, ambiguous listen addresses, and flags that do not apply to a command exit with code 2.
+- Dead-letter batches are named `batch-<time>-<sequence>.<format>.<compression>.dlq`. `dlq-replay` still reads files with the old names.
+- `serve` retries outages without a limit. `max_retries` (now 12) only applies to `ship` and `otlp`.
+
+### Added
+- Input: any JSON object with common field names, Docker `json-file` and Kubernetes CRI lines, plain text with `--raw-text`. Unknown fields become attributes.
+- File following: `*` and `?` patterns, symlinks, rename and copytruncate rotation, including rotations while chvein was stopped.
+- Masking by attribute name, key format, header and URL, also inside nested OTLP values; `[redact] extra_keys` and `allow_keys`.
+- `[server] auth_token`, `max_queue_bytes`, `max_connections` and `drain_timeout_ms`.
+- Metrics for delivered, failed and lost rows, queue bytes, halted checkpoints and the last success.
+- `COMMAND --help` with defaults and environment variables; `check-config` prints the resolved configuration.
+- Linux arm64 binaries, a multi-architecture image, and build attestations.
+- A demo with ClickHouse, HyperDX and a sample app, a TLS proxy recipe for ClickHouse Cloud, and documentation on the website.
+- `bench/run.py`, which runs every benchmark, checks row counts and records where the numbers come from; `docker compose` and GitHub workflow versions of it.
+
+### Fixed
+- Rows that ClickHouse refuses are isolated instead of failing their whole batch.
+- OTLP protobuf and JSON requests with the same content produce the same rows, including array and map values.
+- `input_tokens=512` and similar telemetry is no longer masked.
+- The systemd unit could not write its dead-letter directory, and the Kubernetes manifest could not follow container logs.
+
+### Changed
+- The published benchmark numbers are labelled with the builds they came from. Go and Rust are described as what they are: two small shippers written for the comparison.
+
 ## [v0.1.1-alpha] - 2026-12-31
 
 ### Changed

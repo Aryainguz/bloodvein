@@ -7,6 +7,8 @@ pub enum OtlpError {
     EmptyPayload,
     PayloadTooLarge { bytes: u64, limit: u64 },
     InvalidJson { detail: str },
+    InvalidProtobuf { detail: str },
+    DecompressError { detail: str },
 }
 
 @derive(std.Json)

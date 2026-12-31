@@ -324,7 +324,13 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, vein.tail.OtlpError 
         provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), vein.sink.ClickHouse(move ch_cfg) } {
                 let batcher = vein.sink.Batcher.new(cfg.batch, cfg.retry.clone())
                 let stats = vein.model.empty_stats()
-                let _ = vein.tail.ingest_otlp_json(raw.view_of(), filter, cfg.policy, mut batcher, mut stats)?
+                let raw_view = raw.view_of()
+                let is_json = !vein.tail.is_gzip_magic(raw_view) && vein.tail.is_likely_json(raw_view)
+                if is_json {
+                    let _ = vein.tail.ingest_otlp_json(raw_view, filter, cfg.policy, mut batcher, mut stats)?
+                } else {
+                    let _ = vein.tail.ingest_otlp_protobuf(raw_view, filter, cfg.policy, mut batcher, mut stats)?
+                }
                 let (p50, p99, p999) = batcher.latency_summary_us()
                 let rep = vein.tail.ShipReport { stats: stats, p50_us: p50, p99_us: p99, p999_us: p999, stopped_by_signal: false }
                 let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000

@@ -188,3 +188,38 @@ pub fn Batcher.latency_summary_us(b: Batcher) -> (u64, u64, u64) {
     let p999 = percentile_us(b.flush_latencies_us, 999)
     (p50, p99, p999)
 }
+
+pub fn Batcher.push_otel_log(
+    mut b: Batcher,
+    row: vein.model.OtelLogRow,
+    mut stats: vein.model.PipeStats,
+) -> bool needs { Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let before = b.buf.len()
+    match b.cfg.schema {
+        vein.model.SchemaMode.ClickStack => vein.pipe.encode_otel_log(row, b.cfg.format, mut b.buf),
+        vein.model.SchemaMode.Compact => {
+            let compact = vein.model.ClickStackLog {
+                Timestamp: row.Timestamp,
+                SeverityText: row.SeverityText.clone(),
+                SeverityNumber: row.SeverityNumber,
+                ServiceName: row.ServiceName.clone(),
+                TraceId: row.TraceId.clone(),
+                SpanId: row.SpanId.clone(),
+                StatusCode: 0,
+                LatencyMs: 0,
+                Path: "",
+                Body: row.Body.clone(),
+                LogAttributes: "{}",
+            }
+            vein.pipe.encode_log(compact, b.cfg.format, mut b.buf)
+        },
+    }
+    let added = b.buf.len() - before
+    stats.lines_matched += 1
+    stats.bytes_out += added
+    b.pending_rows += 1
+    if b.should_flush() {
+        return b.flush(mut stats)?
+    }
+    true
+}

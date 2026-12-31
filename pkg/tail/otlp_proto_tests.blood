@@ -1,0 +1,158 @@
+namespace vein.tail
+
+priv fn pb_varint(mut out: std.bytes.Bytes, v: u64) {
+    vein.pipe.push_varuint(mut out, v)
+}
+
+priv fn pb_len_field(mut out: std.bytes.Bytes, field: u64, payload: [u8]) {
+    pb_varint(mut out, (field << 3) | 2)
+    pb_varint(mut out, payload.len())
+    out.push_bytes(payload)
+}
+
+priv fn pb_str_field(mut out: std.bytes.Bytes, field: u64, s: str) {
+    let b = std.bytes.of_str(s)
+    pb_len_field(mut out, field, b.view_of())
+}
+
+priv fn pb_kv_str(key: str, val: str) -> Vec<u8> {
+    let av = std.bytes.Bytes.new()
+    pb_str_field(mut av, 1, val)
+    let kv = std.bytes.Bytes.new()
+    pb_str_field(mut kv, 1, key)
+    pb_len_field(mut kv, 2, av.view_of())
+    std.bytes.Bytes.into_vec(move kv)
+}
+
+priv fn build_sample_otlp_proto() -> Vec<u8> {
+    // LogRecord: time_unix_nano, severity=17 (ERROR), body with email PII, trace_id, span_id, log attrs, unknown field 99
+    let lr = std.bytes.Bytes.new()
+    // field 1 (fixed64): time_unix_nano = 1767150000123456789
+    pb_varint(mut lr, (1 << 3) | 1)
+    lr.push_u64_le(1767150000123456789)
+    // field 2 (varint): severity_number = 17
+    pb_varint(mut lr, (2 << 3) | 0)
+    pb_varint(mut lr, 17)
+    // field 3 (string): severity_text = "ERROR"
+    pb_str_field(mut lr, 3, "ERROR")
+    // field 5 (AnyValue): body
+    let body_av = std.bytes.Bytes.new()
+    pb_str_field(mut body_av, 1, "payment failed for alice@example.com")
+    pb_len_field(mut lr, 5, body_av.view_of())
+    // field 6 (KeyValue): http.response.status_code = 502 + user_email = alice@example.com
+    let kv1 = pb_kv_str("http.response.status_code", "502")
+    let kv2 = pb_kv_str("user_email", "alice@example.com")
+    pb_len_field(mut lr, 6, kv1.view_of())
+    pb_len_field(mut lr, 6, kv2.view_of())
+    // field 8 (fixed32): flags = 1
+    pb_varint(mut lr, (8 << 3) | 5)
+    lr.push_u32_le(1)
+    // field 9 (bytes): trace_id (16 bytes: 0x01..0x10)
+    let tid: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    pb_len_field(mut lr, 9, tid.view_of())
+    // field 10 (bytes): span_id (8 bytes)
+    let sid: Vec<u8> = [171, 205, 239, 1, 2, 3, 4, 5]
+    pb_len_field(mut lr, 10, sid.view_of())
+    // field 12 (string): event_name
+    pb_str_field(mut lr, 12, "payment.failed")
+    // unknown field 99 (varint) — must be skipped safely!
+    pb_varint(mut lr, (99 << 3) | 0)
+    pb_varint(mut lr, 42)
+
+    // InstrumentationScope
+    let sc = std.bytes.Bytes.new()
+    pb_str_field(mut sc, 1, "checkout-lib")
+    pb_str_field(mut sc, 2, "1.2.3")
+
+    // ScopeLogs
+    let sl = std.bytes.Bytes.new()
+    pb_len_field(mut sl, 1, sc.view_of())
+    pb_len_field(mut sl, 2, lr.view_of())
+    pb_str_field(mut sl, 3, "https://opentelemetry.io/schemas/1.24.0")
+
+    // Resource
+    let res = std.bytes.Bytes.new()
+    let rkv = pb_kv_str("service.name", "payments-api")
+    pb_len_field(mut res, 1, rkv.view_of())
+
+    // ResourceLogs
+    let rl = std.bytes.Bytes.new()
+    pb_len_field(mut rl, 1, res.view_of())
+    pb_len_field(mut rl, 2, sl.view_of())
+
+    // ExportLogsServiceRequest
+    let req = std.bytes.Bytes.new()
+    pb_len_field(mut req, 1, rl.view_of())
+    std.bytes.Bytes.into_vec(move req)
+}
+
+test "OTLP protobuf decodes full ResourceLogs, hex trace/span IDs, unknown fields, and redacts PII" {
+    let payload = build_sample_otlp_proto()
+    let filter = vein.pipe.compile_filter(vein.model.default_filter_config())?
+    let stats = vein.model.empty_stats()
+    let rows = decode_otlp_protobuf(payload.view_of(), filter, vein.model.default_redact_policy(), mut stats)?
+    assert rows.len() == 1
+    assert rows[0].Timestamp == 1767150000123456789
+    assert rows[0].ServiceName == "payments-api"
+    assert rows[0].SeverityText == "ERROR"
+    assert rows[0].SeverityNumber == 17
+    assert rows[0].TraceFlags == 1
+    assert rows[0].TraceId == "0102030405060708090a0b0c0d0e0f10"
+    assert rows[0].SpanId == "abcdef0102030405"
+    assert rows[0].ScopeName == "checkout-lib"
+    assert rows[0].ScopeVersion == "1.2.3"
+    assert rows[0].EventName == "payment.failed"
+    assert !rows[0].Body.contains("alice@example.com")
+    assert rows[0].Body.contains("[REDACTED]")
+    assert rows[0].LogAttributes.len() == 2
+    assert rows[0].LogAttributes[1].value == "[REDACTED]"
+}
+
+test "OTLP protobuf transparently decompresses gzipped request bodies" {
+    let raw = build_sample_otlp_proto()
+    let gz = std.compress.gzip.compress_level(raw.view_of(), 6)
+    let filter = vein.pipe.compile_filter(vein.model.default_filter_config())?
+    let stats = vein.model.empty_stats()
+    let rows = decode_otlp_protobuf(gz.view_of(), filter, vein.model.default_redact_policy(), mut stats)?
+    assert rows.len() == 1
+    assert rows[0].ServiceName == "payments-api"
+}
+
+test "OTLP protobuf rejects truncated, varint-overflow, invalid-wire-type, and empty payloads" {
+    let filter = vein.pipe.compile_filter(vein.model.default_filter_config())?
+    let policy = vein.model.default_redact_policy()
+
+    // 1. Empty payload
+    let s1 = vein.model.empty_stats()
+    let empty: Vec<u8> = []
+    let r1 = try { decode_otlp_protobuf(empty.view_of(), filter, policy, mut s1)? }
+    assert r1.is_err()
+
+    // 2. Truncated length-delimited field (claims 500 bytes, only 3 follow)
+    let s2 = vein.model.empty_stats()
+    let trunc: Vec<u8> = [10, 244, 3, 1, 2, 3]
+    let r2 = try { decode_otlp_protobuf(trunc.view_of(), filter, policy, mut s2)? }
+    assert r2.is_err()
+
+    // 3. Varint overflow (>10 continuation bytes)
+    let s3 = vein.model.empty_stats()
+    let ovf: Vec<u8> = [128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1]
+    let r3 = try { decode_otlp_protobuf(ovf.view_of(), filter, policy, mut s3)? }
+    assert r3.is_err()
+
+    // 4. Invalid wire type 3 (deprecated group start)
+    let s4 = vein.model.empty_stats()
+    let bad_wt: Vec<u8> = [11, 0]
+    let r4 = try { decode_otlp_protobuf(bad_wt.view_of(), filter, policy, mut s4)? }
+    assert r4.is_err()
+
+    // 5. Truncated prefix of valid protobuf at every cut point fails safely without panicking
+    let valid = build_sample_otlp_proto()
+    let cut: u64 = 1
+    while cut < valid.len() {
+        let sc = vein.model.empty_stats()
+        let rc = try { decode_otlp_protobuf(valid.view_of()[0..cut], filter, policy, mut sc)? }
+        assert rc.is_err()
+        cut += 7
+    }
+}

@@ -1,3 +1,306 @@
 namespace vein
 
-pub fn main() -> u8 { 0 }
+// No-op sink for --dry-run and local pipeline benchmarking.
+priv layer DryRunSink: vein.sink.Sink {
+    fn write_batch(_batch: vein.model.EncodedBatch) fails { vein.model.SinkError } {
+        ()
+    }
+    fn name() -> str {
+        "dry-run"
+    }
+}
+
+pub struct CliConfig {
+    pub cmd: str,
+    pub input_path: str,
+    pub ch: vein.model.ClickHouseConfig,
+    pub filter: vein.model.FilterConfig,
+    pub policy: vein.model.RedactPolicy,
+    pub batch: vein.model.BatchConfig,
+    pub retry: vein.model.RetryConfig,
+    pub checkpoint_path: str,
+    pub dry_run: bool,
+    pub show_help: bool,
+    pub show_version: bool,
+}
+
+priv fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(key) ?? fallback.clone()
+}
+
+priv fn parse_format(s: str) -> vein.model.WireFormat {
+    match std.text.ascii_lower_str(s) {
+        "rowbinary" | "rb" => vein.model.WireFormat.RowBinary,
+        _ => vein.model.WireFormat.JsonEachRow,
+    }
+}
+
+priv fn parse_compression(s: str) -> vein.model.Compression {
+    match std.text.ascii_lower_str(s) {
+        "none" | "identity" => vein.model.Compression.None,
+        "lz4" => vein.model.Compression.Lz4,
+        _ => vein.model.Compression.Gzip,
+    }
+}
+
+pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
+    let ch = vein.model.ClickHouseConfig {
+        endpoint: env_or("VEIN_CLICKHOUSE_ENDPOINT", "http://127.0.0.1:8123"),
+        database: env_or("VEIN_CLICKHOUSE_DATABASE", "default"),
+        table: env_or("VEIN_CLICKHOUSE_TABLE", "otel_logs"),
+        user: env_or("VEIN_CLICKHOUSE_USER", "default"),
+        password: env_or("VEIN_CLICKHOUSE_PASSWORD", ""),
+        timeout_ms: 10000,
+    }
+    let filter = vein.model.default_filter_config()
+    let policy = vein.model.default_redact_policy()
+    let batch = vein.model.default_batch_config()
+    batch.format = parse_format(env_or("VEIN_FORMAT", "json"))
+    batch.compression = parse_compression(env_or("VEIN_COMPRESSION", "gzip"))
+    let retry = vein.model.default_retry_config()
+    retry.dlq_path = env_or("VEIN_DLQ_PATH", "")
+    let ckpt = env_or("VEIN_CHECKPOINT_PATH", "")
+
+    let cfg = CliConfig {
+        cmd: "help",
+        input_path: "",
+        ch: ch,
+        filter: filter,
+        policy: policy,
+        batch: batch,
+        retry: retry,
+        checkpoint_path: ckpt,
+        dry_run: false,
+        show_help: false,
+        show_version: false,
+    }
+
+    let n = args.len()
+    if n == 0 {
+        cfg.show_help = true
+        return cfg
+    }
+
+    let i: u64 = 0
+    let first = args[0]
+    if first == "-h" || first == "--help" || first == "help" {
+        cfg.show_help = true
+        return cfg
+    }
+    if first == "-V" || first == "--version" || first == "version" {
+        cfg.show_version = true
+        return cfg
+    }
+    if first == "ship" || first == "otlp" || first == "bench" || first == "check-config" {
+        cfg.cmd = first.clone()
+        i = 1
+    } else {
+        cfg.cmd = "ship"
+    }
+
+    while i < n {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.show_help = true
+        } else if a == "--dry-run" {
+            cfg.dry_run = true
+        } else if a == "--match-any" {
+            cfg.filter.match_any = true
+        } else if a == "--no-redact" {
+            cfg.policy.redact_emails = false
+            cfg.policy.redact_bearer_tokens = false
+            cfg.policy.redact_api_keys = false
+        } else if a == "--endpoint" && i + 1 < n {
+            i += 1
+            cfg.ch.endpoint = args[i].clone()
+        } else if a == "--database" && i + 1 < n {
+            i += 1
+            cfg.ch.database = args[i].clone()
+        } else if a == "--table" && i + 1 < n {
+            i += 1
+            cfg.ch.table = args[i].clone()
+        } else if a == "--user" && i + 1 < n {
+            i += 1
+            cfg.ch.user = args[i].clone()
+        } else if a == "--password" && i + 1 < n {
+            i += 1
+            cfg.ch.password = args[i].clone()
+        } else if a == "--format" && i + 1 < n {
+            i += 1
+            cfg.batch.format = parse_format(args[i])
+        } else if a == "--compression" && i + 1 < n {
+            i += 1
+            cfg.batch.compression = parse_compression(args[i])
+        } else if a == "--gzip-level" && i + 1 < n {
+            i += 1
+            let lv = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => 6,
+                std.Overflow { .. } => 6,
+            }
+            cfg.batch.gzip_level = if lv > 9 { 9 } else { lv.to_u8() }
+        } else if a == "--batch-rows" && i + 1 < n {
+            i += 1
+            cfg.batch.max_rows = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => 10000,
+                std.Overflow { .. } => 10000,
+            }
+        } else if a == "--batch-bytes" && i + 1 < n {
+            i += 1
+            cfg.batch.max_bytes = std.num.parse_u64(args[i]) catch {
+                std.Malformed { .. } => 4194304,
+                std.Overflow { .. } => 4194304,
+            }
+        } else if a == "--min-status" && i + 1 < n {
+            i += 1
+            cfg.filter.min_status = std.num.parse_i64(args[i]) catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+        } else if a == "--min-latency" && i + 1 < n {
+            i += 1
+            cfg.filter.min_latency_ms = std.num.parse_i64(args[i]) catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+        } else if a == "--min-severity" && i + 1 < n {
+            i += 1
+            let s = vein.model.parse_severity(args[i])
+            cfg.filter.min_severity = vein.model.severity_number(s)
+        } else if a == "--include" && i + 1 < n {
+            i += 1
+            cfg.filter.include_pattern = args[i].clone()
+        } else if a == "--exclude" && i + 1 < n {
+            i += 1
+            cfg.filter.exclude_pattern = args[i].clone()
+        } else if a == "--dlq" && i + 1 < n {
+            i += 1
+            cfg.retry.dlq_path = args[i].clone()
+        } else if a == "--checkpoint" && i + 1 < n {
+            i += 1
+            cfg.checkpoint_path = args[i].clone()
+        } else if !a.starts_with("-") && cfg.input_path.len() == 0 {
+            cfg.input_path = a.clone()
+        }
+        i += 1
+    }
+    cfg
+}
+
+priv fn print_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+}
+
+priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_out("vein 0.1.0 - high-throughput OTLP/NDJSON log gateway for ClickHouse\n\n")?
+    print_out("USAGE:\n")?
+    print_out("  vein ship [FILE] [OPTIONS]     Stream NDJSON file (or stdin) into ClickHouse\n")?
+    print_out("  vein otlp <FILE> [OPTIONS]     Ingest OTLP/HTTP JSON /v1/logs payload\n")?
+    print_out("  vein bench <FILE> [OPTIONS]    Run local pipeline throughput benchmark\n")?
+    print_out("  vein check-config [OPTIONS]    Validate resolved ClickHouse & pipeline config\n\n")?
+    print_out("OPTIONS:\n")?
+    print_out("  --endpoint URL                 ClickHouse HTTP endpoint (env: VEIN_CLICKHOUSE_ENDPOINT)\n")?
+    print_out("  --database DB                  ClickHouse database (env: VEIN_CLICKHOUSE_DATABASE)\n")?
+    print_out("  --table TABLE                  ClickHouse table (env: VEIN_CLICKHOUSE_TABLE)\n")?
+    print_out("  --user USER                    ClickHouse user (env: VEIN_CLICKHOUSE_USER)\n")?
+    print_out("  --password PASS                ClickHouse password (env: VEIN_CLICKHOUSE_PASSWORD)\n")?
+    print_out("  --format json|rowbinary        Wire format (default: json)\n")?
+    print_out("  --compression none|gzip|lz4    Batch compression (default: gzip)\n")?
+    print_out("  --batch-rows N                 Max rows per batch (default: 10000)\n")?
+    print_out("  --batch-bytes N                Max uncompressed bytes per batch (default: 4194304)\n")?
+    print_out("  --min-status N                 Filter minimum HTTP status\n")?
+    print_out("  --min-latency N                Filter minimum latency_ms\n")?
+    print_out("  --min-severity LVL             Filter minimum severity (info|warn|error|fatal)\n")?
+    print_out("  --match-any                    Use OR semantics across active filter predicates\n")?
+    print_out("  --include REGEX                Include regex on body/path/service\n")?
+    print_out("  --exclude REGEX                Exclude regex on body/path\n")?
+    print_out("  --checkpoint PATH              Offset checkpoint file for restart safety\n")?
+    print_out("  --dlq PATH                     Dead-letter queue path prefix on failed batches\n")?
+    print_out("  --no-redact                    Disable PII redaction\n")?
+    print_out("  --dry-run                      Execute full pipeline without HTTP POST\n")?
+}
+
+priv fn format_stats_line(s: vein.model.PipeStats, elapsed_ms: u64) -> str {
+    "lines_read=${s.lines_read} parsed=${s.lines_parsed} matched=${s.lines_matched} dropped=${s.lines_dropped} malformed=${s.lines_malformed} bytes_in=${s.bytes_in} bytes_out=${s.bytes_out} bytes_compressed=${s.bytes_compressed} batches_sent=${s.batches_sent} retried=${s.batches_retried} dlq=${s.batches_dlq} elapsed_ms=$elapsed_ms\n"
+}
+
+priv fn run_ship_with_sink(
+    cfg: CliConfig,
+    filter: vein.pipe.CompiledFilter,
+) -> vein.model.PipeStats needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if cfg.input_path.len() > 0 && cfg.input_path != "-" {
+        vein.tail.ship_file(
+            cfg.input_path,
+            cfg.checkpoint_path,
+            filter,
+            cfg.policy,
+            cfg.batch,
+            cfg.retry.clone(),
+        )?
+    } else {
+        vein.tail.ship_stdin(
+            filter,
+            cfg.policy,
+            cfg.batch,
+            cfg.retry.clone(),
+        )?
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, std.json.Bad } {
+    provide { std.sys.Host } {
+        let cfg = parse_cli(std.os.args())
+        if cfg.show_help {
+            print_help()?
+            return 0
+        }
+        if cfg.show_version {
+            print_out("vein 0.1.0 (blood 0.0.28)\n")?
+            return 0
+        }
+        if cfg.cmd == "check-config" {
+            let url = vein.sink.build_insert_url(cfg.ch, cfg.batch.format)
+            let pwd_state = if cfg.ch.password.len() > 0 { "set" } else { "empty" }
+            let comp = vein.model.compression_encoding(cfg.batch.compression)
+            let fmt = vein.model.wire_format_name(cfg.batch.format)
+            print_out("endpoint=${cfg.ch.endpoint}\ninsert_url=$url\nuser=${cfg.ch.user} password=$pwd_state\nformat=$fmt compression=$comp batch_rows=${cfg.batch.max_rows} batch_bytes=${cfg.batch.max_bytes}\n")?
+            return 0
+        }
+
+        let filter = vein.pipe.compile_filter(cfg.filter)?
+        let t0 = std.sys.Clock.now()
+
+        if cfg.cmd == "bench" || cfg.dry_run {
+            provide { DryRunSink } {
+                let stats = run_ship_with_sink(cfg, filter)?
+                let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
+                print_out(format_stats_line(stats, elapsed_ms))?
+            }
+            return 0
+        }
+
+        if cfg.cmd == "otlp" {
+            if cfg.input_path.len() == 0 {
+                std.sys.Stdio.eprintln("vein otlp: missing input file path")
+                return 2
+            }
+            let raw = std.sys.Fs.read(cfg.input_path)?
+            let ch_cfg = cfg.ch.clone()
+            provide { tls.Disabled, http.Client.Host, vein.sink.ClickHouse(move ch_cfg) } {
+                let batcher = vein.sink.Batcher.new(cfg.batch, cfg.retry.clone())
+                let stats = vein.model.empty_stats()
+                let _ = vein.tail.ingest_otlp_json(raw.view_of(), filter, cfg.policy, mut batcher, mut stats)?
+                let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
+                print_out(format_stats_line(stats, elapsed_ms))?
+            }
+            return 0
+        }
+
+        let ch_cfg = cfg.ch.clone()
+        provide { tls.Disabled, http.Client.Host, vein.sink.ClickHouse(move ch_cfg) } {
+            let stats = run_ship_with_sink(cfg, filter)?
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
+            print_out(format_stats_line(stats, elapsed_ms))?
+        }
+        0
+    }
+}

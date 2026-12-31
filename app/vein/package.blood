@@ -6,5 +6,8 @@ Package {
         Dep { name: "vein.pipe" }
         Dep { name: "vein.sink", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "vein.tail", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

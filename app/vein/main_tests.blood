@@ -1,0 +1,31 @@
+namespace vein
+
+test "parse_cli handles subcommands, flags, and defaults" {
+    provide { std.sys.Env.Test } {
+        let args = [
+            "ship",
+            "/var/log/app.ndjson",
+            "--endpoint", "http://ch.internal:8123",
+            "--database", "logs",
+            "--table", "events",
+            "--format", "rowbinary",
+            "--compression", "lz4",
+            "--min-status", "400",
+            "--min-latency", "500",
+            "--match-any",
+            "--dry-run",
+        ]
+        let cfg = parse_cli(args)
+        assert cfg.cmd == "ship"
+        assert cfg.input_path == "/var/log/app.ndjson"
+        assert cfg.ch.endpoint == "http://ch.internal:8123"
+        assert cfg.ch.database == "logs"
+        assert cfg.ch.table == "events"
+        assert cfg.batch.format == vein.model.WireFormat.RowBinary
+        assert cfg.batch.compression == vein.model.Compression.Lz4
+        assert cfg.filter.min_status == 400
+        assert cfg.filter.min_latency_ms == 500
+        assert cfg.filter.match_any
+        assert cfg.dry_run
+    }
+}

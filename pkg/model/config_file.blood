@@ -115,6 +115,16 @@ priv fn parse_toml_str_array(raw: str) -> Vec<str> fails { ConfigError } {
 }
 
 // Parse a chvein.toml configuration file into ServeConfig (fail-fast on unknown keys/sections).
+priv fn validate_toml_section(section: str) fails { ConfigError } {
+    match section {
+        "server" | "clickhouse" | "batch" | "filter" | "redact" | "retry" | "tail" => (),
+        _ => fail ConfigError.InvalidValue {
+            field: "toml",
+            detail: "unknown TOML section '[$section]' (expected server, clickhouse, batch, filter, redact, retry, or tail)",
+        },
+    }
+}
+
 pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
     let cfg = default_serve_config()
     let section = ""
@@ -124,14 +134,21 @@ pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
         if line.len() == 0 {
             continue
         }
-        if line.starts_with("[") && line.ends_with("]") {
+        if line.starts_with("[") {
+            if !line.ends_with("]") {
+                fail ConfigError.InvalidValue { field: "toml", detail: "invalid TOML section header '$line': missing closing ']'" }
+            }
             section = line[1..line.len() - 1].trim().clone()
+            if section.len() == 0 {
+                fail ConfigError.InvalidValue { field: "toml", detail: "invalid TOML: empty section header '[]'" }
+            }
+            validate_toml_section(section)?
             continue
         }
         let eq = line.find("=") catch {
             std.NotFound { .. } => fail ConfigError.InvalidValue {
                 field: "toml",
-                detail: "expected key = value line: '$line'",
+                detail: "invalid TOML: expected a section header or key = value, got '$line'",
             }
         }
         let key = line[0..eq].trim()
@@ -202,7 +219,10 @@ pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
             else if key == "checkpoint_path" { cfg.checkpoint_path = unquote_toml_str(val)? }
             else { fail ConfigError.InvalidValue { field: "tail.$key", detail: "unknown key" } }
         } else {
-            fail ConfigError.InvalidValue { field: section, detail: "unknown TOML section '[$section]'" }
+            fail ConfigError.InvalidValue {
+                field: "toml",
+                detail: "key '$key' must be inside a TOML section (expected server, clickhouse, batch, filter, redact, retry, or tail)",
+            }
         }
     }
     cfg

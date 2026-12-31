@@ -39,3 +39,22 @@ test "parse_toml_config rejects invalid format, compression, and schema values" 
     let bad_schema = "[batch]\nschema = \"custom\"\n"
     assert (try { parse_toml_config(bad_schema)? }).is_err()
 }
+
+priv fn toml_error(text: str) -> str {
+    let _ = parse_toml_config(text) catch {
+        e => return "$e",
+    }
+    ""
+}
+
+test "TOML diagnostics distinguish syntax errors and unknown sections" {
+    let invalid = ["this is not toml", "host = 'localhost'", "[server", "[]"]
+    for text in invalid {
+        let err = toml_error(text)
+        assert err.len() > 0
+        assert !err.contains("unknown TOML section")
+    }
+    assert toml_error("this is not toml").contains("invalid TOML")
+    assert toml_error("[unknown]").contains("unknown TOML section '[unknown]'")
+    assert toml_error("[unknown]\nkey = 1").contains("unknown TOML section '[unknown]'")
+}

@@ -22,14 +22,6 @@ priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 65 && b <= 90 { b + 32 } else { b }
 }
 
-priv fn is_ident_boundary_before(v: [u8], pos: u64) -> bool {
-    if pos == 0 {
-        return true
-    }
-    let prev = v[pos - 1]
-    !((prev >= 97 && prev <= 122) || (prev >= 65 && prev <= 90) || (prev >= 48 && prev <= 57) || prev == 95)
-}
-
 // Single-pass email redactor: avoids regex overhead on the hot path.
 pub fn redact_emails(s: str, replacement: str) -> str {
     if !s.contains("@") {
@@ -123,53 +115,89 @@ priv fn redact_prefix_token(s: str, prefix: str, keep_prefix: bool, min_tail: u6
     out.to_str() ?? s.clone()
 }
 
-// Redact common key=value secret patterns (case-insensitive key match, preserving key=).
-priv fn redact_kv_secret(s: str, key_eq_lower: str, replacement: str) -> str {
+priv fn match_secret_key_before_eq(v: [u8], eq_pos: u64) -> Option<u64> {
+    // Walk backwards from eq_pos over [a-zA-Z0-9_]
+    let start = eq_pos
+    while start > 0 {
+        let b = v[start - 1]
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 {
+            start -= 1
+        } else {
+            break
+        }
+    }
+    let klen = eq_pos - start
+    if klen < 5 || klen > 12 {
+        return .None
+    }
+    // Compare lowercase key against: token(5), secret(6), apikey(6), passwd(6), api_key(7), password(8), access_token(12)
+    let first = ascii_lower_byte(v[start])
+    if klen == 5 && first == 116 {
+        // token
+        if ascii_lower_byte(v[start+1]) == 111 && ascii_lower_byte(v[start+2]) == 107 && ascii_lower_byte(v[start+3]) == 101 && ascii_lower_byte(v[start+4]) == 110 {
+            return .Some(start)
+        }
+    } else if klen == 6 && first == 115 {
+        // secret
+        if ascii_lower_byte(v[start+1]) == 101 && ascii_lower_byte(v[start+2]) == 99 && ascii_lower_byte(v[start+3]) == 114 && ascii_lower_byte(v[start+4]) == 101 && ascii_lower_byte(v[start+5]) == 116 {
+            return .Some(start)
+        }
+    } else if klen == 6 && first == 97 {
+        // apikey
+        if ascii_lower_byte(v[start+1]) == 112 && ascii_lower_byte(v[start+2]) == 105 && ascii_lower_byte(v[start+3]) == 107 && ascii_lower_byte(v[start+4]) == 101 && ascii_lower_byte(v[start+5]) == 121 {
+            return .Some(start)
+        }
+    } else if klen == 6 && first == 112 {
+        // passwd
+        if ascii_lower_byte(v[start+1]) == 97 && ascii_lower_byte(v[start+2]) == 115 && ascii_lower_byte(v[start+3]) == 115 && ascii_lower_byte(v[start+4]) == 119 && ascii_lower_byte(v[start+5]) == 100 {
+            return .Some(start)
+        }
+    } else if klen == 7 && first == 97 {
+        // api_key
+        if ascii_lower_byte(v[start+1]) == 112 && ascii_lower_byte(v[start+2]) == 105 && ascii_lower_byte(v[start+3]) == 95 && ascii_lower_byte(v[start+4]) == 107 && ascii_lower_byte(v[start+5]) == 101 && ascii_lower_byte(v[start+6]) == 121 {
+            return .Some(start)
+        }
+    } else if klen == 8 && first == 112 {
+        // password
+        if ascii_lower_byte(v[start+1]) == 97 && ascii_lower_byte(v[start+2]) == 115 && ascii_lower_byte(v[start+3]) == 115 && ascii_lower_byte(v[start+4]) == 119 && ascii_lower_byte(v[start+5]) == 111 && ascii_lower_byte(v[start+6]) == 114 && ascii_lower_byte(v[start+7]) == 100 {
+            return .Some(start)
+        }
+    } else if klen == 12 && first == 97 {
+        // access_token
+        if ascii_lower_byte(v[start+1]) == 99 && ascii_lower_byte(v[start+2]) == 99 && ascii_lower_byte(v[start+3]) == 101 && ascii_lower_byte(v[start+4]) == 115 && ascii_lower_byte(v[start+5]) == 115 && ascii_lower_byte(v[start+6]) == 95 && ascii_lower_byte(v[start+7]) == 116 && ascii_lower_byte(v[start+8]) == 111 && ascii_lower_byte(v[start+9]) == 107 && ascii_lower_byte(v[start+10]) == 101 && ascii_lower_byte(v[start+11]) == 110 {
+            return .Some(start)
+        }
+    }
+    .None
+}
+
+// Single-pass key=value secret redactor: scans once for '=' and checks the preceding key name.
+priv fn redact_kv_secrets(s: str, replacement: str) -> str {
     let bytes = std.bytes.of_str(s)
     let v = bytes.view_of()
     let n = v.len()
-    let pbytes = std.bytes.of_str(key_eq_lower)
-    let pv = pbytes.view_of()
-    let plen = pv.len()
-    if n < plen + 1 {
-        return s.clone()
-    }
     let out = std.bytes.Bytes.with_capacity(n)
     let changed = false
     let i: u64 = 0
     while i < n {
-        let hit = false
-        if i + plen < n && is_ident_boundary_before(v, i) {
-            let k: u64 = 0
-            let eq = true
-            while k < plen {
-                if ascii_lower_byte(v[i + k]) != pv[k] {
-                    eq = false
-                    break
+        if v[i] == 61 && i + 1 < n {
+            if match_secret_key_before_eq(v, i) is .Some(_) {
+                let val_start = i + 1
+                let j = val_start
+                while j < n && is_kv_val_char(v[j]) {
+                    j += 1
                 }
-                k += 1
+                if j > val_start {
+                    out.push_byte(61)
+                    out.push_str(replacement)
+                    changed = true
+                    i = j
+                    continue
+                }
             }
-            hit = eq
         }
-        if hit {
-            let val_start = i + plen
-            let j = val_start
-            while j < n && is_kv_val_char(v[j]) {
-                j += 1
-            }
-            if j > val_start {
-                out.push_bytes(v[i..val_start])
-                out.push_str(replacement)
-                changed = true
-                i = j
-            } else {
-                out.push_byte(v[i])
-                i += 1
-            }
-        } else {
-            out.push_byte(v[i])
-            i += 1
-        }
+        out.push_byte(v[i])
+        i += 1
     }
     if !changed {
         return s.clone()
@@ -189,13 +217,7 @@ pub fn redact_text(input: str, policy: chvein.model.RedactPolicy) -> str {
         cur = redact_prefix_token(cur, "sk-", false, 12, policy.replacement)
         cur = redact_prefix_token(cur, "ghp_", false, 12, policy.replacement)
         if cur.contains("=") {
-            cur = redact_kv_secret(cur, "api_key=", policy.replacement)
-            cur = redact_kv_secret(cur, "apikey=", policy.replacement)
-            cur = redact_kv_secret(cur, "access_token=", policy.replacement)
-            cur = redact_kv_secret(cur, "token=", policy.replacement)
-            cur = redact_kv_secret(cur, "password=", policy.replacement)
-            cur = redact_kv_secret(cur, "passwd=", policy.replacement)
-            cur = redact_kv_secret(cur, "secret=", policy.replacement)
+            cur = redact_kv_secrets(cur, policy.replacement)
         }
     }
     cur

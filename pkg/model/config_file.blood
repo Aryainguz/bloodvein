@@ -27,7 +27,7 @@ pub fn default_serve_config() -> ServeConfig {
     ServeConfig {
         host: "0.0.0.0",
         port: 4318,
-        max_queue_rows: 200000,
+        max_queue_rows: 1000000,
         max_body_bytes: 16777216,
         workers: 0,
         create_table: false,

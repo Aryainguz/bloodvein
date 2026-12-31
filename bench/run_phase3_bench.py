@@ -2,12 +2,19 @@
 """Phase 3 Live ClickHouse 27.1 Benchmarks:
 1. Multi-core worker scaling (1, 2, 4, 8 workers) on 1M NDJSON logs (dry-run + live ClickHouse).
 2. Live OTLP/HTTP Protobuf + Gzip ingestion (100,000 and 1,000,000 logs into ClickStack otel_logs):
-   vein serve (sharded SO_REUSEPORT + pipelined flushers) vs OpenTelemetry Collector Contrib 0.167.0,
+   chvein serve (sharded SO_REUSEPORT + pipelined flushers) vs OpenTelemetry Collector Contrib 0.167.0,
    driven by identical 8-thread HTTP/1.1 keep-alive senders, 3-run median, row-count verified.
 """
+import os as _os
+_BENCH_DIR = _os.path.dirname(_os.path.abspath(__file__))
+_ROOT_DIR = _os.path.dirname(_BENCH_DIR)
+_CH_URL = _os.environ.get("CLICKHOUSE_URL", "http://127.0.0.1:8123")
+_BENCH_DB = _os.environ.get("CHVEIN_BENCH_DB", "chvein_bench")
+_TOOLS_DIR = _os.environ.get("BENCH_TOOLS_DIR", "/tmp/bench-tools")
+
 import concurrent.futures, csv, gzip, http.client, os, queue, signal, socket, statistics, struct, subprocess, time, urllib.request
 
-CH = "http://127.0.0.1:18123"
+CH = _CH_URL
 
 def ch(sql):
     req = urllib.request.Request(f"{CH}/", data=sql.encode(), method="POST")
@@ -32,10 +39,10 @@ for mode in ["dry-run", "live-ch"]:
         walls, cpus, rsss = [], [], []
         for _ in range(3):
             if mode == "live-ch":
-                ch("TRUNCATE TABLE default.otel_logs")
+                ch(f"TRUNCATE TABLE {_BENCH_DB}.otel_logs")
             cmd = [
-                "/workspace/vein/bin/vein-native", "ship", "/workspace/vein/bench/logs_1m.ndjson",
-                "--endpoint", CH, "--table", "otel_logs",
+                _os.path.join(_ROOT_DIR, "bin", "chchvein-native"), "ship", _os.path.join(_BENCH_DIR, "logs_1m.ndjson"),
+                "--endpoint", CH, "--database", _BENCH_DB, "--table", "otel_logs", "--schema", "compact",
                 "--format", "rowbinary", "--compression", "lz4",
                 "--batch-rows", "100000", "--batch-bytes", "67108864",
                 "--min-status", "400", "--min-latency", "500", "--min-severity", "error", "--match-any",
@@ -46,7 +53,7 @@ for mode in ["dry-run", "live-ch"]:
             wall, cpu, rss, _ = run_measured(cmd)
             walls.append(wall); cpus.append(cpu); rsss.append(rss)
         if mode == "live-ch":
-            cnt = int(ch("SELECT count() FROM default.otel_logs"))
+            cnt = int(ch(f"SELECT count() FROM {_BENCH_DB}.otel_logs"))
             assert cnt == 567405, f"expected 567405, got {cnt}"
         med_w = statistics.median(walls)
         rec = {
@@ -60,7 +67,7 @@ for mode in ["dry-run", "live-ch"]:
         scaling_rows.append(rec)
         print(f"  {mode:7s} workers={w}: med={rec['median_ms']:6.1f}ms ({rec['min_ms']}/{rec['max_ms']}) | {rec['rows_per_sec']:>9,} rows/s | {rec['mib_per_sec']:5.1f} MiB/s | CPU={rec['cpu_sec']}s | RSS={rec['peak_rss_mib']} MiB", flush=True)
 
-with open("/workspace/vein/bench/results_worker_scaling.csv", "w", newline="") as f:
+with open(_os.path.join(_BENCH_DIR, "results_worker_scaling.csv"), "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(scaling_rows[0].keys()))
     w.writeheader()
     w.writerows(scaling_rows)
@@ -198,6 +205,7 @@ def bench_otlp_collector(name, table, port, start_cmd, bin_path, payloads, total
     rec = {
         "scale": f"{total_rows // 1000}k" if total_rows < 1_000_000 else f"{total_rows // 1_000_000}M",
         "collector": name,
+        "collector": name,
         "rows": total_rows,
         "median_ms": round(med_w, 1), "min_ms": round(min(walls), 1), "max_ms": round(max(walls), 1),
         "send_ms": round(med_s, 1),
@@ -246,31 +254,31 @@ for scale_label, num_reqs in [("100k", 100), ("1M", 1000)]:
     print(f"\n=== PART 2 ({scale_label}): LIVE OTLP/HTTP PROTOBUF+GZIP ({total_rows:,} LOGS, {wire_mib:.2f} MiB wire, 8 keep-alive senders, 3-run median) ===", flush=True)
 
     otlp_results.append(bench_otlp_collector(
-        "vein serve (RowBinary+LZ4, PII redact)",
+        "chvein serve (RowBinary+LZ4, PII redact)",
         "bench_otlp_vein", 14318,
         [
-            "/workspace/vein/bin/vein-native", "serve",
+            _os.path.join(_ROOT_DIR, "bin", "chchvein-native"), "serve",
             "--listen", "127.0.0.1:14318",
-            "--endpoint", CH, "--table", "bench_otlp_vein",
+            "--endpoint", CH, "--database", _BENCH_DB, "--table", "bench_otlp_chvein",
             "--schema", "clickstack", "--format", "rowbinary", "--compression", "lz4",
             "--batch-rows", "50000", "--batch-bytes", "33554432", "--flush-ms", "200", "--create-table",
         ],
-        "/workspace/vein/bin/vein-native",
+        _os.path.join(_ROOT_DIR, "bin", "chchvein-native"),
         payloads, total_rows,
         health_url="http://127.0.0.1:14318/healthz",
     ))
 
     otlp_results.append(bench_otlp_collector(
-        "vein serve (RowBinary+LZ4, no-redact)",
+        "chvein serve (RowBinary+LZ4, no-redact)",
         "bench_otlp_vein_nr", 14319,
         [
-            "/workspace/vein/bin/vein-native", "serve",
+            _os.path.join(_ROOT_DIR, "bin", "chchvein-native"), "serve",
             "--listen", "127.0.0.1:14319",
-            "--endpoint", CH, "--table", "bench_otlp_vein_nr",
+            "--endpoint", CH, "--database", _BENCH_DB, "--table", "bench_otlp_chvein_nr",
             "--schema", "clickstack", "--format", "rowbinary", "--compression", "lz4",
             "--batch-rows", "50000", "--batch-bytes", "33554432", "--flush-ms", "200", "--create-table", "--no-redact",
         ],
-        "/workspace/vein/bin/vein-native",
+        _os.path.join(_ROOT_DIR, "bin", "chchvein-native"),
         payloads, total_rows,
         health_url="http://127.0.0.1:14319/healthz",
     ))
@@ -278,12 +286,12 @@ for scale_label, num_reqs in [("100k", 100), ("1M", 1000)]:
     otlp_results.append(bench_otlp_collector(
         "OTelCol Contrib 0.167.0 (otlp->ch TCP+LZ4)",
         "bench_otlp_otel", 14320,
-        ["/tmp/bench-tools/otelcol-contrib", "--config", otel_cfg],
-        "/tmp/bench-tools/otelcol-contrib",
+        [_os.path.join(_TOOLS_DIR, "otelcol-contrib"), "--config", otel_cfg],
+        _os.path.join(_TOOLS_DIR, "otelcol-contrib"),
         payloads, total_rows,
     ))
 
-with open("/workspace/vein/bench/results_otlp_protobuf.csv", "w", newline="") as f:
+with open(_os.path.join(_BENCH_DIR, "results_otlp_protobuf.csv"), "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(otlp_results[0].keys()))
     w.writeheader()
     w.writerows(otlp_results)

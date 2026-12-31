@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Multi-size live ClickHouse 27.1 benchmark matrix (10k, 100k, 1M, 5M logs)."""
+import os as _os
+_BENCH_DIR = _os.path.dirname(_os.path.abspath(__file__))
+_ROOT_DIR = _os.path.dirname(_BENCH_DIR)
+_CH_URL = _os.environ.get("CLICKHOUSE_URL", "http://127.0.0.1:8123")
+_BENCH_DB = _os.environ.get("CHVEIN_BENCH_DB", "chvein_bench")
+_TOOLS_DIR = _os.environ.get("BENCH_TOOLS_DIR", "/tmp/bench-tools")
+
 import os, subprocess, time, statistics, csv, urllib.request, re
 
-CH_URL = "http://127.0.0.1:18123"
+CH_URL = _CH_URL
 DATASETS = [
-    ("10k",  "/workspace/vein/bench/logs_10k.ndjson",  10_000,    3),
-    ("100k", "/workspace/vein/bench/logs_100k.ndjson", 100_000,   3),
-    ("1M",   "/workspace/vein/bench/logs_1m.ndjson",   1_000_000, 3),
-    ("5M",   "/workspace/vein/bench/logs_5m.ndjson",   5_000_000, 3),
+    ("10k",  _os.path.join(_BENCH_DIR, "logs_10k.ndjson"),  10_000,    3),
+    ("100k", _os.path.join(_BENCH_DIR, "logs_100k.ndjson"), 100_000,   3),
+    ("1M",   _os.path.join(_BENCH_DIR, "logs_1m.ndjson"),   1_000_000, 3),
+    ("5M",   _os.path.join(_BENCH_DIR, "logs_5m.ndjson"),   5_000_000, 3),
 ]
 
 def ch_post(sql):
@@ -16,10 +23,10 @@ def ch_post(sql):
         return r.read().decode().strip()
 
 def ch_count():
-    return int(ch_post("SELECT count() FROM default.otel_logs"))
+    return int(ch_post(f"SELECT count() FROM {_BENCH_DB}.otel_logs"))
 
 def ch_truncate():
-    ch_post("TRUNCATE TABLE default.otel_logs")
+    ch_post(f"TRUNCATE TABLE {_BENCH_DB}.otel_logs")
 
 def run_with_rusage(cmd):
     r_fd, w_fd = os.pipe()
@@ -47,12 +54,12 @@ BATCH_BYTES = "33554432"
 
 def targets_for(path, size_label):
     t = [
-        ("vein-native (RowBinary+LZ4)",  ["/workspace/vein/bin/vein-native", "ship", path, "--endpoint", CH_URL, "--format", "rowbinary", "--compression", "lz4",  "--batch-rows", BATCH_ROWS, "--batch-bytes", BATCH_BYTES, "--min-status", "400", "--min-latency", "500", "--min-severity", "error", "--match-any"], "/workspace/vein/bin/vein-native"),
-        ("vein-native (RowBinary+None)", ["/workspace/vein/bin/vein-native", "ship", path, "--endpoint", CH_URL, "--format", "rowbinary", "--compression", "none", "--batch-rows", BATCH_ROWS, "--batch-bytes", BATCH_BYTES, "--min-status", "400", "--min-latency", "500", "--min-severity", "error", "--match-any"], "/workspace/vein/bin/vein-native"),
-        ("vein-native (JSON+Gzip6)",     ["/workspace/vein/bin/vein-native", "ship", path, "--endpoint", CH_URL, "--format", "json",      "--compression", "gzip", "--batch-rows", BATCH_ROWS, "--batch-bytes", BATCH_BYTES, "--min-status", "400", "--min-latency", "500", "--min-severity", "error", "--match-any"], "/workspace/vein/bin/vein-native"),
-        ("vein-generic (JSON+Gzip6)",    ["/workspace/vein/bin/vein-generic","ship", path, "--endpoint", CH_URL, "--format", "json",      "--compression", "gzip", "--batch-rows", BATCH_ROWS, "--batch-bytes", BATCH_BYTES, "--min-status", "400", "--min-latency", "500", "--min-severity", "error", "--match-any"], "/workspace/vein/bin/vein-generic"),
-        ("Go 1.27 (JSON+Gzip6)",         ["/workspace/vein/bin/go_shipper",  path, CH_URL, BATCH_ROWS], "/workspace/vein/bin/go_shipper"),
-        ("Rust 1.85 native (JSON+Gzip6)",["/workspace/vein/bin/rust_shipper_native", path, CH_URL, BATCH_ROWS], "/workspace/vein/bin/rust_shipper_native"),
+        ("chvein-native (RowBinary+LZ4)",  [_os.path.join(_ROOT_DIR, "bin", "chchvein-native"), "ship", path, "--endpoint", CH_URL, "--database", _BENCH_DB, "--schema", "compact", "--format", "rowbinary", "--compression", "lz4",  "--batch-rows", BATCH_ROWS, "--batch-bytes", BATCH_BYTES, "--min-status", "400", "--min-latency", "500", "--min-severity", "error", "--match-any"], _os.path.join(_ROOT_DIR, "bin", "chchvein-native")),
+        ("chvein-native (RowBinary+None)", [_os.path.join(_ROOT_DIR, "bin", "chchvein-native"), "ship", path, "--endpoint", CH_URL, "--database", _BENCH_DB, "--schema", "compact", "--format", "rowbinary", "--compression", "none", "--batch-rows", BATCH_ROWS, "--batch-bytes", BATCH_BYTES, "--min-status", "400", "--min-latency", "500", "--min-severity", "error", "--match-any"], _os.path.join(_ROOT_DIR, "bin", "chchvein-native")),
+        ("chvein-native (JSON+Gzip6)",     [_os.path.join(_ROOT_DIR, "bin", "chchvein-native"), "ship", path, "--endpoint", CH_URL, "--database", _BENCH_DB, "--schema", "compact", "--format", "json",      "--compression", "gzip", "--batch-rows", BATCH_ROWS, "--batch-bytes", BATCH_BYTES, "--min-status", "400", "--min-latency", "500", "--min-severity", "error", "--match-any"], _os.path.join(_ROOT_DIR, "bin", "chchvein-native")),
+        ("chvein-generic (JSON+Gzip6)",    [_os.path.join(_ROOT_DIR, "bin", "chchvein-generic"),"ship", path, "--endpoint", CH_URL, "--database", _BENCH_DB, "--schema", "compact", "--format", "json",      "--compression", "gzip", "--batch-rows", BATCH_ROWS, "--batch-bytes", BATCH_BYTES, "--min-status", "400", "--min-latency", "500", "--min-severity", "error", "--match-any"], _os.path.join(_ROOT_DIR, "bin", "chchvein-generic")),
+        ("Go 1.27 (JSON+Gzip6)",         [_os.path.join(_ROOT_DIR, "bin", "go_shipper"),  path, CH_URL, BATCH_ROWS], _os.path.join(_ROOT_DIR, "bin", "go_shipper")),
+        ("Rust 1.85 native (JSON+Gzip6)",[_os.path.join(_ROOT_DIR, "bin", "rust_shipper_native"), path, CH_URL, BATCH_ROWS], _os.path.join(_ROOT_DIR, "bin", "rust_shipper_native")),
     ]
     if size_label == "5M":
         # Keep 5M focused on the 4 core comparisons so total runtime stays crisp
@@ -62,7 +69,7 @@ def targets_for(path, size_label):
 rows_out = []
 for label, path, n_lines, reps in DATASETS:
     if not os.path.exists(path):
-        subprocess.run(["node", "/workspace/vein/bench/gen_logs.mjs", path, str(n_lines)], check=True)
+        subprocess.run(["node", _os.path.join(_BENCH_DIR, "gen_logs.mjs"), path, str(n_lines)], check=True)
     mib = os.path.getsize(path) / (1024 * 1024)
     print(f"\n=== DATASET {label} ({n_lines:,} lines, {mib:.2f} MiB) -> LIVE ClickHouse 27.1 ===")
     print(f"{'Implementation':<32} {'Med(ms)':>8} {'Min/Max':>15} {'MiB/s':>7} {'Rows/s':>10} {'CPU(s)':>7} {'RSS(MiB)':>9} {'p50/p99':>11} {'CH Rows':>10}")
@@ -112,7 +119,7 @@ for label, path, n_lines, reps in DATASETS:
         lat_str = f"{p50_ms:.0f}/{p99_ms:.0f}ms" if p50_ms is not None else "n/a"
         print(f"{name:<32} {rec['median_ms']:>8.1f} {rec['min_ms']:>7.1f}/{rec['max_ms']:<7.1f} {rec['mib_per_s']:>7.1f} {rec['rows_per_s']:>10,} {rec['cpu_s']:>7.2f} {rec['peak_rss_mib']:>9.1f} {lat_str:>11} {last_cnt:>10,}")
 
-csv_path = "/workspace/vein/bench/results_live_matrix.csv"
+csv_path = _os.path.join(_BENCH_DIR, "results_live_matrix.csv")
 with open(csv_path, "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(rows_out[0].keys()))
     w.writeheader()

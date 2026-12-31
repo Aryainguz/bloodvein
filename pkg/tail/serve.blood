@@ -1,6 +1,6 @@
 namespace chvein.tail
 
-const FLUSH_CHANNEL_CAP: u64 = 16
+const FLUSH_CHANNEL_CAP: u64 = 32
 
 // Structured JSON self-logging to stderr (never pollutes stdout).
 pub fn log_event(level: str, msg: str, detail: str) needs { std.sys.Clock, std.sys.Stdio } {

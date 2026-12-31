@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """Benchmark official Vector 0.64.0 and OTel Collector Contrib 0.167.0 into live ClickHouse 27.1."""
+import os as _os
+_BENCH_DIR = _os.path.dirname(_os.path.abspath(__file__))
+_ROOT_DIR = _os.path.dirname(_BENCH_DIR)
+_CH_URL = _os.environ.get("CLICKHOUSE_URL", "http://127.0.0.1:8123")
+_BENCH_DB = _os.environ.get("CHVEIN_BENCH_DB", "chvein_bench")
+_TOOLS_DIR = _os.environ.get("BENCH_TOOLS_DIR", "/tmp/bench-tools")
+
 import os, subprocess, time, statistics, csv, shutil, urllib.request
 
-CH_URL = "http://127.0.0.1:18123"
+CH_URL = _CH_URL
 
 def ch_post(sql):
     req = urllib.request.Request(CH_URL + "/", data=sql.encode(), method="POST")
     with urllib.request.urlopen(req, timeout=60) as r:
         return r.read().decode().strip()
 
-def ch_count(table="default.otel_logs"):
+def ch_count(table=f"{_BENCH_DB}.otel_logs"):
     return int(ch_post(f"SELECT count() FROM {table}"))
 
-def ch_truncate(table="default.otel_logs"):
+def ch_truncate(table=f"{_BENCH_DB}.otel_logs"):
     ch_post(f"TRUNCATE TABLE {table}")
 
 def proc_stats(pid):
@@ -36,8 +43,8 @@ results = []
 
 # 1. Benchmark Vector 0.64.0 on 100k and 1M into default.otel_logs (exact parity: filter + redact + Gzip + 50k batch)
 for label, path, n_lines, expected in [
-    ("100k", "/workspace/vein/bench/logs_100k.ndjson", 100_000, 56_995),
-    ("1M",   "/workspace/vein/bench/logs_1m.ndjson",   1_000_000, 567_405),
+    ("100k", _os.path.join(_BENCH_DIR, "logs_100k.ndjson"), 100_000, 56_995),
+    ("1M",   _os.path.join(_BENCH_DIR, "logs_1m.ndjson"),   1_000_000, 567_405),
 ]:
     mib = os.path.getsize(path) / (1024 * 1024)
     times, rsses, cpus = [], [], []
@@ -94,9 +101,9 @@ batch.timeout_secs = 1
 """
         with open("/tmp/vec-bench.toml", "w") as f:
             f.write(cfg)
-        ch_truncate("default.otel_logs")
+        ch_truncate(f"{_BENCH_DB}.otel_logs")
         t0 = time.perf_counter()
-        p = subprocess.Popen(["/tmp/bench-tools/vector", "--config", "/tmp/vec-bench.toml", "--quiet"],
+        p = subprocess.Popen([_os.path.join(_TOOLS_DIR, "vector"), "--config", "/tmp/vec-bench.toml", "--quiet"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         max_rss = 0.0
         last_cpu = 0.0
@@ -104,7 +111,7 @@ batch.timeout_secs = 1
             r, c = proc_stats(p.pid)
             max_rss = max(max_rss, r)
             last_cpu = max(last_cpu, c)
-            cnt = ch_count("default.otel_logs")
+            cnt = ch_count(f"{_BENCH_DB}.otel_logs")
             if cnt >= expected:
                 el = time.perf_counter() - t0
                 last_cnt = cnt
@@ -130,7 +137,7 @@ batch.timeout_secs = 1
         "rows_per_s": int(n_lines / med_s),
         "cpu_s": round(statistics.median(cpus), 2),
         "peak_rss_mib": round(statistics.median(rsses), 1),
-        "bin_mib": round(os.path.getsize("/tmp/bench-tools/vector") / (1024 * 1024), 1),
+        "bin_mib": round(os.path.getsize(_os.path.join(_TOOLS_DIR, "vector")) / (1024 * 1024), 1),
         "ch_rows_verified": last_cnt,
     }
     results.append(rec)
@@ -139,8 +146,8 @@ batch.timeout_secs = 1
 # 2. Benchmark official OpenTelemetry Collector Contrib 0.167.0 (Go) on 100k logs into ClickHouse
 # Note: OTel Collector clickhouse exporter creates its own otel_logs_otel table automatically via clickhouse://127.0.0.1:19000
 for label, path, n_lines in [
-    ("100k", "/workspace/vein/bench/logs_100k.ndjson", 100_000),
-    ("1M",   "/workspace/vein/bench/logs_1m.ndjson",   1_000_000),
+    ("100k", _os.path.join(_BENCH_DIR, "logs_100k.ndjson"), 100_000),
+    ("1M",   _os.path.join(_BENCH_DIR, "logs_1m.ndjson"),   1_000_000),
 ]:
     mib = os.path.getsize(path) / (1024 * 1024)
     times, rsses, cpus = [], [], []
@@ -184,7 +191,7 @@ service:
         with open("/tmp/otel-bench.yaml", "w") as f:
             f.write(otel_cfg)
         t0 = time.perf_counter()
-        p = subprocess.Popen(["/tmp/bench-tools/otelcol-contrib", "--config=/tmp/otel-bench.yaml"],
+        p = subprocess.Popen([_os.path.join(_TOOLS_DIR, "otelcol-contrib"), "--config=/tmp/otel-bench.yaml"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         max_rss = 0.0
         last_cpu = 0.0
@@ -198,36 +205,3 @@ service:
                 cnt = 0
             if cnt >= n_lines:
                 el = time.perf_counter() - t0
-                last_cnt = cnt
-                break
-            if p.poll() is not None or (time.perf_counter() - t0) > 60:
-                el = time.perf_counter() - t0
-                last_cnt = cnt
-                break
-            time.sleep(0.1)
-        p.terminate()
-        _, err = p.communicate(timeout=10)
-        if last_cnt < n_lines:
-            print(f"OTelCol {label} run {run_i} got {last_cnt}/{n_lines}, stderr: {err.decode()[:400]}")
-        times.append(el); rsses.append(max_rss); cpus.append(last_cpu)
-    med_s = statistics.median(times)
-    rec = {
-        "dataset": label, "input_lines": n_lines, "input_mib": round(mib, 2),
-        "implementation": "OTel Collector Contrib 0.167.0 (Go, TCP+LZ4)",
-        "median_ms": round(med_s * 1000, 1),
-        "min_ms": round(min(times) * 1000, 1),
-        "max_ms": round(max(times) * 1000, 1),
-        "mib_per_s": round(mib / med_s, 1),
-        "rows_per_s": int(n_lines / med_s),
-        "cpu_s": round(statistics.median(cpus), 2),
-        "peak_rss_mib": round(statistics.median(rsses), 1),
-        "bin_mib": round(os.path.getsize("/tmp/bench-tools/otelcol-contrib") / (1024 * 1024), 1),
-        "ch_rows_verified": last_cnt,
-    }
-    results.append(rec)
-    print(f"OTelCol {label}: med={rec['median_ms']}ms ({rec['min_ms']}/{rec['max_ms']}) | {rec['rows_per_s']:,} rows/s | {rec['mib_per_s']} MiB/s | CPU={rec['cpu_s']}s | RSS={rec['peak_rss_mib']} MiB | CH={last_cnt:,}")
-
-with open("/workspace/vein/bench/results_live_collectors.csv", "w", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=list(results[0].keys()))
-    w.writeheader()
-    w.writerows(results)

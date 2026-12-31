@@ -1,11 +1,26 @@
 namespace vein.tail
 
 const CHUNK_BYTES: u64 = 1048576
+const MAX_LINE_BYTES: u64 = 1048576
+
+pub struct ShipReport {
+    pub stats: vein.model.PipeStats,
+    pub p50_us: u64,
+    pub p99_us: u64,
+    pub p999_us: u64,
+    pub stopped_by_signal: bool,
+}
+
+priv fn signal_pending(watcher: view std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let sig = std.sys.Signals.try_recv(watcher) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    sig.is_some()
+}
 
 // Stream complete newline-delimited JSON lines from a file in 1 MiB chunks
 // starting at its saved checkpoint offset. Bounded RSS regardless of file size.
-// Only advances the checkpoint after a batch flushes cleanly (or spills to DLQ).
-// Incomplete trailing lines (no trailing newline) are left for the next tail cycle.
+// On SIGINT/SIGTERM, drains in-flight batch, checkpoints offset, and exits cleanly.
 pub fn ship_file(
     path: str,
     ckpt_path: str,
@@ -13,18 +28,32 @@ pub fn ship_file(
     policy: vein.model.RedactPolicy,
     bcfg: vein.model.BatchConfig,
     move rcfg: vein.model.RetryConfig,
-) -> vein.model.PipeStats needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+) -> ShipReport needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
+    let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.Signals.close(move sig_watcher)?
+    ship_file_watched(path, ckpt_path, filter, policy, bcfg, move rcfg, sig_watcher)?
+}
+
+pub fn ship_file_watched(
+    path: str,
+    ckpt_path: str,
+    filter: vein.pipe.CompiledFilter,
+    policy: vein.model.RedactPolicy,
+    bcfg: vein.model.BatchConfig,
+    move rcfg: vein.model.RetryConfig,
+    sig_watcher: view std.sys.SignalWatcher,
+) -> ShipReport needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
     let st = std.sys.Fs.lstat(path)?
     let total = st.len
     let start_offset = load_offset(ckpt_path, path)?
     if start_offset > total {
-        // File was rotated/truncated; restart from 0.
+        // File was rotated or truncated; restart cleanly from 0.
         start_offset = 0
     }
 
     let stats = vein.model.empty_stats()
     if start_offset >= total {
-        return stats
+        return ShipReport { stats: stats, p50_us: 0, p99_us: 0, p999_us: 0, stopped_by_signal: false }
     }
 
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
@@ -35,8 +64,13 @@ pub fn ship_file(
     let read_cursor = start_offset
     let stream_offset = start_offset
     let committed_offset = start_offset
+    let stopped = false
 
     while read_cursor < total {
+        if signal_pending(sig_watcher) {
+            stopped = true
+            break
+        }
         let remaining = total - read_cursor
         let to_read = if remaining > CHUNK_BYTES { CHUNK_BYTES } else { remaining }
         let chunk = std.sys.Fs.read_exact_at(fd, read_cursor, to_read)?
@@ -82,13 +116,25 @@ pub fn ship_file(
                 let _ = batcher.flush(mut stats)?
                 committed_offset = stream_offset
                 save_offset(ckpt_path, path, committed_offset)?
+                if signal_pending(sig_watcher) {
+                    stopped = true
+                    break
+                }
             }
         }
 
+        if stopped {
+            break
+        }
         if consumed > 0 {
             let rem = v[consumed..len].to_vec()
             carry.clear()
             carry.push_bytes(rem.view_of())
+        } else if carry.len() > MAX_LINE_BYTES {
+            // Bound memory on pathological newline-free input.
+            stream_offset += carry.len()
+            carry.clear()
+            stats.lines_malformed += 1
         }
     }
 
@@ -98,7 +144,14 @@ pub fn ship_file(
     if stream_offset > committed_offset {
         save_offset(ckpt_path, path, stream_offset)?
     }
-    stats
+    let (p50, p99, p999) = batcher.latency_summary_us()
+    ShipReport {
+        stats: stats,
+        p50_us: p50,
+        p99_us: p99,
+        p999_us: p999,
+        stopped_by_signal: stopped,
+    }
 }
 
 // Stream NDJSON from stdin in chunks, carrying partial lines across read boundaries.
@@ -107,13 +160,21 @@ pub fn ship_stdin(
     policy: vein.model.RedactPolicy,
     bcfg: vein.model.BatchConfig,
     move rcfg: vein.model.RetryConfig,
-) -> vein.model.PipeStats needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+) -> ShipReport needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
     let stats = vein.model.empty_stats()
+    let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.Signals.close(move sig_watcher)?
+
     let batcher = vein.sink.Batcher.new(bcfg, move rcfg)
     let carry = std.bytes.Bytes.with_capacity(65536)
     let chunk = std.bytes.Bytes.with_capacity(65536)
+    let stopped = false
 
     while true {
+        if signal_pending(sig_watcher) {
+            stopped = true
+            break
+        }
         chunk.clear()
         let n = std.sys.Stdio.read_in(mut chunk)?
         if n == 0 {
@@ -161,10 +222,13 @@ pub fn ship_stdin(
             let rem = v[consumed..len].to_vec()
             carry.clear()
             carry.push_bytes(rem.view_of())
+        } else if carry.len() > MAX_LINE_BYTES {
+            carry.clear()
+            stats.lines_malformed += 1
         }
     }
 
-    if carry.len() > 0 {
+    if carry.len() > 0 && !stopped {
         let emitted = vein.pipe.process_line(
             carry.view_of(),
             filter,
@@ -180,5 +244,12 @@ pub fn ship_stdin(
     if batcher.pending_rows > 0 {
         let _ = batcher.flush(mut stats)?
     }
-    stats
+    let (p50, p99, p999) = batcher.latency_summary_us()
+    ShipReport {
+        stats: stats,
+        p50_us: p50,
+        p99_us: p99,
+        p999_us: p999,
+        stopped_by_signal: stopped,
+    }
 }

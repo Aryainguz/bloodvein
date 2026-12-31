@@ -1,5 +1,14 @@
 namespace vein.tail
 
+pub const MAX_OTLP_PAYLOAD_BYTES: u64 = 16777216
+
+@derive(Eq, Show)
+pub enum OtlpError {
+    EmptyPayload,
+    PayloadTooLarge { bytes: u64, limit: u64 },
+    InvalidJson { detail: str },
+}
+
 @derive(std.Json)
 pub struct OtlpAnyValue {
     pub stringValue: Option<str>,
@@ -65,8 +74,16 @@ pub fn ingest_otlp_json(
     policy: vein.model.RedactPolicy,
     mut batcher: vein.sink.Batcher,
     mut stats: vein.model.PipeStats,
-) -> u64 needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
-    let req = std.json.decode_bytes<OtlpExportLogsRequest>(payload)?
+) -> u64 needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { OtlpError, std.sys.IoError } {
+    if payload.len() == 0 {
+        fail OtlpError.EmptyPayload
+    }
+    if payload.len() > MAX_OTLP_PAYLOAD_BYTES {
+        fail OtlpError.PayloadTooLarge { bytes: payload.len(), limit: MAX_OTLP_PAYLOAD_BYTES }
+    }
+    let req = std.json.decode_bytes<OtlpExportLogsRequest>(payload) catch {
+        e => fail OtlpError.InvalidJson { detail: "$e" }
+    }
     let emitted: u64 = 0
     let .Some(rlogs) = req.resourceLogs else {
         return 0

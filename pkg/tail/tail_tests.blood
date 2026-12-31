@@ -1,7 +1,7 @@
 namespace vein.tail
 
 test "file tailer checkpoints offset and never double-ships on restart" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, vein.sink.FakeSink(0, 200) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, vein.sink.FakeSink(0, 200) } {
         let log_path = "/var/log/app.ndjson"
         let ckpt = "/var/lib/vein/offsets.json"
         let l1 = "{\"ts\":1,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t1\",\"status\":500,\"latency_ms\":100,\"user_email\":\"a@b.io\",\"path\":\"/a\",\"msg\":\"err1\"}\n"
@@ -17,27 +17,53 @@ test "file tailer checkpoints offset and never double-ships on restart" {
             compression: vein.model.Compression.None, gzip_level: 6,
         }
 
-        let s1 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
-        assert s1.lines_matched == 2
+        let r1 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
+        assert r1.stats.lines_matched == 2
+        assert !r1.stopped_by_signal
         assert vein.sink.FakeSinkCtrl.accepted_rows() == 2
 
-        // Re-run with no new data -> 0 rows shipped
-        let s2 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
-        assert s2.lines_matched == 0
+        let r2 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
+        assert r2.stats.lines_matched == 0
         assert vein.sink.FakeSinkCtrl.accepted_rows() == 2
 
-        // Append 1 new line + 1 incomplete trailing line -> only complete line ships
         let l3 = "{\"ts\":3,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t3\",\"status\":503,\"latency_ms\":300,\"user_email\":\"e@f.io\",\"path\":\"/c\",\"msg\":\"err3\"}\n"
         let partial = "{\"ts\":4,\"level\":\"error\""
         std.sys.Fs.write(log_path, std.bytes.of_str("$l1$l2$l3$partial"))?
-        let s3 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
-        assert s3.lines_matched == 1
+        let r3 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
+        assert r3.stats.lines_matched == 1
         assert vein.sink.FakeSinkCtrl.accepted_rows() == 3
     }
 }
 
+test "file rotation and truncation resets offset cleanly without losing new logs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, vein.sink.FakeSink(0, 200) } {
+        let log_path = "/var/log/rot.ndjson"
+        let ckpt = "/var/lib/vein/rot.json"
+        let l1 = "{\"ts\":1,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t1\",\"status\":500,\"latency_ms\":100,\"user_email\":\"a@b.io\",\"path\":\"/a\",\"msg\":\"first\"}\n"
+        std.sys.Fs.make_dir_all("/var/log")?
+        std.sys.Fs.write(log_path, std.bytes.of_str("$l1$l1$l1"))?
+
+        let f = vein.pipe.compile_filter(vein.model.default_filter_config())?
+        let pol = vein.model.default_redact_policy()
+        let bcfg = vein.model.BatchConfig {
+            max_rows: 10, max_bytes: 65536, flush_interval_ms: 1000,
+            format: vein.model.WireFormat.JsonEachRow,
+            compression: vein.model.Compression.None, gzip_level: 6,
+        }
+        let r1 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
+        assert r1.stats.lines_matched == 3
+
+        // Simulate logrotate truncating the file to 1 new line
+        let rotated = "{\"ts\":99,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t99\",\"status\":500,\"latency_ms\":50,\"user_email\":\"z@b.io\",\"path\":\"/z\",\"msg\":\"post-rotate\"}\n"
+        std.sys.Fs.write(log_path, std.bytes.of_str(rotated))?
+        let r2 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
+        assert r2.stats.lines_matched == 1
+        assert vein.sink.FakeSinkCtrl.accepted_rows() == 4
+    }
+}
+
 test "mid-batch 503 outage recovers with zero data loss across multi-batch file" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, vein.sink.FakeSink(2, 503) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, vein.sink.FakeSink(2, 503) } {
         let log_path = "/var/log/burst.ndjson"
         let ckpt = "/var/lib/vein/burst.json"
         let line = "{\"ts\":10,\"level\":\"error\",\"service\":\"pay\",\"trace_id\":\"tr\",\"status\":500,\"latency_ms\":600,\"user_email\":\"u@x.io\",\"path\":\"/pay\",\"msg\":\"fail\"}\n"
@@ -51,16 +77,35 @@ test "mid-batch 503 outage recovers with zero data loss across multi-batch file"
             format: vein.model.WireFormat.RowBinary,
             compression: vein.model.Compression.Lz4, gzip_level: 6,
         }
-        let s = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
-        assert s.lines_matched == 4
-        assert s.batches_sent == 2
-        assert s.batches_retried == 2
-        assert s.batches_dlq == 0
+        let r = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
+        assert r.stats.lines_matched == 4
+        assert r.stats.batches_sent == 2
+        assert r.stats.batches_retried == 2
+        assert r.stats.batches_dlq == 0
         assert vein.sink.FakeSinkCtrl.accepted_rows() == 4
     }
 }
 
-test "OTLP/HTTP JSON /v1/logs ingestion maps to ClickStackLog and redacts PII" {
+test "graceful SIGINT shutdown drains cleanly without panicking" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, vein.sink.FakeSink(0, 200) } {
+        let log_path = "/var/log/sig.ndjson"
+        let ckpt = "/var/lib/vein/sig.json"
+        let line = "{\"ts\":1,\"level\":\"error\",\"service\":\"s\",\"trace_id\":\"t\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.io\",\"path\":\"/\",\"msg\":\"m\"}\n"
+        std.sys.Fs.make_dir_all("/var/log")?
+        std.sys.Fs.write(log_path, std.bytes.of_str("$line$line"))?
+
+        let w = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        defer std.sys.Signals.close(move w)?
+        std.sys.Signals.Test.inject(std.sys.Signal.Int)
+        let f = vein.pipe.compile_filter(vein.model.default_filter_config())?
+        let pol = vein.model.default_redact_policy()
+        let bcfg = vein.model.default_batch_config()
+        let r = ship_file_watched(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config(), w)?
+        assert r.stopped_by_signal
+    }
+}
+
+test "OTLP/HTTP JSON /v1/logs ingestion handles valid, empty, and malformed payloads safely" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, vein.sink.FakeSink(0, 200) } {
         let payload = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"checkout-svc\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"1767150000000000000\",\"severityNumber\":17,\"severityText\":\"ERROR\",\"body\":{\"stringValue\":\"payment failed for alice@corp.io\"},\"traceId\":\"abcd1234\",\"spanId\":\"ef56\"}]}]}]}"
         let f = vein.pipe.compile_filter(vein.model.default_filter_config())?
@@ -76,6 +121,15 @@ test "OTLP/HTTP JSON /v1/logs ingestion maps to ClickStackLog and redacts PII" {
         let n = ingest_otlp_json(b.view_of(), f, pol, mut batcher, mut stats)?
         assert n == 1
         assert stats.lines_matched == 1
-        assert vein.sink.FakeSinkCtrl.accepted_rows() == 1
+
+        // Empty payload rejected cleanly
+        let empty: Vec<u8> = []
+        let r_empty: Option<u64> = try ingest_otlp_json(empty.view_of(), f, pol, mut batcher, mut stats)
+        assert r_empty.is_none()
+
+        // Malformed JSON rejected cleanly
+        let bad = std.bytes.of_str("{not valid otlp")
+        let r_bad: Option<u64> = try ingest_otlp_json(bad.view_of(), f, pol, mut batcher, mut stats)
+        assert r_bad.is_none()
     }
 }

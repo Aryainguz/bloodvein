@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  check-test-lint-build:
+    name: Blood check, test, lint & release build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain (${{ env.BLOOD_VERSION }})
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+
+      - name: Add Blood to PATH & verify version
+        run: |
+          echo "${HOME}/.blood/bin" >> "$GITHUB_PATH"
+          "${HOME}/.blood/bin/blood" --version
+          clang --version | head -n 1
+
+      - name: Typecheck (blood check)
+        run: blood check
+
+      - name: Unit & fuzz tests (blood test)
+        run: blood test
+
+      - name: Lint (blood lint, fail on findings)
+        run: blood lint
+
+      - name: Build portable release binaries (BLOOD_CPU=generic)
+        run: |
+          mkdir -p bin
+          BLOOD_CPU=generic blood build vein.main --release --lto=full -o bin/vein-generic
+          strip -s bin/vein-generic
+          BLOOD_CPU=generic blood build vein.main --release --opt=s --lto=full -o bin/vein-small
+          strip -s bin/vein-small
+          ls -lh bin/vein-generic bin/vein-small
+
+      - name: Enforce binary size budget (+10% guard) & report
+        run: ./scripts/check-size-budget.sh ./bin
+
+      - name: Upload vein-generic artifact for Smoke & E2E
+        uses: actions/upload-artifact@v4
+        with:
+          name: vein-generic-linux-x86_64
+          path: bin/vein-generic
+          retention-days: 3
+
+  smoke-and-e2e:
+    name: Live ClickHouse Smoke & E2E
+    needs: check-test-lint-build
+    runs-on: ubuntu-24.04
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.11
+        ports:
+          - 8123:8123
+          - 9000:9000
+        env:
+          CLICKHOUSE_DB: default
+          CLICKHOUSE_USER: default
+          CLICKHOUSE_PASSWORD: ""
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        options: >-
+          --health-cmd "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download vein-generic binary
+        uses: actions/download-artifact@v4
+        with:
+          name: vein-generic-linux-x86_64
+          path: bin
+
+      - name: Wait for ClickHouse & run smoke tests
+        env:
+          VEIN_BIN: ./bin/vein-generic
+          VEIN_TEST_CH_URL: http://127.0.0.1:8123
+        run: |
+          chmod +x bin/vein-generic scripts/smoke.sh
+          for _ in $(seq 1 30); do
+            curl -fsS "${VEIN_TEST_CH_URL}/ping" && break
+            sleep 1
+          done
+          ./scripts/smoke.sh
+
+      - name: Run full live ClickHouse E2E suite (6/6)
+        env:
+          VEIN_BIN: ./bin/vein-generic
+          VEIN_TEST_CH_URL: http://127.0.0.1:8123
+        run: python3 bench/e2e_live_clickhouse.py
+
+  site-check:
+    name: Website typecheck & build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: site/package-lock.json
+
+      - name: Install site dependencies
+        working-directory: site
+        run: npm ci
+
+      - name: Typecheck & build site
+        working-directory: site
+        run: npm run build

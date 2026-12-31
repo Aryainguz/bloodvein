@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  build-release:
+    name: Build & Draft GitHub Release (x86_64-linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain (${{ env.BLOOD_VERSION }})
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+
+      - name: Verify Blood & run full checks
+        run: |
+          echo "${HOME}/.blood/bin" >> "$GITHUB_PATH"
+          "${HOME}/.blood/bin/blood" --version
+          "${HOME}/.blood/bin/blood" check
+          "${HOME}/.blood/bin/blood" test
+          "${HOME}/.blood/bin/blood" lint
+
+      - name: Build release artifacts & SHA256SUMS
+        run: |
+          mkdir -p release-dist
+          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build vein.main --release --lto=full -o release-dist/vein-native-generic-x86_64-linux
+          strip -s release-dist/vein-native-generic-x86_64-linux
+          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build vein.main --release --opt=s --lto=full -o release-dist/vein-small-x86_64-linux
+          strip -s release-dist/vein-small-x86_64-linux
+          (
+            cd release-dist
+            sha256sum vein-native-generic-x86_64-linux vein-small-x86_64-linux > SHA256SUMS
+          )
+          ls -lh release-dist
+          cat release-dist/SHA256SUMS
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}"             release-dist/vein-native-generic-x86_64-linux             release-dist/vein-small-x86_64-linux             release-dist/SHA256SUMS             --draft             --title "vein ${GITHUB_REF_NAME}"             --generate-notes

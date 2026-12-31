@@ -91,7 +91,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         cfg.show_version = true
         return cfg
     }
-    if first == "ship" || first == "otlp" || first == "bench" || first == "check-config" {
+    if first == "ship" || first == "otlp" || first == "bench" || first == "check-config" || first == "dlq-replay" {
         cfg.cmd = first.clone()
         i = 1
     } else {
@@ -196,6 +196,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("  vein ship [FILE] [OPTIONS]     Stream NDJSON file (or stdin) into ClickHouse\n")?
     print_out("  vein otlp <FILE> [OPTIONS]     Ingest OTLP/HTTP JSON /v1/logs payload\n")?
     print_out("  vein bench <FILE> [OPTIONS]    Run local pipeline throughput benchmark\n")?
+    print_out("  vein dlq-replay <DIR> [OPTS]   Replay dead-lettered batches into ClickHouse\n")?
     print_out("  vein check-config [OPTIONS]    Validate resolved ClickHouse & pipeline config\n\n")?
     print_out("OPTIONS:\n")?
     print_out("  --endpoint URL                 ClickHouse HTTP endpoint (env: VEIN_CLICKHOUSE_ENDPOINT)\n")?
@@ -219,14 +220,34 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("  --dry-run                      Execute full pipeline without HTTP POST\n")?
 }
 
-priv fn format_stats_line(s: vein.model.PipeStats, elapsed_ms: u64) -> str {
-    "lines_read=${s.lines_read} parsed=${s.lines_parsed} matched=${s.lines_matched} dropped=${s.lines_dropped} malformed=${s.lines_malformed} bytes_in=${s.bytes_in} bytes_out=${s.bytes_out} bytes_compressed=${s.bytes_compressed} batches_sent=${s.batches_sent} retried=${s.batches_retried} dlq=${s.batches_dlq} elapsed_ms=$elapsed_ms\n"
+priv fn format_report_line(r: vein.tail.ShipReport, elapsed_ms: u64) -> str {
+    let s = r.stats
+    "lines_read=${s.lines_read} parsed=${s.lines_parsed} matched=${s.lines_matched} dropped=${s.lines_dropped} malformed=${s.lines_malformed} bytes_in=${s.bytes_in} bytes_out=${s.bytes_out} bytes_compressed=${s.bytes_compressed} batches_sent=${s.batches_sent} retried=${s.batches_retried} dlq=${s.batches_dlq} p50_us=${r.p50_us} p99_us=${r.p99_us} p999_us=${r.p999_us} elapsed_ms=$elapsed_ms\n"
+}
+
+priv fn validate_all(cfg: CliConfig) -> bool needs { std.sys.Stdio } {
+    let r1 = try vein.model.validate_clickhouse_config(cfg.ch)
+    if r1 is .Err(e) {
+        std.sys.Stdio.eprintln("vein config error: $e")
+        return false
+    }
+    let r2 = try vein.model.validate_batch_config(cfg.batch)
+    if r2 is .Err(e) {
+        std.sys.Stdio.eprintln("vein config error: $e")
+        return false
+    }
+    let r3 = try vein.model.validate_retry_config(cfg.retry)
+    if r3 is .Err(e) {
+        std.sys.Stdio.eprintln("vein config error: $e")
+        return false
+    }
+    true
 }
 
 priv fn run_ship_with_sink(
     cfg: CliConfig,
     filter: vein.pipe.CompiledFilter,
-) -> vein.model.PipeStats needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+) -> vein.tail.ShipReport needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
     if cfg.input_path.len() > 0 && cfg.input_path != "-" {
         vein.tail.ship_file(
             cfg.input_path,
@@ -246,7 +267,7 @@ priv fn run_ship_with_sink(
     }
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, std.json.Bad } {
+pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, vein.tail.OtlpError } {
     provide { std.sys.Host } {
         let cfg = parse_cli(std.os.args())
         if cfg.show_help {
@@ -256,6 +277,9 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, std.json.Bad } {
         if cfg.show_version {
             print_out("vein 0.1.0 (blood 0.0.28)\n")?
             return 0
+        }
+        if !validate_all(cfg) {
+            return 2
         }
         if cfg.cmd == "check-config" {
             let url = vein.sink.build_insert_url(cfg.ch, cfg.batch.format)
@@ -271,9 +295,9 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, std.json.Bad } {
 
         if cfg.cmd == "bench" || cfg.dry_run {
             provide { DryRunSink } {
-                let stats = run_ship_with_sink(cfg, filter)?
+                let report = run_ship_with_sink(cfg, filter)?
                 let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
-                print_out(format_stats_line(stats, elapsed_ms))?
+                print_out(format_report_line(report, elapsed_ms))?
             }
             return 0
         }
@@ -290,8 +314,10 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, std.json.Bad } {
                 let batcher = vein.sink.Batcher.new(cfg.batch, cfg.retry.clone())
                 let stats = vein.model.empty_stats()
                 let _ = vein.tail.ingest_otlp_json(raw.view_of(), filter, cfg.policy, mut batcher, mut stats)?
+                let (p50, p99, p999) = batcher.latency_summary_us()
+                let rep = vein.tail.ShipReport { stats: stats, p50_us: p50, p99_us: p99, p999_us: p999, stopped_by_signal: false }
                 let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
-                print_out(format_stats_line(stats, elapsed_ms))?
+                print_out(format_report_line(rep, elapsed_ms))?
             }
             return 0
         }
@@ -299,9 +325,20 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, std.json.Bad } {
         let ch_cfg = cfg.ch.clone()
         let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
         provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), vein.sink.ClickHouse(move ch_cfg) } {
-            let stats = run_ship_with_sink(cfg, filter)?
+            if cfg.cmd == "dlq-replay" {
+                if cfg.input_path.len() == 0 {
+                    std.sys.Stdio.eprintln("vein dlq-replay: missing DLQ directory path")
+                    return 2
+                }
+                let stats = vein.model.empty_stats()
+                let res = vein.sink.replay_dlq_dir(cfg.input_path, cfg.batch.format, cfg.batch.compression, cfg.retry, mut stats)?
+                let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
+                print_out("replayed=${res.replayed} failed=${res.failed} bytes_replayed=${res.bytes_replayed} elapsed_ms=$elapsed_ms\n")?
+                return if res.failed > 0 { 1 } else { 0 }
+            }
+            let report = run_ship_with_sink(cfg, filter)?
             let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
-            print_out(format_stats_line(stats, elapsed_ms))?
+            print_out(format_report_line(report, elapsed_ms))?
         }
         0
     }

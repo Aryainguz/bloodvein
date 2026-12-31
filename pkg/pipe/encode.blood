@@ -21,7 +21,6 @@ priv fn push_rb_str(mut out: std.bytes.Bytes, s: str) {
     out.push_bytes(v)
 }
 
-@overflow(wrap)
 priv fn i64_bits(x: i64) -> u64 {
     x.to_u64()
 }

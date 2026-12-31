@@ -58,7 +58,7 @@ pub fn process_line(
     stats.bytes_in += line.len()
 
     let log = parse_ndjson_line(line, policy) catch {
-        _ => {
+        std.json.Bad { .. } => {
             stats.lines_malformed += 1
             return false
         }

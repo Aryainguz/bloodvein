@@ -33,7 +33,7 @@ pub fn compile_filter(cfg: vein.model.FilterConfig) -> CompiledFilter fails { re
 
 pub fn CompiledFilter.matches(f: CompiledFilter, log: vein.model.ClickStackLog) -> bool {
     if f.exclude_rx is .Some(rx) {
-        if rx.matches(log.Body) || rx.matches(log.Path) {
+        if regex.is_match(rx, log.Body) || regex.is_match(rx, log.Path) {
             return false
         }
     }
@@ -58,7 +58,7 @@ pub fn CompiledFilter.matches(f: CompiledFilter, log: vein.model.ClickStackLog) 
             return true
         }
         if f.include_rx is .Some(rx) {
-            if rx.matches(log.Body) || rx.matches(log.Path) || rx.matches(log.ServiceName) {
+            if regex.is_match(rx, log.Body) || regex.is_match(rx, log.Path) || regex.is_match(rx, log.ServiceName) {
                 return true
             }
         }
@@ -75,7 +75,7 @@ pub fn CompiledFilter.matches(f: CompiledFilter, log: vein.model.ClickStackLog) 
         return false
     }
     if f.include_rx is .Some(rx) {
-        if !rx.matches(log.Body) && !rx.matches(log.Path) && !rx.matches(log.ServiceName) {
+        if !regex.is_match(rx, log.Body) && !regex.is_match(rx, log.Path) && !regex.is_match(rx, log.ServiceName) {
             return false
         }
     }

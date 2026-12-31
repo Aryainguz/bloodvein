@@ -285,7 +285,8 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, std.json.Bad } {
             }
             let raw = std.sys.Fs.read(cfg.input_path)?
             let ch_cfg = cfg.ch.clone()
-            provide { tls.Disabled, http.Client.Host, vein.sink.ClickHouse(move ch_cfg) } {
+            let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), vein.sink.ClickHouse(move ch_cfg) } {
                 let batcher = vein.sink.Batcher.new(cfg.batch, cfg.retry.clone())
                 let stats = vein.model.empty_stats()
                 let _ = vein.tail.ingest_otlp_json(raw.view_of(), filter, cfg.policy, mut batcher, mut stats)?
@@ -296,7 +297,8 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, std.json.Bad } {
         }
 
         let ch_cfg = cfg.ch.clone()
-        provide { tls.Disabled, http.Client.Host, vein.sink.ClickHouse(move ch_cfg) } {
+        let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), vein.sink.ClickHouse(move ch_cfg) } {
             let stats = run_ship_with_sink(cfg, filter)?
             let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
             print_out(format_stats_line(stats, elapsed_ms))?

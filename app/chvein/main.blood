@@ -29,48 +29,86 @@ pub struct CliConfig {
     pub dry_run: bool,
     pub show_help: bool,
     pub show_version: bool,
+    pub parse_error: Option<str>,
+    // Track explicit CLI overrides so flags take precedence over TOML config.
+    pub endpoint_set: bool,
+    pub database_set: bool,
+    pub table_set: bool,
+    pub user_set: bool,
+    pub password_set: bool,
+    pub format_set: bool,
+    pub compression_set: bool,
+    pub schema_set: bool,
+    pub batch_rows_set: bool,
+    pub batch_bytes_set: bool,
+    pub flush_ms_set: bool,
+    pub listen_set: bool,
+    pub dlq_set: bool,
+    pub checkpoint_set: bool,
+    pub no_redact_set: bool,
 }
 
-priv fn env_or(primary: str, legacy: str, fallback: str) -> str needs { std.sys.Env } {
-    match std.sys.Env.var(primary) {
-        .Some(v) => v,
-        .None => std.sys.Env.var(legacy) ?? fallback.clone(),
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0 { v } else { fallback.clone() },
+        .None => fallback.clone(),
     }
 }
 
-priv fn parse_format(s: str) -> chvein.model.WireFormat {
-    match std.text.ascii_lower_str(s) {
-        "rowbinary" | "rb" => chvein.model.WireFormat.RowBinary,
-        _ => chvein.model.WireFormat.JsonEachRow,
+priv fn parse_u64_flag(flag: str, raw: str) -> Result<u64, str> {
+    let v = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid unsigned integer for $flag: '$raw'"),
     }
+    .Ok(v)
 }
 
-priv fn parse_compression(s: str) -> chvein.model.Compression {
-    match std.text.ascii_lower_str(s) {
-        "none" | "identity" => chvein.model.Compression.None,
-        "lz4" => chvein.model.Compression.Lz4,
-        _ => chvein.model.Compression.Gzip,
+priv fn parse_i64_flag(flag: str, raw: str) -> Result<i64, str> {
+    let v = std.num.parse_i64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid integer for $flag: '$raw'"),
     }
+    .Ok(v)
+}
+
+priv fn is_known_cmd(s: str) -> bool {
+    s == "ship" || s == "otlp" || s == "bench" || s == "check-config" || s == "dlq-replay" || s == "init" || s == "serve"
 }
 
 pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
     let ch = chvein.model.ClickHouseConfig {
-        endpoint: env_or("CHVEIN_CLICKHOUSE_ENDPOINT", "VEIN_CLICKHOUSE_ENDPOINT", "http://127.0.0.1:8123"),
-        database: env_or("CHVEIN_CLICKHOUSE_DATABASE", "VEIN_CLICKHOUSE_DATABASE", "default"),
-        table: env_or("CHVEIN_CLICKHOUSE_TABLE", "VEIN_CLICKHOUSE_TABLE", "otel_logs"),
-        user: env_or("CHVEIN_CLICKHOUSE_USER", "VEIN_CLICKHOUSE_USER", "default"),
-        password: env_or("CHVEIN_CLICKHOUSE_PASSWORD", "VEIN_CLICKHOUSE_PASSWORD", ""),
+        endpoint: env_or("CHVEIN_CLICKHOUSE_ENDPOINT", "http://127.0.0.1:8123"),
+        database: env_or("CHVEIN_CLICKHOUSE_DATABASE", "default"),
+        table: env_or("CHVEIN_CLICKHOUSE_TABLE", "otel_logs"),
+        user: env_or("CHVEIN_CLICKHOUSE_USER", "default"),
+        password: env_or("CHVEIN_CLICKHOUSE_PASSWORD", ""),
         timeout_ms: 10000,
     }
     let filter = chvein.model.default_filter_config()
     let policy = chvein.model.default_redact_policy()
     let batch = chvein.model.default_batch_config()
-    batch.format = parse_format(env_or("CHVEIN_FORMAT", "VEIN_FORMAT", "json"))
-    batch.compression = parse_compression(env_or("CHVEIN_COMPRESSION", "VEIN_COMPRESSION", "gzip"))
-    batch.schema = chvein.model.parse_schema_mode(env_or("CHVEIN_SCHEMA", "VEIN_SCHEMA", "compact"))
+    let env_fmt = env_or("CHVEIN_FORMAT", "json")
+    let env_comp = env_or("CHVEIN_COMPRESSION", "gzip")
+    let env_schema = env_or("CHVEIN_SCHEMA", "clickstack")
+    let init_err: Option<str> = .None
+    match try { chvein.model.parse_wire_format_strict(env_fmt)? } {
+        .Ok(f) => batch.format = f,
+        .Err(e) => init_err = .Some("invalid CHVEIN_FORMAT: $e"),
+    }
+    match try { chvein.model.parse_compression_strict(env_comp)? } {
+        .Ok(c) => batch.compression = c,
+        .Err(e) => if init_err.is_none() { init_err = .Some("invalid CHVEIN_COMPRESSION: $e") },
+    }
+    match try { chvein.model.parse_schema_mode_strict(env_schema)? } {
+        .Ok(s) => batch.schema = s,
+        .Err(e) => if init_err.is_none() { init_err = .Some("invalid CHVEIN_SCHEMA: $e") },
+    }
     let retry = chvein.model.default_retry_config()
-    retry.dlq_path = env_or("CHVEIN_DLQ_PATH", "VEIN_DLQ_PATH", "")
-    let ckpt = env_or("CHVEIN_CHECKPOINT_PATH", "VEIN_CHECKPOINT_PATH", "")
+    retry.dlq_path = env_or("CHVEIN_DLQ_PATH", "")
+    let ckpt = env_or("CHVEIN_CHECKPOINT_PATH", "")
+    let env_workers = env_or("CHVEIN_WORKERS", "")
+    let workers_val: u64 = if env_workers.len() > 0 {
+        std.num.parse_u64(env_workers) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+    } else { 1 }
+    let listen_port_val: u16 = (std.num.parse_u64(env_or("CHVEIN_LISTEN_PORT", "4318")) catch { std.Malformed { .. } | std.Overflow { .. } => 4318 }).to_u16()
 
     let cfg = CliConfig {
         cmd: "help",
@@ -81,16 +119,32 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         batch: batch,
         retry: retry,
         checkpoint_path: ckpt,
-        config_path: env_or("CHVEIN_CONFIG", "VEIN_CONFIG", ""),
-        listen_host: env_or("CHVEIN_LISTEN_HOST", "VEIN_LISTEN_HOST", "0.0.0.0"),
-        listen_port: (std.num.parse_u64(env_or("CHVEIN_LISTEN_PORT", "VEIN_LISTEN_PORT", "4318")) catch { std.Malformed { .. } | std.Overflow { .. } => 4318 }).to_u16(),
+        config_path: env_or("CHVEIN_CONFIG", ""),
+        listen_host: env_or("CHVEIN_LISTEN_HOST", "0.0.0.0"),
+        listen_port: listen_port_val,
         tail_files: [],
         create_table: false,
-        workers: std.num.parse_u64(env_or("CHVEIN_WORKERS", "VEIN_WORKERS", "1")) catch { std.Malformed { .. } | std.Overflow { .. } => 1 },
-        workers_set: env_or("CHVEIN_WORKERS", "VEIN_WORKERS", "").len() > 0,
+        workers: workers_val,
+        workers_set: env_workers.len() > 0,
         dry_run: false,
         show_help: false,
         show_version: false,
+        parse_error: init_err,
+        endpoint_set: false,
+        database_set: false,
+        table_set: false,
+        user_set: false,
+        password_set: false,
+        format_set: false,
+        compression_set: false,
+        schema_set: false,
+        batch_rows_set: false,
+        batch_bytes_set: false,
+        flush_ms_set: false,
+        listen_set: false,
+        dlq_set: false,
+        checkpoint_set: false,
+        no_redact_set: false,
     }
 
     let n = args.len()
@@ -109,124 +163,187 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         cfg.show_version = true
         return cfg
     }
-    if first == "ship" || first == "otlp" || first == "bench" || first == "check-config" || first == "dlq-replay" || first == "init" || first == "serve" {
+    if is_known_cmd(first) {
         cfg.cmd = first.clone()
         i = 1
+    } else if first.starts_with("-") {
+        cfg.parse_error = .Some("missing subcommand before flag '$first' (try: chvein --help)")
+        return cfg
     } else {
-        cfg.cmd = "ship"
+        cfg.parse_error = .Some("unknown command '$first' (expected: ship, serve, init, otlp, bench, dlq-replay, check-config)")
+        return cfg
     }
 
     while i < n {
-        let a = args[i]
-        if a == "-h" || a == "--help" {
+        let raw_arg = args[i]
+        if raw_arg == "-h" || raw_arg == "--help" {
             cfg.show_help = true
-        } else if a == "--create-table" {
-            cfg.create_table = true
-        } else if a == "--schema" && i + 1 < n {
-            i += 1
-            cfg.batch.schema = chvein.model.parse_schema_mode(args[i])
-        } else if a == "--flush-ms" && i + 1 < n {
-            i += 1
-            cfg.batch.flush_interval_ms = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => 1000 }
-        } else if a == "--workers" && i + 1 < n {
-            i += 1
-            cfg.workers = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
-            cfg.workers_set = true
-        } else if a == "--config" && i + 1 < n {
-            i += 1
-            cfg.config_path = args[i].clone()
-        } else if a == "--listen" && i + 1 < n {
-            i += 1
-            let hp = args[i]
-            let colon = hp.find(":") catch { std.NotFound { .. } => hp.len() }
-            if colon < hp.len() {
-                cfg.listen_host = hp[0..colon].clone()
-                let p = std.num.parse_u64(hp[colon + 1..hp.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 4318 }
-                if p > 0 && p <= 65535 { cfg.listen_port = p.to_u16() }
+            return cfg
+        }
+        if raw_arg == "-V" || raw_arg == "--version" {
+            cfg.show_version = true
+            return cfg
+        }
+
+        if !raw_arg.starts_with("-") {
+            if cfg.input_path.len() == 0 {
+                cfg.input_path = raw_arg.clone()
+                i += 1
+                continue
             } else {
-                cfg.listen_host = hp.clone()
+                cfg.parse_error = .Some("unexpected positional argument '$raw_arg'")
+                return cfg
             }
-        } else if a == "--tail" && i + 1 < n {
-            i += 1
-            cfg.tail_files.push(args[i].clone())
-        } else if a == "--dry-run" {
-            cfg.dry_run = true
-        } else if a == "--match-any" {
-            cfg.filter.match_any = true
-        } else if a == "--no-redact" {
-            cfg.policy.redact_emails = false
-            cfg.policy.redact_bearer_tokens = false
-            cfg.policy.redact_api_keys = false
-        } else if a == "--endpoint" && i + 1 < n {
-            i += 1
-            cfg.ch.endpoint = args[i].clone()
-        } else if a == "--database" && i + 1 < n {
-            i += 1
-            cfg.ch.database = args[i].clone()
-        } else if a == "--table" && i + 1 < n {
-            i += 1
-            cfg.ch.table = args[i].clone()
-        } else if a == "--user" && i + 1 < n {
-            i += 1
-            cfg.ch.user = args[i].clone()
-        } else if a == "--password" && i + 1 < n {
-            i += 1
-            cfg.ch.password = args[i].clone()
-        } else if a == "--format" && i + 1 < n {
-            i += 1
-            cfg.batch.format = parse_format(args[i])
-        } else if a == "--compression" && i + 1 < n {
-            i += 1
-            cfg.batch.compression = parse_compression(args[i])
-        } else if a == "--gzip-level" && i + 1 < n {
-            i += 1
-            let lv = std.num.parse_u64(args[i]) catch {
-                std.Malformed { .. } => 6,
-                std.Overflow { .. } => 6,
+        }
+
+        // Support both --flag=value and --flag value
+        let eq_pos = raw_arg.find("=") catch { std.NotFound { .. } => raw_arg.len() }
+        let has_inline_val = eq_pos < raw_arg.len()
+        let flag = if has_inline_val { raw_arg[0..eq_pos].clone() } else { raw_arg.clone() }
+        let inline_val = if has_inline_val { raw_arg[eq_pos + 1..raw_arg.len()].clone() } else { "" }
+
+        // Boolean flags
+        if flag == "--create-table" || flag == "--dry-run" || flag == "--match-any" || flag == "--no-redact" {
+            if has_inline_val {
+                cfg.parse_error = .Some("flag '$flag' does not take a value")
+                return cfg
             }
-            cfg.batch.gzip_level = if lv > 9 { 9 } else { lv.to_u8() }
-        } else if a == "--batch-rows" && i + 1 < n {
-            i += 1
-            cfg.batch.max_rows = std.num.parse_u64(args[i]) catch {
-                std.Malformed { .. } => 10000,
-                std.Overflow { .. } => 10000,
+            if flag == "--create-table" { cfg.create_table = true }
+            else if flag == "--dry-run" { cfg.dry_run = true }
+            else if flag == "--match-any" { cfg.filter.match_any = true }
+            else if flag == "--no-redact" {
+                cfg.policy.redact_emails = false
+                cfg.policy.redact_bearer_tokens = false
+                cfg.policy.redact_api_keys = false
+                cfg.no_redact_set = true
             }
-        } else if a == "--batch-bytes" && i + 1 < n {
             i += 1
-            cfg.batch.max_bytes = std.num.parse_u64(args[i]) catch {
-                std.Malformed { .. } => 4194304,
-                std.Overflow { .. } => 4194304,
+            continue
+        }
+
+        // Value-taking flags
+        let val = if has_inline_val {
+            inline_val
+        } else if i + 1 < n {
+            i += 1
+            args[i].clone()
+        } else {
+            cfg.parse_error = .Some("missing value for flag '$flag'")
+            return cfg
+        }
+
+        if flag == "--schema" {
+            match try { chvein.model.parse_schema_mode_strict(val)? } {
+                .Ok(s) => { cfg.batch.schema = s; cfg.schema_set = true },
+                .Err(e) => { cfg.parse_error = .Some("invalid --schema: $e"); return cfg },
             }
-        } else if a == "--min-status" && i + 1 < n {
-            i += 1
-            cfg.filter.min_status = std.num.parse_i64(args[i]) catch {
-                std.Malformed { .. } => 0,
-                std.Overflow { .. } => 0,
+        } else if flag == "--format" {
+            match try { chvein.model.parse_wire_format_strict(val)? } {
+                .Ok(f) => { cfg.batch.format = f; cfg.format_set = true },
+                .Err(e) => { cfg.parse_error = .Some("invalid --format: $e"); return cfg },
             }
-        } else if a == "--min-latency" && i + 1 < n {
-            i += 1
-            cfg.filter.min_latency_ms = std.num.parse_i64(args[i]) catch {
-                std.Malformed { .. } => 0,
-                std.Overflow { .. } => 0,
+        } else if flag == "--compression" {
+            match try { chvein.model.parse_compression_strict(val)? } {
+                .Ok(c) => { cfg.batch.compression = c; cfg.compression_set = true },
+                .Err(e) => { cfg.parse_error = .Some("invalid --compression: $e"); return cfg },
             }
-        } else if a == "--min-severity" && i + 1 < n {
-            i += 1
-            let s = chvein.model.parse_severity(args[i])
-            cfg.filter.min_severity = chvein.model.severity_number(s)
-        } else if a == "--include" && i + 1 < n {
-            i += 1
-            cfg.filter.include_pattern = args[i].clone()
-        } else if a == "--exclude" && i + 1 < n {
-            i += 1
-            cfg.filter.exclude_pattern = args[i].clone()
-        } else if a == "--dlq" && i + 1 < n {
-            i += 1
-            cfg.retry.dlq_path = args[i].clone()
-        } else if a == "--checkpoint" && i + 1 < n {
-            i += 1
-            cfg.checkpoint_path = args[i].clone()
-        } else if !a.starts_with("-") && cfg.input_path.len() == 0 {
-            cfg.input_path = a.clone()
+        } else if flag == "--flush-ms" {
+            match parse_u64_flag("--flush-ms", val) {
+                .Ok(v) => { cfg.batch.flush_interval_ms = v; cfg.flush_ms_set = true },
+                .Err(e) => { cfg.parse_error = .Some(e); return cfg },
+            }
+        } else if flag == "--workers" {
+            match parse_u64_flag("--workers", val) {
+                .Ok(v) => { cfg.workers = v; cfg.workers_set = true },
+                .Err(e) => { cfg.parse_error = .Some(e); return cfg },
+            }
+        } else if flag == "--config" {
+            cfg.config_path = val
+        } else if flag == "--listen" {
+            let colon = val.find(":") catch { std.NotFound { .. } => val.len() }
+            if colon < val.len() {
+                cfg.listen_host = val[0..colon].clone()
+                let p_str = val[colon + 1..val.len()]
+                match parse_u64_flag("--listen", p_str) {
+                    .Ok(p) => {
+                        if p == 0 || p > 65535 {
+                            cfg.parse_error = .Some("invalid port in --listen: '$p_str' (must be 1..65535)")
+                            return cfg
+                        }
+                        cfg.listen_port = p.to_u16()
+                    },
+                    .Err(e) => { cfg.parse_error = .Some(e); return cfg },
+                }
+            } else {
+                cfg.listen_host = val
+            }
+            cfg.listen_set = true
+        } else if flag == "--tail" {
+            cfg.tail_files.push(val)
+        } else if flag == "--endpoint" {
+            cfg.ch.endpoint = val
+            cfg.endpoint_set = true
+        } else if flag == "--database" {
+            cfg.ch.database = val
+            cfg.database_set = true
+        } else if flag == "--table" {
+            cfg.ch.table = val
+            cfg.table_set = true
+        } else if flag == "--user" {
+            cfg.ch.user = val
+            cfg.user_set = true
+        } else if flag == "--password" {
+            cfg.ch.password = val
+            cfg.password_set = true
+        } else if flag == "--gzip-level" {
+            match parse_u64_flag("--gzip-level", val) {
+                .Ok(lv) => {
+                    if lv == 0 || lv > 9 {
+                        cfg.parse_error = .Some("--gzip-level must be in 1..9")
+                        return cfg
+                    }
+                    cfg.batch.gzip_level = lv.to_u8()
+                },
+                .Err(e) => { cfg.parse_error = .Some(e); return cfg },
+            }
+        } else if flag == "--batch-rows" {
+            match parse_u64_flag("--batch-rows", val) {
+                .Ok(v) => { cfg.batch.max_rows = v; cfg.batch_rows_set = true },
+                .Err(e) => { cfg.parse_error = .Some(e); return cfg },
+            }
+        } else if flag == "--batch-bytes" {
+            match parse_u64_flag("--batch-bytes", val) {
+                .Ok(v) => { cfg.batch.max_bytes = v; cfg.batch_bytes_set = true },
+                .Err(e) => { cfg.parse_error = .Some(e); return cfg },
+            }
+        } else if flag == "--min-status" {
+            match parse_i64_flag("--min-status", val) {
+                .Ok(v) => cfg.filter.min_status = v,
+                .Err(e) => { cfg.parse_error = .Some(e); return cfg },
+            }
+        } else if flag == "--min-latency" {
+            match parse_i64_flag("--min-latency", val) {
+                .Ok(v) => cfg.filter.min_latency_ms = v,
+                .Err(e) => { cfg.parse_error = .Some(e); return cfg },
+            }
+        } else if flag == "--min-severity" {
+            match try { chvein.model.parse_severity_strict(val)? } {
+                .Ok(s) => cfg.filter.min_severity = chvein.model.severity_number(s),
+                .Err(e) => { cfg.parse_error = .Some("invalid --min-severity: $e"); return cfg },
+            }
+        } else if flag == "--include" {
+            cfg.filter.include_pattern = val
+        } else if flag == "--exclude" {
+            cfg.filter.exclude_pattern = val
+        } else if flag == "--dlq" {
+            cfg.retry.dlq_path = val
+            cfg.dlq_set = true
+        } else if flag == "--checkpoint" {
+            cfg.checkpoint_path = val
+            cfg.checkpoint_set = true
+        } else {
+            cfg.parse_error = .Some("unknown flag '$flag' (try: chvein --help)")
+            return cfg
         }
         i += 1
     }
@@ -241,63 +358,133 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("chvein 0.1.0 - high-throughput OTLP/NDJSON log gateway for ClickHouse\n\n")?
     print_out("USAGE:\n")?
     print_out("  chvein ship [FILE] [OPTIONS]     Stream NDJSON file (or stdin) into ClickHouse\n")?
-    print_out("  chvein otlp <FILE> [OPTIONS]     Ingest OTLP/HTTP JSON /v1/logs payload\n")?
+    print_out("  chvein otlp <FILE> [OPTIONS]     Ingest OTLP/HTTP protobuf or JSON /v1/logs payload\n")?
     print_out("  chvein bench <FILE> [OPTIONS]    Run local pipeline throughput benchmark\n")?
-    print_out("  chvein serve [OPTIONS]           Run long-lived OTLP/HTTP + file-tail gateway daemon
-  chvein init [OPTIONS]            Create ClickStack/HyperDX otel_logs table in ClickHouse
-  chvein dlq-replay <DIR> [OPTS]   Replay dead-lettered batches into ClickHouse\n")?
-    print_out("  chvein check-config [OPTIONS]    Validate resolved ClickHouse & pipeline config\n\n")?
+    print_out("  chvein serve [OPTIONS]           Run long-lived OTLP/HTTP + file-tail gateway daemon\n")?
+    print_out("  chvein init [OPTIONS]            Create ClickStack/HyperDX otel_logs table in ClickHouse\n")?
+    print_out("  chvein dlq-replay <DIR> [OPTS]   Replay dead-lettered batches into ClickHouse\n")?
+    print_out("  chvein check-config [OPTIONS]    Validate resolved ClickHouse, TOML & pipeline config\n\n")?
     print_out("OPTIONS:\n")?
     print_out("  --endpoint URL                 ClickHouse HTTP endpoint (env: CHVEIN_CLICKHOUSE_ENDPOINT)\n")?
     print_out("  --database DB                  ClickHouse database (env: CHVEIN_CLICKHOUSE_DATABASE)\n")?
     print_out("  --table TABLE                  ClickHouse table (env: CHVEIN_CLICKHOUSE_TABLE)\n")?
     print_out("  --user USER                    ClickHouse user (env: CHVEIN_CLICKHOUSE_USER)\n")?
     print_out("  --password PASS                ClickHouse password (env: CHVEIN_CLICKHOUSE_PASSWORD)\n")?
-    print_out("  --schema clickstack|compact    ClickHouse schema (default: compact; clickstack for init)
-  --create-table                 Auto-create ClickHouse table before shipping
-  --format json|rowbinary        Wire format (default: json)\n")?
-    print_out("  --compression none|gzip|lz4    Batch compression (default: gzip)\n")?
-    print_out("  --batch-rows N                 Max rows per batch (default: 10000)\n")?
-    print_out("  --batch-bytes N                Max uncompressed bytes per batch (default: 4194304)
-  --flush-ms N                   Max flush interval in ms for chvein serve (default: 1000)
-  --workers N                    Parallel parse/filter/encode workers (0=auto cores, default: 1)
-  --config FILE                  TOML config file for serve/check-config (env: CHVEIN_CONFIG)
-  --listen HOST:PORT             HTTP bind address for chvein serve (default: 0.0.0.0:4318)
-  --tail FILE                    File path to live-tail in chvein serve (repeatable)\n")?
+    print_out("  --schema clickstack|compact    ClickHouse schema (default: clickstack)\n")?
+    print_out("  --create-table                 Auto-create ClickHouse table before shipping\n")?
+    print_out("  --format json|rowbinary        Wire format (default: json; serve: rowbinary)\n")?
+    print_out("  --compression none|gzip|lz4    Batch compression (default: gzip; serve: lz4)\n")?
+    print_out("  --batch-rows N                 Max rows per batch (default: 10000; serve: 50000)\n")?
+    print_out("  --batch-bytes N                Max uncompressed bytes per batch (default: 4194304)\n")?
+    print_out("  --flush-ms N                   Max flush interval in ms for chvein serve (default: 1000)\n")?
+    print_out("  --workers N                    Parallel parse/filter/encode workers (0=auto cores, default: 1)\n")?
+    print_out("  --config FILE                  TOML config file for serve/check-config (env: CHVEIN_CONFIG)\n")?
+    print_out("  --listen HOST:PORT             HTTP bind address for chvein serve (default: 0.0.0.0:4318)\n")?
+    print_out("  --tail FILE                    File path to live-tail in chvein serve (repeatable)\n")?
     print_out("  --min-status N                 Filter minimum HTTP status\n")?
     print_out("  --min-latency N                Filter minimum latency_ms\n")?
-    print_out("  --min-severity LVL             Filter minimum severity (info|warn|error|fatal)\n")?
+    print_out("  --min-severity LVL             Filter minimum severity (trace|debug|info|warn|error|fatal)\n")?
     print_out("  --match-any                    Use OR semantics across active filter predicates\n")?
     print_out("  --include REGEX                Include regex on body/path/service\n")?
     print_out("  --exclude REGEX                Exclude regex on body/path\n")?
     print_out("  --checkpoint PATH              Offset checkpoint file for restart safety\n")?
-    print_out("  --dlq PATH                     Dead-letter queue path prefix on failed batches\n")?
+    print_out("  --dlq DIR                      Dead-letter queue directory for failed batches\n")?
     print_out("  --no-redact                    Disable PII redaction\n")?
     print_out("  --dry-run                      Execute full pipeline without HTTP POST\n")?
 }
 
 priv fn format_report_line(r: chvein.tail.ShipReport, elapsed_ms: u64) -> str {
     let s = r.stats
-    "lines_read=${s.lines_read} parsed=${s.lines_parsed} matched=${s.lines_matched} dropped=${s.lines_dropped} malformed=${s.lines_malformed} bytes_in=${s.bytes_in} bytes_out=${s.bytes_out} bytes_compressed=${s.bytes_compressed} batches_sent=${s.batches_sent} retried=${s.batches_retried} dlq=${s.batches_dlq} p50_us=${r.p50_us} p99_us=${r.p99_us} p999_us=${r.p999_us} elapsed_ms=$elapsed_ms\n"
+    "lines_read=${s.lines_read} parsed=${s.lines_parsed} matched=${s.lines_matched} dropped=${s.lines_dropped} malformed=${s.lines_malformed} bytes_in=${s.bytes_in} bytes_out=${s.bytes_out} bytes_compressed=${s.bytes_compressed} batches_sent=${s.batches_sent} retried=${s.batches_retried} dlq=${s.batches_dlq} failed=${s.batches_dropped} p50_us=${r.p50_us} p99_us=${r.p99_us} p999_us=${r.p999_us} elapsed_ms=$elapsed_ms\n"
 }
 
 priv fn validate_all(cfg: CliConfig) -> bool needs { std.sys.Stdio } {
     let r1 = try chvein.model.validate_clickhouse_config(cfg.ch)
     if r1 is .Err(e) {
-        std.sys.Stdio.eprintln("vein config error: $e")
+        std.sys.Stdio.eprintln("chvein config error: $e")
         return false
     }
     let r2 = try chvein.model.validate_batch_config(cfg.batch)
     if r2 is .Err(e) {
-        std.sys.Stdio.eprintln("vein config error: $e")
+        std.sys.Stdio.eprintln("chvein config error: $e")
         return false
     }
     let r3 = try chvein.model.validate_retry_config(cfg.retry)
     if r3 is .Err(e) {
-        std.sys.Stdio.eprintln("vein config error: $e")
+        std.sys.Stdio.eprintln("chvein config error: $e")
         return false
     }
     true
+}
+
+// Resolve ServeConfig identically for both `serve` and `check-config`:
+// defaults -> TOML file (if configured) -> env vars -> explicit CLI flags.
+priv fn resolve_serve_config(cfg: CliConfig) -> Result<chvein.model.ServeConfig, str> needs { std.sys.Env, std.sys.Fs } {
+    let scfg = if cfg.config_path.len() > 0 {
+        let text = std.sys.Fs.read_text(cfg.config_path) catch {
+            std.sys.IoError { .. } => return .Err("failed to read config file '${cfg.config_path}'"),
+            std.Malformed { .. } => return .Err("config file '${cfg.config_path}' is not valid UTF-8"),
+        }
+        let parsed = chvein.model.parse_toml_config(text) catch {
+            e => return .Err("invalid TOML config: $e"),
+        }
+        chvein.model.apply_env_overrides(mut parsed)
+        parsed
+    } else {
+        let d = chvein.model.default_serve_config()
+        d.host = cfg.listen_host.clone()
+        d.port = cfg.listen_port
+        d.ch = cfg.ch.clone()
+        d.filter = cfg.filter.clone()
+        d.policy = cfg.policy.clone()
+        d.batch = cfg.batch
+        d.retry = cfg.retry.clone()
+        d.checkpoint_path = cfg.checkpoint_path.clone()
+        d.create_table = cfg.create_table
+        d.workers = if cfg.workers_set { cfg.workers } else { 0 }
+        d
+    }
+
+    // Explicit CLI flags override TOML & env values
+    if cfg.endpoint_set { scfg.ch.endpoint = cfg.ch.endpoint.clone() }
+    if cfg.database_set { scfg.ch.database = cfg.ch.database.clone() }
+    if cfg.table_set { scfg.ch.table = cfg.ch.table.clone() }
+    if cfg.user_set { scfg.ch.user = cfg.ch.user.clone() }
+    if cfg.password_set { scfg.ch.password = cfg.ch.password.clone() }
+    if cfg.format_set { scfg.batch.format = cfg.batch.format }
+    if cfg.compression_set { scfg.batch.compression = cfg.batch.compression }
+    if cfg.schema_set { scfg.batch.schema = cfg.batch.schema }
+    if cfg.batch_rows_set { scfg.batch.max_rows = cfg.batch.max_rows }
+    if cfg.batch_bytes_set { scfg.batch.max_bytes = cfg.batch.max_bytes }
+    if cfg.flush_ms_set { scfg.batch.flush_interval_ms = cfg.batch.flush_interval_ms }
+    if cfg.listen_set {
+        scfg.host = cfg.listen_host.clone()
+        scfg.port = cfg.listen_port
+    }
+    if cfg.dlq_set { scfg.retry.dlq_path = cfg.retry.dlq_path.clone() }
+    if cfg.checkpoint_set { scfg.checkpoint_path = cfg.checkpoint_path.clone() }
+    if cfg.no_redact_set {
+        scfg.policy.redact_emails = false
+        scfg.policy.redact_bearer_tokens = false
+        scfg.policy.redact_api_keys = false
+    }
+    if cfg.workers_set { scfg.workers = cfg.workers }
+    for tf in cfg.tail_files {
+        scfg.tail_files.push(tf.clone())
+    }
+    if cfg.create_table {
+        scfg.create_table = true
+    }
+
+    let vres = try { chvein.model.validate_serve_config(scfg)? }
+    if vres is .Err(e) {
+        return .Err("invalid configuration: $e")
+    }
+    let fres = try { chvein.pipe.compile_filter(scfg.filter)? }
+    if fres is .Err(e) {
+        return .Err("invalid filter regex: $e")
+    }
+    .Ok(scfg)
 }
 
 priv fn run_ship_with_sink(
@@ -345,16 +532,79 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
             print_out("chvein 0.1.0 (blood 0.0.28)\n")?
             return 0
         }
+        if cfg.parse_error is .Some(err) {
+            std.sys.Stdio.eprintln("chvein: $err")
+            return 2
+        }
+
+        if cfg.cmd == "check-config" {
+            let scfg = match resolve_serve_config(cfg) {
+                .Ok(s) => s,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("chvein check-config: $e")
+                    return 2
+                },
+            }
+            let url = chvein.sink.build_insert_url(scfg.ch, scfg.batch.format)
+            let pwd_state = if scfg.ch.password.len() > 0 { "set" } else { "empty" }
+            let comp = chvein.model.compression_encoding(scfg.batch.compression)
+            let fmt = chvein.model.wire_format_name(scfg.batch.format)
+            let schema_name = chvein.model.schema_mode_name(scfg.batch.schema)
+            print_out("endpoint=${scfg.ch.endpoint}\ninsert_url=$url\nuser=${scfg.ch.user} password=$pwd_state\nlisten=${scfg.host}:${scfg.port} schema=$schema_name format=$fmt compression=$comp batch_rows=${scfg.batch.max_rows} batch_bytes=${scfg.batch.max_bytes}\n")?
+            return 0
+        }
+
+        if cfg.cmd == "serve" {
+            let scfg = match resolve_serve_config(cfg) {
+                .Ok(s) => s,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("chvein serve: $e")
+                    return 2
+                },
+            }
+            let sfilter = chvein.pipe.compile_filter(scfg.filter)?
+            // Open SignalWatcher on the main thread BEFORE PoolTasks spawns worker threads
+            // so every thread inherits the blocked SIGINT/SIGTERM mask.
+            let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+            let ch_cfg = scfg.ch.clone()
+            let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+            provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg) } {
+                if scfg.create_table {
+                    let cres = try { chvein.sink.create_table_in_clickhouse(scfg.ch, scfg.batch.schema)? }
+                    if cres is .Err(e) {
+                        std.sys.Signals.close(move sig_watcher) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("chvein serve: warning: failed to close signal watcher") }
+                        std.sys.Stdio.eprintln("chvein serve: --create-table failed: $e")
+                        return 1
+                    }
+                }
+                chvein.tail.run_serve_with_signals(move scfg, move sfilter, move sig_watcher)?
+            }
+            return 0
+        }
+
         if !validate_all(cfg) {
             return 2
         }
-        if cfg.cmd == "check-config" {
-            let url = chvein.sink.build_insert_url(cfg.ch, cfg.batch.format)
-            let pwd_state = if cfg.ch.password.len() > 0 { "set" } else { "empty" }
-            let comp = chvein.model.compression_encoding(cfg.batch.compression)
-            let fmt = chvein.model.wire_format_name(cfg.batch.format)
-            print_out("endpoint=${cfg.ch.endpoint}\ninsert_url=$url\nuser=${cfg.ch.user} password=$pwd_state\nformat=$fmt compression=$comp batch_rows=${cfg.batch.max_rows} batch_bytes=${cfg.batch.max_bytes}\n")?
-            return 0
+
+        if cfg.cmd == "init" {
+            let schema_to_create = cfg.batch.schema
+            let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+            provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg) } {
+                let res = try {
+                    chvein.sink.create_table_in_clickhouse(cfg.ch, schema_to_create)?
+                }
+                match res {
+                    .Ok(_) => {
+                        let sname = chvein.model.schema_mode_name(schema_to_create)
+                        print_out("ok: ensured ${cfg.ch.database}.${cfg.ch.table} (schema=$sname)\n")?
+                        return 0
+                    },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("chvein init failed: $e")
+                        return 1
+                    },
+                }
+            }
         }
 
         let filter = chvein.pipe.compile_filter(cfg.filter)?
@@ -375,131 +625,46 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
                 return 2
             }
             let raw = std.sys.Fs.read(cfg.input_path)?
+            let expanded: Vec<u8> = if chvein.tail.is_gzip_magic(raw.view_of()) {
+                chvein.tail.decompress_gzip_bounded(raw.view_of(), chvein.tail.MAX_OTLP_PAYLOAD_BYTES)?
+            } else {
+                raw
+            }
             let ch_cfg = cfg.ch.clone()
             let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
-        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg) } {
+            let failed_batches: u64 = 0
+            provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg) } {
                 let batcher = chvein.sink.Batcher.new(cfg.batch, cfg.retry.clone())
                 let stats = chvein.model.empty_stats()
-                let raw_view = raw.view_of()
-                let is_json = !chvein.tail.is_gzip_magic(raw_view) && chvein.tail.is_likely_json(raw_view)
-                if is_json {
-                    let _ = chvein.tail.ingest_otlp_json(raw_view, filter, cfg.policy, mut batcher, mut stats)?
+                let payload_view = expanded.view_of()
+                if chvein.tail.is_likely_json(payload_view) {
+                    let _ = chvein.tail.ingest_otlp_json(payload_view, filter, cfg.policy, mut batcher, mut stats)?
                 } else {
-                    let _ = chvein.tail.ingest_otlp_protobuf(raw_view, filter, cfg.policy, mut batcher, mut stats)?
+                    let _ = chvein.tail.ingest_otlp_protobuf(payload_view, filter, cfg.policy, mut batcher, mut stats)?
                 }
+                failed_batches = stats.batches_dropped
                 let (p50, p99, p999) = batcher.latency_summary_us()
                 let rep = chvein.tail.ShipReport { stats: stats, p50_us: p50, p99_us: p99, p999_us: p999, stopped_by_signal: false }
                 let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
                 print_out(format_report_line(rep, elapsed_ms))?
             }
-            return 0
-        }
-
-        if cfg.cmd == "serve" {
-            let scfg = if cfg.config_path.len() > 0 {
-                let text = std.sys.Fs.read_text(cfg.config_path) catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("chvein serve: failed to read config file '${cfg.config_path}'")
-                        return 2
-                    },
-                    std.Malformed { .. } => {
-                        std.sys.Stdio.eprintln("chvein serve: config file '${cfg.config_path}' is not valid UTF-8")
-                        return 2
-                    },
-                }
-                let parsed = chvein.model.parse_toml_config(text) catch {
-                    e => {
-                        std.sys.Stdio.eprintln("chvein serve: invalid TOML config: $e")
-                        return 2
-                    }
-                }
-                chvein.model.apply_env_overrides(mut parsed)
-                parsed
-            } else {
-                let d = chvein.model.default_serve_config()
-                d.host = cfg.listen_host.clone()
-                d.port = cfg.listen_port
-                d.ch = cfg.ch.clone()
-                d.filter = cfg.filter.clone()
-                d.policy = cfg.policy.clone()
-                d.batch = cfg.batch
-                if env_or("CHVEIN_SCHEMA", "VEIN_SCHEMA", "").len() == 0 {
-                    d.batch.schema = chvein.model.SchemaMode.ClickStack
-                }
-                d.retry = cfg.retry.clone()
-                d.checkpoint_path = cfg.checkpoint_path.clone()
-                d.create_table = cfg.create_table
-                d.workers = if cfg.workers_set { cfg.workers } else { 0 }
-                d
-            }
-            for tf in cfg.tail_files {
-                scfg.tail_files.push(tf.clone())
-            }
-            if cfg.create_table {
-                scfg.create_table = true
-            }
-            let vres = try { chvein.model.validate_serve_config(scfg)? }
-            if vres is .Err(e) {
-                std.sys.Stdio.eprintln("chvein serve: invalid configuration: $e")
-                return 2
-            }
-            let sfilter = chvein.pipe.compile_filter(scfg.filter) catch {
-                e => {
-                    std.sys.Stdio.eprintln("chvein serve: invalid filter regex: $e")
-                    return 2
-                }
-            }
-            let ch_cfg = scfg.ch.clone()
-            let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
-            provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg) } {
-                if scfg.create_table {
-                    let cres = try { chvein.sink.create_table_in_clickhouse(scfg.ch, scfg.batch.schema)? }
-                    if cres is .Err(e) {
-                        std.sys.Stdio.eprintln("chvein serve: --create-table failed: $e")
-                        return 1
-                    }
-                }
-                chvein.tail.run_serve(move scfg, move sfilter)?
+            if failed_batches > 0 {
+                std.sys.Stdio.eprintln("chvein otlp: $failed_batches batch(es) failed delivery with no DLQ configured")
+                return 1
             }
             return 0
-        }
-
-        if cfg.cmd == "init" {
-            let schema_to_create = if cfg.batch.schema == chvein.model.SchemaMode.Compact {
-                // Default to official ClickStack/HyperDX schema for `chvein init` unless explicitly overridden
-                let env_s = env_or("CHVEIN_SCHEMA", "VEIN_SCHEMA", "")
-                if env_s == "compact" { chvein.model.SchemaMode.Compact } else { chvein.model.SchemaMode.ClickStack }
-            } else {
-                cfg.batch.schema
-            }
-            let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
-            provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg) } {
-                let res = try {
-                    chvein.sink.create_table_in_clickhouse(cfg.ch, schema_to_create)?
-                }
-                match res {
-                    .Ok(_) => {
-                        let sname = chvein.model.schema_mode_name(schema_to_create)
-                        print_out("ok: ensured ${cfg.ch.database}.${cfg.ch.table} (schema=$sname)\n")?
-                        return 0
-                    },
-                    .Err(e) => {
-                        std.sys.Stdio.eprintln("chvein init failed: $e")
-                        return 1
-                    },
-                }
-            }
         }
 
         let ch_cfg = cfg.ch.clone()
         let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        let ship_failed: u64 = 0
         provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg) } {
             if cfg.create_table {
                 let cres = try {
                     chvein.sink.create_table_in_clickhouse(cfg.ch, cfg.batch.schema)?
                 }
                 if cres is .Err(e) {
-                    std.sys.Stdio.eprintln("vein --create-table failed: $e")
+                    std.sys.Stdio.eprintln("chvein --create-table failed: $e")
                     return 1
                 }
             }
@@ -509,14 +674,29 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
                     return 2
                 }
                 let stats = chvein.model.empty_stats()
-                let res = chvein.sink.replay_dlq_dir(cfg.input_path, cfg.batch.format, cfg.batch.compression, cfg.retry, mut stats)?
-                let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
-                print_out("replayed=${res.replayed} failed=${res.failed} bytes_replayed=${res.bytes_replayed} elapsed_ms=$elapsed_ms\n")?
-                return if res.failed > 0 { 1 } else { 0 }
+                let rres = try {
+                    chvein.sink.replay_dlq_dir(cfg.input_path, cfg.batch.format, cfg.batch.compression, cfg.retry, mut stats)?
+                }
+                match rres {
+                    .Ok(res) => {
+                        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
+                        print_out("replayed=${res.replayed} failed=${res.failed} bytes_replayed=${res.bytes_replayed} elapsed_ms=$elapsed_ms\n")?
+                        return if res.failed > 0 { 1 } else { 0 }
+                    },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("chvein dlq-replay: failed to read DLQ directory '${cfg.input_path}': $e")
+                        return 1
+                    },
+                }
             }
             let report = run_ship_with_sink(cfg, filter)?
+            ship_failed = report.stats.batches_dropped
             let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
             print_out(format_report_line(report, elapsed_ms))?
+        }
+        if ship_failed > 0 {
+            std.sys.Stdio.eprintln("chvein ship: $ship_failed batch(es) failed delivery with no DLQ configured")
+            return 1
         }
         0
     }

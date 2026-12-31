@@ -45,11 +45,9 @@ pub fn ship_file_watched(
 ) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
     let st = std.sys.Fs.lstat(path)?
     let total = st.len
-    let start_offset = load_offset(ckpt_path, path)?
-    if start_offset > total {
-        // File was rotated or truncated; restart cleanly from 0.
-        start_offset = 0
-    }
+    let saved = load_position(ckpt_path, path)?
+    let rotated = (saved.inode != 0 && saved.dev != 0 && (st.inode != saved.inode || st.dev != saved.dev)) || saved.offset > total
+    let start_offset = if rotated { 0 } else { saved.offset }
 
     let stats = chvein.model.empty_stats()
     if start_offset >= total {
@@ -64,6 +62,7 @@ pub fn ship_file_watched(
     let read_cursor = start_offset
     let stream_offset = start_offset
     let committed_offset = start_offset
+    let checkpoint_halted = false
     let stopped = false
 
     while read_cursor < total {
@@ -114,9 +113,13 @@ pub fn ship_file_watched(
                 }
             }
             if batcher.should_flush() {
-                let _ = batcher.flush(mut stats)?
-                committed_offset = stream_offset
-                save_offset(ckpt_path, path, committed_offset)?
+                let outcome = batcher.flush_outcome(mut stats)?
+                if outcome == chvein.sink.SendOutcome.Failed {
+                    checkpoint_halted = true
+                } else if !checkpoint_halted {
+                    committed_offset = stream_offset
+                    save_position(ckpt_path, path, committed_offset, st.inode, st.dev)?
+                }
                 if signal_pending(sig_watcher) {
                     stopped = true
                     break
@@ -132,18 +135,37 @@ pub fn ship_file_watched(
             carry.clear()
             carry.push_bytes(rem.view_of())
         } else if carry.len() > MAX_LINE_BYTES {
-            // Bound memory on pathological newline-free input.
+            // Bound memory on pathological newline-free input (counted as malformed).
             stream_offset += carry.len()
             carry.clear()
             stats.lines_malformed += 1
         }
     }
 
-    if batcher.pending_rows > 0 {
-        let _ = batcher.flush(mut stats)?
+    if !stopped && carry.len() > 0 {
+        let emitted = chvein.pipe.process_line_with_schema(
+            carry.view_of(),
+            filter,
+            policy,
+            batcher.cfg.format,
+            batcher.cfg.schema,
+            mut batcher.buf,
+            mut stats,
+        )
+        if emitted {
+            batcher.pending_rows += 1
+        }
+        stream_offset += carry.len()
     }
-    if stream_offset > committed_offset {
-        save_offset(ckpt_path, path, stream_offset)?
+
+    if batcher.pending_rows > 0 {
+        let outcome = batcher.flush_outcome(mut stats)?
+        if outcome == chvein.sink.SendOutcome.Failed {
+            checkpoint_halted = true
+        }
+    }
+    if !checkpoint_halted && stream_offset > committed_offset {
+        save_position(ckpt_path, path, stream_offset, st.inode, st.dev)?
     }
     let (p50, p99, p999) = batcher.latency_summary_us()
     ShipReport {
@@ -216,7 +238,7 @@ pub fn ship_stdin(
                     batcher.pending_rows += 1
                 }
                 if batcher.should_flush() {
-                    let _ = batcher.flush(mut stats)?
+                    let _ = batcher.flush_outcome(mut stats)?
                 }
             }
         }
@@ -245,7 +267,7 @@ pub fn ship_stdin(
         }
     }
     if batcher.pending_rows > 0 {
-        let _ = batcher.flush(mut stats)?
+        let _ = batcher.flush_outcome(mut stats)?
     }
     let (p50, p99, p999) = batcher.latency_summary_us()
     ShipReport {
@@ -265,10 +287,6 @@ priv struct QueuedBatch {
 }
 
 // Parallel & pipelined multi-core NDJSON file shipper.
-// Stage 1: reads contiguous blocks and runs zero-copy `process_buffer_parallel` across `workers` OS threads
-//          (preserving exact row order via std.tasks.par_map).
-// Stage 2: forked background flusher overlaps LZ4/Gzip compression + ClickHouse HTTP POST with Stage 1
-//          via a bounded Channel (cap=2), advancing the atomic checkpoint ONLY after each batch commits.
 pub fn ship_file_parallel(
     path: str,
     checkpoint_path: str,
@@ -280,10 +298,12 @@ pub fn ship_file_parallel(
 ) -> ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let st = std.sys.Fs.lstat(path)?
     let total = st.len
-    let start_offset = load_offset(checkpoint_path, path)?
-    if start_offset > total {
-        start_offset = 0
-    }
+    let file_inode = st.inode
+    let file_dev = st.dev
+    let saved = load_position(checkpoint_path, path)?
+    let rotated = (saved.inode != 0 && saved.dev != 0 && (file_inode != saved.inode || file_dev != saved.dev)) || saved.offset > total
+    let start_offset = if rotated { 0 } else { saved.offset }
+
     let stats = chvein.model.empty_stats()
     if start_offset >= total {
         return ShipReport { stats: stats, p50_us: 0, p99_us: 0, p999_us: 0, stopped_by_signal: false }
@@ -292,7 +312,6 @@ pub fn ship_file_parallel(
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
 
-    // Bounded channel (cap 2) overlaps Stage 1 (parallel parse/encode) with Stage 2 (compress + HTTP POST)
     let ch = std.sync.Channel.new<QueuedBatch>(2)
     defer std.sync.Channel.release(move ch)
 
@@ -307,6 +326,7 @@ pub fn ship_file_parallel(
         let flusher = fork {
             let f_stats = chvein.model.empty_stats()
             let f_lats: Vec<u64> = []
+            let ckpt_halted = false
             while true {
                 let item = std.sync.Channel.recv(ch) catch {
                     std.sync.ChannelClosed { .. } => break
@@ -320,22 +340,20 @@ pub fn ship_file_parallel(
                     format: batch_cfg.format,
                     compression: batch_cfg.compression,
                 }
-                let ok = chvein.sink.send_with_retry(enc, flusher_retry, item.seq, mut f_stats) catch {
-                    std.sys.IoError { .. } => false
+                let outcome = chvein.sink.send_batch_with_retry(enc, flusher_retry, item.seq, mut f_stats) catch {
+                    std.sys.IoError { .. } => chvein.sink.SendOutcome.Failed
                 }
                 let elapsed_us = (std.sys.Clock.now() - t0) / 1000
                 f_lats.push(elapsed_us)
-                if ok && flusher_ckpt.len() > 0 {
-                    let ckpt_res = try { save_offset(flusher_ckpt, flusher_path, item.stream_offset)? }
-                    if ckpt_res is .Err(_) {
-                        f_stats.batches_retried += 0
-                    }
+                if outcome == chvein.sink.SendOutcome.Failed {
+                    ckpt_halted = true
+                } else if !ckpt_halted && flusher_ckpt.len() > 0 {
+                    save_position(flusher_ckpt, flusher_path, item.stream_offset, file_inode, file_dev) catch { std.sys.IoError { .. } => ckpt_halted = true }
                 }
             }
             (f_stats, f_lats)
         }
 
-        // Size read blocks to match ~batch_rows so each block flushes cleanly without tiny tails
         let est_block = if batch_cfg.max_rows > 0 { batch_cfg.max_rows * 240 } else { 8388608 }
         let block_target: u64 = if est_block < 4194304 { 4194304 } else if est_block > 33554432 { 33554432 } else { est_block }
         let pending = std.bytes.Bytes.with_capacity(block_target + 262144)
@@ -400,7 +418,7 @@ pub fn ship_file_parallel(
                     let _ = std.sync.Channel.send(ch, move qb)
                 }
             }
-            if at_eof && pending.len() > 0 && checkpoint_path.len() == 0 {
+            if at_eof && pending.len() > 0 {
                 let matched = chvein.pipe.process_buffer_parallel(
                     pending.view_of(),
                     workers,
@@ -430,7 +448,7 @@ pub fn ship_file_parallel(
         flush_stats = fs
         latencies = fl
         if !read_failed && batch_seq == 0 && stream_offset > start_offset && checkpoint_path.len() > 0 {
-            save_offset(checkpoint_path, path, stream_offset)?
+            save_position(checkpoint_path, path, stream_offset, file_inode, file_dev)?
         }
     }
 
@@ -438,9 +456,10 @@ pub fn ship_file_parallel(
     stats.batches_sent += flush_stats.batches_sent
     stats.batches_retried += flush_stats.batches_retried
     stats.batches_dlq += flush_stats.batches_dlq
+    stats.batches_dropped += flush_stats.batches_dropped
 
-    let p50 = chvein.sink.percentile_us(latencies, 50)
-    let p99 = chvein.sink.percentile_us(latencies, 99)
+    let p50 = chvein.sink.percentile_us(latencies, 500)
+    let p99 = chvein.sink.percentile_us(latencies, 990)
     let p999 = chvein.sink.percentile_us(latencies, 999)
     ShipReport {
         stats: stats,

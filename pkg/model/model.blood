@@ -183,7 +183,7 @@ pub fn to_otel_log_row(log: ClickStackLog) -> OtelLogRow {
         ResourceSchemaUrl: "",
         ResourceAttributes: res_attrs,
         ScopeSchemaUrl: "",
-        ScopeName: "vein",
+        ScopeName: "chvein",
         ScopeVersion: "0.1.0",
         ScopeAttributes: [],
         LogAttributes: attrs,
@@ -235,7 +235,7 @@ pub struct BatchConfig {
     pub format: WireFormat,
     pub compression: Compression,
     pub gzip_level: u8,
-    pub schema: SchemaMode = SchemaMode.Compact,
+    pub schema: SchemaMode = SchemaMode.ClickStack,
 }
 
 pub fn default_batch_config() -> BatchConfig {
@@ -246,7 +246,7 @@ pub fn default_batch_config() -> BatchConfig {
         format: WireFormat.JsonEachRow,
         compression: Compression.Gzip,
         gzip_level: 6,
-        schema: SchemaMode.Compact,
+        schema: SchemaMode.ClickStack,
     }
 }
 
@@ -299,6 +299,7 @@ pub struct PipeStats {
     pub batches_sent: u64,
     pub batches_retried: u64,
     pub batches_dlq: u64,
+    pub batches_dropped: u64,
 }
 
 pub fn empty_stats() -> PipeStats {
@@ -314,6 +315,7 @@ pub fn empty_stats() -> PipeStats {
         batches_sent: 0,
         batches_retried: 0,
         batches_dlq: 0,
+        batches_dropped: 0,
     }
 }
 

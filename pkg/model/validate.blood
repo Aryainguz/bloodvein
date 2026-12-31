@@ -42,7 +42,7 @@ pub fn validate_clickhouse_config(cfg: ClickHouseConfig) fails { ConfigError } {
     }
     if cfg.endpoint.starts_with("https://") {
         fail ConfigError.TlsNotSupported {
-            detail: "vein v1 disables unaudited TLS; use http:// over localhost/VPC or a local TLS proxy",
+            detail: "chvein does not support native TLS; use http:// over localhost/VPC or a local TLS proxy",
         }
     }
     if !cfg.endpoint.starts_with("http://") {
@@ -73,5 +73,42 @@ pub fn validate_retry_config(cfg: RetryConfig) fails { ConfigError } {
     }
     if cfg.base_backoff_ms > cfg.max_backoff_ms {
         fail ConfigError.InvalidRetryLimit { detail: "base_backoff_ms must be <= max_backoff_ms" }
+    }
+}
+
+pub fn parse_wire_format_strict(raw: str) -> WireFormat fails { ConfigError } {
+    match std.text.ascii_lower_str(raw) {
+        "json" | "jsoneachrow" => WireFormat.JsonEachRow,
+        "rowbinary" | "rb" => WireFormat.RowBinary,
+        _ => fail ConfigError.InvalidValue { field: "format", detail: "expected 'json' or 'rowbinary', got '$raw'" },
+    }
+}
+
+pub fn parse_compression_strict(raw: str) -> Compression fails { ConfigError } {
+    match std.text.ascii_lower_str(raw) {
+        "none" | "identity" => Compression.None,
+        "gzip" => Compression.Gzip,
+        "lz4" => Compression.Lz4,
+        _ => fail ConfigError.InvalidValue { field: "compression", detail: "expected 'none', 'gzip', or 'lz4', got '$raw'" },
+    }
+}
+
+pub fn parse_schema_mode_strict(raw: str) -> SchemaMode fails { ConfigError } {
+    match std.text.ascii_lower_str(raw) {
+        "clickstack" | "hyperdx" | "otel" => SchemaMode.ClickStack,
+        "compact" => SchemaMode.Compact,
+        _ => fail ConfigError.InvalidValue { field: "schema", detail: "expected 'clickstack' or 'compact', got '$raw'" },
+    }
+}
+
+pub fn parse_severity_strict(raw: str) -> Severity fails { ConfigError } {
+    match std.text.ascii_lower_str(raw) {
+        "trace" | "trc" => Severity.Trace,
+        "debug" | "dbg" => Severity.Debug,
+        "info" => Severity.Info,
+        "warn" | "warning" => Severity.Warn,
+        "error" | "err" => Severity.Error,
+        "fatal" | "crit" | "critical" | "panic" => Severity.Fatal,
+        _ => fail ConfigError.InvalidValue { field: "min_severity", detail: "expected trace|debug|info|warn|error|fatal, got '$raw'" },
     }
 }

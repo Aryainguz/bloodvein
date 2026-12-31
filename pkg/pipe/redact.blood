@@ -14,6 +14,22 @@ priv fn is_token_char(b: u8) -> bool {
     b == 46 || b == 95 || b == 45
 }
 
+priv fn is_kv_val_char(b: u8) -> bool {
+    b > 32 && b != 34 && b != 39 && b != 44 && b != 59 && b != 38 && b != 125 && b != 93
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn is_ident_boundary_before(v: [u8], pos: u64) -> bool {
+    if pos == 0 {
+        return true
+    }
+    let prev = v[pos - 1]
+    !((prev >= 97 && prev <= 122) || (prev >= 65 && prev <= 90) || (prev >= 48 && prev <= 57) || prev == 95)
+}
+
 // Single-pass email redactor: avoids regex overhead on the hot path.
 pub fn redact_emails(s: str, replacement: str) -> str {
     if !s.contains("@") {
@@ -64,14 +80,14 @@ priv fn redact_prefix_token(s: str, prefix: str, keep_prefix: bool, min_tail: u6
     let bytes = std.bytes.of_str(s)
     let v = bytes.view_of()
     let n = v.len()
-    let plen = prefix.len()
+    let pbytes = std.bytes.of_str(prefix)
+    let pv = pbytes.view_of()
+    let plen = pv.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
         let hit = false
         if i + plen <= n {
-            let pbytes = std.bytes.of_str(prefix)
-            let pv = pbytes.view_of()
             let k: u64 = 0
             let eq = true
             while k < plen {
@@ -107,6 +123,60 @@ priv fn redact_prefix_token(s: str, prefix: str, keep_prefix: bool, min_tail: u6
     out.to_str() ?? s.clone()
 }
 
+// Redact common key=value secret patterns (case-insensitive key match, preserving key=).
+priv fn redact_kv_secret(s: str, key_eq_lower: str, replacement: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let v = bytes.view_of()
+    let n = v.len()
+    let pbytes = std.bytes.of_str(key_eq_lower)
+    let pv = pbytes.view_of()
+    let plen = pv.len()
+    if n < plen + 1 {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        let hit = false
+        if i + plen < n && is_ident_boundary_before(v, i) {
+            let k: u64 = 0
+            let eq = true
+            while k < plen {
+                if ascii_lower_byte(v[i + k]) != pv[k] {
+                    eq = false
+                    break
+                }
+                k += 1
+            }
+            hit = eq
+        }
+        if hit {
+            let val_start = i + plen
+            let j = val_start
+            while j < n && is_kv_val_char(v[j]) {
+                j += 1
+            }
+            if j > val_start {
+                out.push_bytes(v[i..val_start])
+                out.push_str(replacement)
+                changed = true
+                i = j
+            } else {
+                out.push_byte(v[i])
+                i += 1
+            }
+        } else {
+            out.push_byte(v[i])
+            i += 1
+        }
+    }
+    if !changed {
+        return s.clone()
+    }
+    out.to_str() ?? s.clone()
+}
+
 pub fn redact_text(input: str, policy: chvein.model.RedactPolicy) -> str {
     let cur = input.clone()
     if policy.redact_emails {
@@ -118,6 +188,15 @@ pub fn redact_text(input: str, policy: chvein.model.RedactPolicy) -> str {
     if policy.redact_api_keys {
         cur = redact_prefix_token(cur, "sk-", false, 12, policy.replacement)
         cur = redact_prefix_token(cur, "ghp_", false, 12, policy.replacement)
+        if cur.contains("=") {
+            cur = redact_kv_secret(cur, "api_key=", policy.replacement)
+            cur = redact_kv_secret(cur, "apikey=", policy.replacement)
+            cur = redact_kv_secret(cur, "access_token=", policy.replacement)
+            cur = redact_kv_secret(cur, "token=", policy.replacement)
+            cur = redact_kv_secret(cur, "password=", policy.replacement)
+            cur = redact_kv_secret(cur, "passwd=", policy.replacement)
+            cur = redact_kv_secret(cur, "secret=", policy.replacement)
+        }
     }
     cur
 }

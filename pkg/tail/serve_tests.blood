@@ -99,3 +99,44 @@ test "chvein serve live file tailer follows appends and file rotation without lo
         assert total_out == 3
     } }
 }
+
+test "serve rejects unsupported Content-Encoding with 415" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = chvein.model.default_serve_config()
+        let f = chvein.pipe.compile_filter(cfg.filter)?
+        let st = ServiceState.new(move cfg, move f)?
+        let hdrs = std.bytes.of_str("Content-Type: application/json\r\nContent-Encoding: br\r\n")
+        let body = std.bytes.of_str("{}")
+        let (code, _, _) = dispatch_service_request(mut st, http.Method.Post, "/v1/logs", hdrs.view_of(), body.view_of())
+        assert code == 415
+    }
+}
+
+test "serve ordered checkpointing waits for earlier sequence and halts on failed batch" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = chvein.model.default_serve_config()
+        let f = chvein.pipe.compile_filter(cfg.filter)?
+        let st = ServiceState.new(move cfg, move f)?
+        let c1: Vec<TailCursor> = [TailCursor { path: "/a.log", offset: 100, inode: 1, dev: 1 }]
+        let c2: Vec<TailCursor> = [TailCursor { path: "/a.log", offset: 200, inode: 1, dev: 1 }]
+
+        // Seq 2 finishes before Seq 1 -> must NOT advance yet
+        let r2 = record_completed_batch(mut st, 2, c2)
+        assert r2.is_none()
+        assert st.next_commit_seq == 1
+
+        // Seq 1 finishes -> advances contiguously through 1 and 2 to offset 200
+        let r1 = record_completed_batch(mut st, 1, c1)
+        assert r1.is_some()
+        assert st.next_commit_seq == 3
+        if r1 is .Some(cs) {
+            assert cs[0].offset == 200
+        }
+
+        // Once checkpoint_halted is set, later sequences never advance checkpoint
+        st.checkpoint_halted = true
+        let c3: Vec<TailCursor> = [TailCursor { path: "/a.log", offset: 300, inode: 1, dev: 1 }]
+        let r3 = record_completed_batch(mut st, 3, c3)
+        assert r3.is_none()
+    }
+}

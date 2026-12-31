@@ -1,31 +1,54 @@
 namespace chvein
 
-test "parse_cli handles subcommands, flags, and defaults" {
+test "parse_cli handles subcommands, flags, --flag=value, and ClickStack default" {
     provide { std.sys.Env.Test } {
         let args = [
             "ship",
             "/var/log/app.ndjson",
-            "--endpoint", "http://ch.internal:8123",
+            "--endpoint=http://ch.internal:8123",
             "--database", "logs",
-            "--table", "events",
+            "--table=events",
             "--format", "rowbinary",
-            "--compression", "lz4",
+            "--compression=lz4",
             "--min-status", "400",
-            "--min-latency", "500",
+            "--min-latency=500",
             "--match-any",
             "--dry-run",
         ]
         let cfg = parse_cli(args)
+        assert cfg.parse_error.is_none()
         assert cfg.cmd == "ship"
         assert cfg.input_path == "/var/log/app.ndjson"
         assert cfg.ch.endpoint == "http://ch.internal:8123"
         assert cfg.ch.database == "logs"
         assert cfg.ch.table == "events"
+        assert cfg.batch.schema == chvein.model.SchemaMode.ClickStack
         assert cfg.batch.format == chvein.model.WireFormat.RowBinary
         assert cfg.batch.compression == chvein.model.Compression.Lz4
         assert cfg.filter.min_status == 400
         assert cfg.filter.min_latency_ms == 500
         assert cfg.filter.match_any
         assert cfg.dry_run
+    }
+}
+
+test "parse_cli honors explicit --schema compact and rejects unknown flags/commands/values" {
+    provide { std.sys.Env.Test } {
+        let c1 = parse_cli(["init", "--schema=compact"])
+        assert c1.parse_error.is_none()
+        assert c1.batch.schema == chvein.model.SchemaMode.Compact
+        assert c1.schema_set
+
+        let c2 = parse_cli(["ship", "--frobnicate"])
+        assert c2.parse_error.is_some()
+
+        let c3 = parse_cli(["shpi", "file.ndjson"])
+        assert c3.parse_error.is_some()
+
+        let c4 = parse_cli(["ship", "--format", "bogus"])
+        assert c4.parse_error.is_some()
+
+        let c5 = parse_cli(["ship", "--batch-rows", "abc"])
+        assert c5.parse_error.is_some()
     }
 }

@@ -11,7 +11,7 @@ test "percentile_us computes p50, p99, and p999 accurately" {
     assert percentile_us([], 990) == 0
 }
 
-test "DLQ replay recovers persisted batches and cleans up only on success" {
+test "DLQ replay recovers persisted batches from directory and fails on missing dir" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, FakeSink(10, 503) } {
         let bcfg = chvein.model.BatchConfig {
             max_rows: 1, max_bytes: 65536, flush_interval_ms: 1000,
@@ -20,7 +20,7 @@ test "DLQ replay recovers persisted batches and cleans up only on success" {
         }
         let rcfg = chvein.model.RetryConfig {
             max_retries: 1, base_backoff_ms: 10, max_backoff_ms: 50,
-            dlq_path: "/dlq_replay/out",
+            dlq_path: "/dlq_replay",
         }
         let batcher = Batcher.new(bcfg, move rcfg)
         let stats = chvein.model.empty_stats()
@@ -28,7 +28,19 @@ test "DLQ replay recovers persisted batches and cleans up only on success" {
         batcher.pending_rows = 1
         let ok = batcher.flush(mut stats)?
         assert !ok
-        assert std.sys.Fs.exists("/dlq_replay/out.batch-1.dlq")?
+        assert std.sys.Fs.list("/dlq_replay")?.len() == 1
+
+        // Missing directory must fail with IoError
+        let missing = try {
+            replay_dlq_dir(
+                "/dlq_does_not_exist",
+                chvein.model.WireFormat.JsonEachRow,
+                chvein.model.Compression.None,
+                chvein.model.default_retry_config(),
+                mut stats,
+            )?
+        }
+        assert missing.is_err()
 
         // Replay while ClickHouse is still returning 503 -> file must remain intact
         let still_down = replay_dlq_dir(
@@ -40,9 +52,9 @@ test "DLQ replay recovers persisted batches and cleans up only on success" {
         )?
         assert still_down.replayed == 0
         assert still_down.failed == 1
-        assert std.sys.Fs.exists("/dlq_replay/out.batch-1.dlq")?
+        assert std.sys.Fs.list("/dlq_replay")?.len() == 1
 
-        // Now provide a healthy sink over the same MemFs and replay -> succeeds & deletes file
+        // Healthy sink -> succeeds & deletes file
         provide { FakeSink(0, 200) } {
             let recovered = replay_dlq_dir(
                 "/dlq_replay",
@@ -54,7 +66,7 @@ test "DLQ replay recovers persisted batches and cleans up only on success" {
             assert recovered.replayed == 1
             assert recovered.failed == 0
             assert recovered.bytes_replayed > 0
-            assert !std.sys.Fs.exists("/dlq_replay/out.batch-1.dlq")?
+            assert std.sys.Fs.list("/dlq_replay")?.len() == 0
         }
     }
 }

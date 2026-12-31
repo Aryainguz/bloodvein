@@ -28,3 +28,14 @@ test "parse_toml_config rejects unknown keys and invalid https endpoint fail-fas
     let r2 = try { validate_serve_config(cfg)? }
     assert r2.is_err()
 }
+
+test "parse_toml_config rejects invalid format, compression, and schema values" {
+    let bad_fmt = "[batch]\nformat = \"rowbin\"\n"
+    assert (try { parse_toml_config(bad_fmt)? }).is_err()
+
+    let bad_comp = "[batch]\ncompression = \"zstd\"\n"
+    assert (try { parse_toml_config(bad_comp)? }).is_err()
+
+    let bad_schema = "[batch]\nschema = \"custom\"\n"
+    assert (try { parse_toml_config(bad_schema)? }).is_err()
+}

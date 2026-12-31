@@ -165,15 +165,13 @@ pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
             else if key == "flush_interval_ms" { cfg.batch.flush_interval_ms = parse_toml_u64("batch.flush_interval_ms", val)? }
             else if key == "gzip_level" { cfg.batch.gzip_level = parse_toml_u64("batch.gzip_level", val)?.to_u8() }
             else if key == "format" {
-                let f = std.text.ascii_lower_str(unquote_toml_str(val)?)
-                cfg.batch.format = if f == "rowbinary" || f == "rb" { WireFormat.RowBinary } else { WireFormat.JsonEachRow }
+                cfg.batch.format = parse_wire_format_strict(unquote_toml_str(val)?)?
             }
             else if key == "compression" {
-                let c = std.text.ascii_lower_str(unquote_toml_str(val)?)
-                cfg.batch.compression = if c == "none" || c == "identity" { Compression.None } else if c == "lz4" { Compression.Lz4 } else { Compression.Gzip }
+                cfg.batch.compression = parse_compression_strict(unquote_toml_str(val)?)?
             }
             else if key == "schema" {
-                cfg.batch.schema = parse_schema_mode(unquote_toml_str(val)?)
+                cfg.batch.schema = parse_schema_mode_strict(unquote_toml_str(val)?)?
             }
             else { fail ConfigError.InvalidValue { field: "batch.$key", detail: "unknown key" } }
         } else if section == "filter" {
@@ -181,7 +179,7 @@ pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
             else if key == "min_latency_ms" { cfg.filter.min_latency_ms = parse_toml_i64("filter.min_latency_ms", val)? }
             else if key == "min_severity" {
                 let s = unquote_toml_str(val)?
-                cfg.filter.min_severity = severity_number(parse_severity(s))
+                cfg.filter.min_severity = severity_number(parse_severity_strict(s)?)
             }
             else if key == "include_pattern" { cfg.filter.include_pattern = unquote_toml_str(val)? }
             else if key == "exclude_pattern" { cfg.filter.exclude_pattern = unquote_toml_str(val)? }
@@ -210,27 +208,27 @@ pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
     cfg
 }
 
-priv fn env_primary_or_legacy(primary: str, legacy: str) -> Option<str> needs { std.sys.Env } {
-    match std.sys.Env.var(primary) {
-        .Some(v) => if v.len() > 0 { .Some(v) } else { std.sys.Env.var(legacy) },
-        .None => std.sys.Env.var(legacy),
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { .None },
+        .None => .None,
     }
 }
 
 pub fn apply_env_overrides(mut cfg: ServeConfig) needs { std.sys.Env } {
-    if env_primary_or_legacy("CHVEIN_CLICKHOUSE_ENDPOINT", "VEIN_CLICKHOUSE_ENDPOINT") is .Some(v) && v.len() > 0 { cfg.ch.endpoint = v }
-    if env_primary_or_legacy("CHVEIN_CLICKHOUSE_DATABASE", "VEIN_CLICKHOUSE_DATABASE") is .Some(v) && v.len() > 0 { cfg.ch.database = v }
-    if env_primary_or_legacy("CHVEIN_CLICKHOUSE_TABLE", "VEIN_CLICKHOUSE_TABLE") is .Some(v) && v.len() > 0 { cfg.ch.table = v }
-    if env_primary_or_legacy("CHVEIN_CLICKHOUSE_USER", "VEIN_CLICKHOUSE_USER") is .Some(v) && v.len() > 0 { cfg.ch.user = v }
-    if env_primary_or_legacy("CHVEIN_CLICKHOUSE_PASSWORD", "VEIN_CLICKHOUSE_PASSWORD") is .Some(v) && v.len() > 0 { cfg.ch.password = v }
-    if env_primary_or_legacy("CHVEIN_LISTEN_HOST", "VEIN_LISTEN_HOST") is .Some(v) && v.len() > 0 { cfg.host = v }
-    if env_primary_or_legacy("CHVEIN_LISTEN_PORT", "VEIN_LISTEN_PORT") is .Some(v) && v.len() > 0 {
+    if env_non_empty("CHVEIN_CLICKHOUSE_ENDPOINT") is .Some(v) { cfg.ch.endpoint = v }
+    if env_non_empty("CHVEIN_CLICKHOUSE_DATABASE") is .Some(v) { cfg.ch.database = v }
+    if env_non_empty("CHVEIN_CLICKHOUSE_TABLE") is .Some(v) { cfg.ch.table = v }
+    if env_non_empty("CHVEIN_CLICKHOUSE_USER") is .Some(v) { cfg.ch.user = v }
+    if env_non_empty("CHVEIN_CLICKHOUSE_PASSWORD") is .Some(v) { cfg.ch.password = v }
+    if env_non_empty("CHVEIN_LISTEN_HOST") is .Some(v) { cfg.host = v }
+    if env_non_empty("CHVEIN_LISTEN_PORT") is .Some(v) {
         let p = std.num.parse_u64(v) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
         if p > 0 && p <= 65535 { cfg.port = p.to_u16() }
     }
-    if env_primary_or_legacy("CHVEIN_SCHEMA", "VEIN_SCHEMA") is .Some(v) && v.len() > 0 { cfg.batch.schema = parse_schema_mode(v) }
-    if env_primary_or_legacy("CHVEIN_DLQ_PATH", "VEIN_DLQ_PATH") is .Some(v) && v.len() > 0 { cfg.retry.dlq_path = v }
-    if env_primary_or_legacy("CHVEIN_CHECKPOINT_PATH", "VEIN_CHECKPOINT_PATH") is .Some(v) && v.len() > 0 { cfg.checkpoint_path = v }
+    if env_non_empty("CHVEIN_SCHEMA") is .Some(v) { cfg.batch.schema = parse_schema_mode(v) }
+    if env_non_empty("CHVEIN_DLQ_PATH") is .Some(v) { cfg.retry.dlq_path = v }
+    if env_non_empty("CHVEIN_CHECKPOINT_PATH") is .Some(v) { cfg.checkpoint_path = v }
 }
 
 pub fn validate_serve_config(cfg: ServeConfig) fails { ConfigError } {

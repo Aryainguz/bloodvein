@@ -42,7 +42,7 @@ test "zero data loss on simulated ClickHouse 503 with exponential backoff" {
             max_retries: 3,
             base_backoff_ms: 50,
             max_backoff_ms: 500,
-            dlq_path: "/tmp/vein_test",
+            dlq_path: "/tmp/chvein_test_dlq",
         }
         let batcher = Batcher.new(bcfg, move rcfg)
         let stats = chvein.model.empty_stats()
@@ -58,10 +58,11 @@ test "zero data loss on simulated ClickHouse 503 with exponential backoff" {
         assert stats.batches_sent == 1
         assert stats.batches_retried == 2
         assert stats.batches_dlq == 0
+        assert stats.batches_dropped == 0
     }
 }
 
-test "exhausted 503 retries spill safely to DLQ with zero data loss" {
+test "exhausted 503 retries spill safely to DLQ directory without overwriting across runs" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, FakeSink(10, 503) } {
         let bcfg = chvein.model.BatchConfig {
             max_rows: 1,
@@ -71,25 +72,38 @@ test "exhausted 503 retries spill safely to DLQ with zero data loss" {
             compression: chvein.model.Compression.None,
             gzip_level: 6,
         }
-        let rcfg = chvein.model.RetryConfig {
+        let rcfg1 = chvein.model.RetryConfig {
             max_retries: 2,
             base_backoff_ms: 10,
             max_backoff_ms: 100,
-            dlq_path: "/dlq/vein",
+            dlq_path: "/dlq/chvein",
         }
-        let batcher = Batcher.new(bcfg, move rcfg)
+        let batcher1 = Batcher.new(bcfg, move rcfg1)
         let stats = chvein.model.empty_stats()
-        batcher.buf.push_str("{\"msg\":\"critical-event\"}\n")
-        batcher.pending_rows = 1
-
-        let ok = batcher.flush(mut stats)?
-        assert !ok
+        batcher1.buf.push_str("{\"msg\":\"critical-event-1\"}\n")
+        batcher1.pending_rows = 1
+        let out1 = batcher1.flush_outcome(mut stats)?
+        assert out1 == SendOutcome.SpilledToDlq
         assert FakeSinkCtrl.attempts() == 3
-        assert FakeSinkCtrl.accepted_batches() == 0
         assert stats.batches_dlq == 1
-        assert std.sys.Fs.exists("/dlq/vein.batch-1.dlq")?
-        let saved = std.sys.Fs.read_text("/dlq/vein.batch-1.dlq")?
-        assert saved == "{\"msg\":\"critical-event\"}\n"
+        assert stats.batches_dropped == 0
+
+        // Second separate Batcher (simulating process restart with seq reset to 1) must not overwrite!
+        let rcfg2 = chvein.model.RetryConfig {
+            max_retries: 0,
+            base_backoff_ms: 10,
+            max_backoff_ms: 100,
+            dlq_path: "/dlq/chvein",
+        }
+        let batcher2 = Batcher.new(bcfg, move rcfg2)
+        batcher2.buf.push_str("{\"msg\":\"critical-event-2\"}\n")
+        batcher2.pending_rows = 1
+        let out2 = batcher2.flush_outcome(mut stats)?
+        assert out2 == SendOutcome.SpilledToDlq
+        assert stats.batches_dlq == 2
+
+        let entries = std.sys.Fs.list("/dlq/chvein")?
+        assert entries.len() == 2
     }
 }
 
@@ -114,11 +128,40 @@ test "permanent 400 error goes straight to DLQ without retrying" {
         batcher.buf.push_str("bad-row\n")
         batcher.pending_rows = 1
 
-        let ok = batcher.flush(mut stats)?
-        assert !ok
+        let out = batcher.flush_outcome(mut stats)?
+        assert out == SendOutcome.SpilledToDlq
         assert FakeSinkCtrl.attempts() == 1
         assert stats.batches_retried == 0
         assert stats.batches_dlq == 1
-        assert std.sys.Fs.exists("/dlq/perm.batch-1.dlq")?
+        let entries = std.sys.Fs.list("/dlq/perm")?
+        assert entries.len() == 1
+    }
+}
+
+test "failed batch without DLQ increments batches_dropped and returns Failed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, FakeSink(5, 503) } {
+        let bcfg = chvein.model.BatchConfig {
+            max_rows: 1,
+            max_bytes: 65536,
+            flush_interval_ms: 1000,
+            format: chvein.model.WireFormat.JsonEachRow,
+            compression: chvein.model.Compression.None,
+            gzip_level: 6,
+        }
+        let rcfg = chvein.model.RetryConfig {
+            max_retries: 1,
+            base_backoff_ms: 10,
+            max_backoff_ms: 50,
+            dlq_path: "",
+        }
+        let batcher = Batcher.new(bcfg, move rcfg)
+        let stats = chvein.model.empty_stats()
+        batcher.buf.push_str("{\"msg\":\"no-dlq\"}\n")
+        batcher.pending_rows = 1
+
+        let out = batcher.flush_outcome(mut stats)?
+        assert out == SendOutcome.Failed
+        assert stats.batches_dlq == 0
+        assert stats.batches_dropped == 1
     }
 }

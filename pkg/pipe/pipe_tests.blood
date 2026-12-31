@@ -99,3 +99,27 @@ test "process_line counts malformed and dropped accurately" {
     assert stats.lines_matched == 1
     assert out.len() > 0
 }
+
+test "redacts key=value secrets and escapes user_email in JSON" {
+    let line = "{\"ts\":1767150000000,\"level\":\"warn\",\"service\":\"auth\",\"trace_id\":\"t1\",\"status\":429,\"latency_ms\":10,\"user_email\":\"a\\\"},\\\"injected\\\":\\\"yes\",\"path\":\"/v1/auth\",\"msg\":\"rate limited api_key=sk_live_999999 token=tok_abc12345 password=s3cr3t secret=my_secret_val\"}"
+    let b = std.bytes.of_str(line)
+    let policy = chvein.model.default_redact_policy()
+    let log = parse_ndjson_line(b.view_of(), policy)?
+    assert !log.Body.contains("sk_live_999999")
+    assert !log.Body.contains("tok_abc12345")
+    assert !log.Body.contains("s3cr3t")
+    assert !log.Body.contains("my_secret_val")
+    assert log.Body.contains("api_key=[REDACTED]")
+    assert log.Body.contains("token=[REDACTED]")
+    assert log.Body.contains("password=[REDACTED]")
+    assert log.Body.contains("secret=[REDACTED]")
+
+    let no_redact = chvein.model.RedactPolicy {
+        redact_emails: false,
+        redact_bearer_tokens: false,
+        redact_api_keys: false,
+        replacement: "[REDACTED]",
+    }
+    let raw_log = parse_ndjson_line(b.view_of(), no_redact)?
+    assert raw_log.LogAttributes.contains("\\\"injected\\\"")
+}

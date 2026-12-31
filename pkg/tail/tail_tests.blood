@@ -133,3 +133,48 @@ test "OTLP/HTTP JSON /v1/logs ingestion handles valid, empty, and malformed payl
         assert r_bad.is_none()
     }
 }
+
+test "serial ship does not advance checkpoint when batch fails with no DLQ" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, chvein.sink.FakeSink(10, 503) } {
+        let log_path = "/var/log/fail_ckpt.ndjson"
+        let ckpt = "/var/lib/chvein/fail_ckpt.json"
+        let l1 = "{\"ts\":1,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t1\",\"status\":500,\"latency_ms\":100,\"user_email\":\"a@b.io\",\"path\":\"/a\",\"msg\":\"err1\"}\n"
+        std.sys.Fs.make_dir_all("/var/log")?
+        std.sys.Fs.write(log_path, std.bytes.of_str(l1))?
+
+        let f = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
+        let pol = chvein.model.default_redact_policy()
+        let bcfg = chvein.model.BatchConfig {
+            max_rows: 10, max_bytes: 65536, flush_interval_ms: 1000,
+            format: chvein.model.WireFormat.JsonEachRow,
+            compression: chvein.model.Compression.None, gzip_level: 6,
+        }
+        let rcfg = chvein.model.RetryConfig { max_retries: 0, base_backoff_ms: 1, max_backoff_ms: 10, dlq_path: "" }
+        let r = ship_file(log_path, ckpt, f, pol, bcfg, move rcfg)?
+        assert r.stats.batches_dropped == 1
+        assert r.stats.batches_dlq == 0
+        assert load_offset(ckpt, log_path)? == 0
+    }
+}
+
+test "serial ship processes final line without trailing newline" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, chvein.sink.FakeSink(0, 200) } {
+        let log_path = "/var/log/no_nl.ndjson"
+        let ckpt = "/var/lib/chvein/no_nl.json"
+        let l1 = "{\"ts\":1,\"level\":\"info\",\"service\":\"api\",\"trace_id\":\"t1\",\"status\":200,\"latency_ms\":10,\"user_email\":\"\",\"path\":\"/a\",\"msg\":\"first\"}\n"
+        let l2 = "{\"ts\":2,\"level\":\"info\",\"service\":\"api\",\"trace_id\":\"t2\",\"status\":200,\"latency_ms\":10,\"user_email\":\"\",\"path\":\"/b\",\"msg\":\"last-no-newline\"}"
+        std.sys.Fs.make_dir_all("/var/log")?
+        std.sys.Fs.write(log_path, std.bytes.of_str("$l1$l2"))?
+
+        let f = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
+        let pol = chvein.model.default_redact_policy()
+        let bcfg = chvein.model.BatchConfig {
+            max_rows: 10, max_bytes: 65536, flush_interval_ms: 1000,
+            format: chvein.model.WireFormat.JsonEachRow,
+            compression: chvein.model.Compression.None, gzip_level: 6,
+        }
+        let r = ship_file(log_path, ckpt, f, pol, bcfg, chvein.model.default_retry_config())?
+        assert r.stats.lines_matched == 2
+        assert chvein.sink.FakeSinkCtrl.accepted_rows() == 2
+    }
+}

@@ -4,6 +4,8 @@ namespace chvein.tail
 pub struct CheckpointEntry {
     pub path: str,
     pub offset: u64,
+    pub inode: Option<u64>,
+    pub dev: Option<u64>,
 }
 
 @derive(std.Json)
@@ -11,29 +13,45 @@ pub struct CheckpointFile {
     pub entries: Vec<CheckpointEntry>,
 }
 
-pub fn load_offset(ckpt_path: str, target_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+@derive(Copy, Eq)
+pub struct FilePosition {
+    pub offset: u64,
+    pub inode: u64,
+    pub dev: u64,
+}
+
+pub fn load_position(ckpt_path: str, target_path: str) -> FilePosition needs { std.sys.Fs } fails { std.sys.IoError } {
+    let empty = FilePosition { offset: 0, inode: 0, dev: 0 }
     if ckpt_path.len() == 0 {
-        return 0
+        return empty
     }
     if !std.sys.Fs.exists(ckpt_path)? {
-        return 0
+        return empty
     }
     let text = std.sys.Fs.read_text(ckpt_path) catch {
-        std.sys.IoError { .. } => return 0,
-        std.Malformed { .. } => return 0,
+        std.sys.IoError { .. } => return empty,
+        std.Malformed { .. } => return empty,
     }
     let parsed = std.json.decode<CheckpointFile>(text) catch {
-        std.json.Bad { .. } => return 0,
+        std.json.Bad { .. } => return empty,
     }
     for e in parsed.entries {
         if e.path == target_path {
-            return e.offset
+            return FilePosition {
+                offset: e.offset,
+                inode: e.inode ?? 0,
+                dev: e.dev ?? 0,
+            }
         }
     }
-    0
+    empty
 }
 
-pub fn save_offset(ckpt_path: str, target_path: str, offset: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn load_offset(ckpt_path: str, target_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    load_position(ckpt_path, target_path)?.offset
+}
+
+pub fn save_position(ckpt_path: str, target_path: str, offset: u64, inode: u64, dev: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     if ckpt_path.len() == 0 {
         return
     }
@@ -52,11 +70,22 @@ pub fn save_offset(ckpt_path: str, target_path: str, offset: u64) needs { std.sy
             }
         }
     }
-    entries.push(CheckpointEntry { path: target_path.clone(), offset: offset })
+    entries.push(CheckpointEntry {
+        path: target_path.clone(),
+        offset: offset,
+        inode: if inode > 0 { .Some(inode) } else { .None },
+        dev: if dev > 0 { .Some(dev) } else { .None },
+    })
     let dir = std.path.parent(ckpt_path) catch { std.NotFound { .. } => "." }
-    if dir != "." {
+    if dir.len() > 0 && dir != "." {
         std.sys.Fs.make_dir_all(dir)?
     }
     let encoded = std.json.encode<CheckpointFile>(CheckpointFile { entries: entries })
-    std.sys.Fs.write(ckpt_path, std.bytes.of_str(encoded))?
+    let tmp_path = "$ckpt_path.tmp"
+    std.sys.Fs.write(tmp_path, std.bytes.of_str(encoded))?
+    std.sys.Fs.rename(tmp_path, ckpt_path)?
+}
+
+pub fn save_offset(ckpt_path: str, target_path: str, offset: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_position(ckpt_path, target_path, offset, 0, 0)?
 }

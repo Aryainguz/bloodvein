@@ -1,4 +1,4 @@
-namespace vein.tail
+namespace chvein.tail
 
 @derive(std.Json)
 pub struct CheckpointEntry {

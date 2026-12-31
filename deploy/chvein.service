@@ -1,14 +1,14 @@
 [Unit]
-Description=vein ClickHouse OTLP/NDJSON log gateway
+Description=chvein ClickHouse OTLP/NDJSON log gateway
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=vein
-Group=vein
-EnvironmentFile=-/etc/vein/secrets.env
-ExecStart=/usr/local/bin/vein serve --config /etc/vein/vein.toml
+User=chvein
+Group=chvein
+EnvironmentFile=-/etc/chvein/secrets.env
+ExecStart=/usr/local/bin/chvein serve --config /etc/chvein/chvein.toml
 Restart=always
 RestartSec=3s
 KillSignal=SIGTERM
@@ -16,7 +16,7 @@ TimeoutStopSec=15s
 MemoryMax=128M
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/vein /var/spool/vein
+ReadWritePaths=/var/lib/chvein /var/spool/chvein
 
 [Install]
 WantedBy=multi-user.target

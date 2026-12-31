@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache Blood toolchain (${{ env.BLOOD_VERSION }})
         id: cache-blood
@@ -46,13 +46,13 @@ jobs:
       - name: Build release artifacts & SHA256SUMS
         run: |
           mkdir -p release-dist
-          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build vein.main --release --lto=full -o release-dist/vein-native-generic-x86_64-linux
-          strip -s release-dist/vein-native-generic-x86_64-linux
-          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build vein.main --release --opt=s --lto=full -o release-dist/vein-small-x86_64-linux
-          strip -s release-dist/vein-small-x86_64-linux
+          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build chvein.main --release --lto=full -o release-dist/chvein-native-generic-x86_64-linux
+          strip -s release-dist/chvein-native-generic-x86_64-linux
+          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build chvein.main --release --opt=s --lto=full -o release-dist/chvein-small-x86_64-linux
+          strip -s release-dist/chvein-small-x86_64-linux
           (
             cd release-dist
-            sha256sum vein-native-generic-x86_64-linux vein-small-x86_64-linux > SHA256SUMS
+            sha256sum chvein-native-generic-x86_64-linux chvein-small-x86_64-linux > SHA256SUMS
           )
           ls -lh release-dist
           cat release-dist/SHA256SUMS
@@ -61,4 +61,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}"             release-dist/vein-native-generic-x86_64-linux             release-dist/vein-small-x86_64-linux             release-dist/SHA256SUMS             --draft             --title "vein ${GITHUB_REF_NAME}"             --generate-notes
+          gh release create "${GITHUB_REF_NAME}"             release-dist/chvein-native-generic-x86_64-linux             release-dist/chvein-small-x86_64-linux             release-dist/SHA256SUMS             --draft             --title "chvein ${GITHUB_REF_NAME}"             --generate-notes

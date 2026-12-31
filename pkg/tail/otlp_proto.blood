@@ -1,4 +1,4 @@
-namespace vein.tail
+namespace chvein.tail
 
 priv const MAX_PROTO_DEPTH: u64 = 16
 
@@ -179,7 +179,7 @@ priv fn decode_any_value(buf: [u8], start: u64, end: u64, depth: u64) -> str fai
     out
 }
 
-priv fn decode_key_value(buf: [u8], start: u64, end: u64, depth: u64) -> vein.model.KvPair fails { OtlpError } {
+priv fn decode_key_value(buf: [u8], start: u64, end: u64, depth: u64) -> chvein.model.KvPair fails { OtlpError } {
     if depth >= MAX_PROTO_DEPTH {
         fail OtlpError.InvalidProtobuf { detail: "max nesting depth exceeded" }
     }
@@ -199,7 +199,7 @@ priv fn decode_key_value(buf: [u8], start: u64, end: u64, depth: u64) -> vein.mo
             skip_field(buf, wt, mut cur)?
         }
     }
-    vein.model.KvPair { key: k, value: v }
+    chvein.model.KvPair { key: k, value: v }
 }
 
 priv fn is_sensitive_attr_key(key: str) -> bool {
@@ -209,17 +209,17 @@ priv fn is_sensitive_attr_key(key: str) -> bool {
         || lower.contains("ssn") || lower.contains("card")
 }
 
-priv fn redact_kv(move kv: vein.model.KvPair, policy: vein.model.RedactPolicy) -> vein.model.KvPair {
+priv fn redact_kv(move kv: chvein.model.KvPair, policy: chvein.model.RedactPolicy) -> chvein.model.KvPair {
     let any_redact = policy.redact_emails || policy.redact_bearer_tokens || policy.redact_api_keys
     if !any_redact {
         return kv
     }
     if is_sensitive_attr_key(kv.key) && kv.value.len() > 0 {
-        return vein.model.KvPair { key: kv.key, value: policy.replacement.clone() }
+        return chvein.model.KvPair { key: kv.key, value: policy.replacement.clone() }
     }
-    vein.model.KvPair {
+    chvein.model.KvPair {
         key: kv.key,
-        value: vein.pipe.redact_text(kv.value, policy),
+        value: chvein.pipe.redact_text(kv.value, policy),
     }
 }
 
@@ -232,10 +232,10 @@ priv fn sev_text_from_num(n: u8) -> str {
     else { "TRACE" }
 }
 
-priv fn decode_resource(buf: [u8], start: u64, end: u64, policy: vein.model.RedactPolicy) -> (str, Vec<vein.model.KvPair>) fails { OtlpError } {
+priv fn decode_resource(buf: [u8], start: u64, end: u64, policy: chvein.model.RedactPolicy) -> (str, Vec<chvein.model.KvPair>) fails { OtlpError } {
     let cur = ProtoCursor { pos: start, end: end }
     let svc = "unknown-service"
-    let attrs: Vec<vein.model.KvPair> = []
+    let attrs: Vec<chvein.model.KvPair> = []
     while cur.pos < cur.end {
         let tag = read_varint(buf, mut cur)?
         let field = tag >> 3
@@ -256,11 +256,11 @@ priv fn decode_resource(buf: [u8], start: u64, end: u64, policy: vein.model.Reda
     (svc, attrs)
 }
 
-priv fn decode_scope(buf: [u8], start: u64, end: u64, policy: vein.model.RedactPolicy) -> (str, str, Vec<vein.model.KvPair>) fails { OtlpError } {
+priv fn decode_scope(buf: [u8], start: u64, end: u64, policy: chvein.model.RedactPolicy) -> (str, str, Vec<chvein.model.KvPair>) fails { OtlpError } {
     let cur = ProtoCursor { pos: start, end: end }
     let name = ""
     let version = ""
-    let attrs: Vec<vein.model.KvPair> = []
+    let attrs: Vec<chvein.model.KvPair> = []
     while cur.pos < cur.end {
         let tag = read_varint(buf, mut cur)?
         let field = tag >> 3
@@ -282,10 +282,10 @@ priv fn decode_scope(buf: [u8], start: u64, end: u64, policy: vein.model.RedactP
     (name, version, attrs)
 }
 
-priv fn clone_kvs(kvs: [vein.model.KvPair]) -> Vec<vein.model.KvPair> {
-    let out: Vec<vein.model.KvPair> = Vec.with_capacity(kvs.len())
+priv fn clone_kvs(kvs: [chvein.model.KvPair]) -> Vec<chvein.model.KvPair> {
+    let out: Vec<chvein.model.KvPair> = Vec.with_capacity(kvs.len())
     for kv in kvs {
-        out.push(vein.model.KvPair { key: kv.key.clone(), value: kv.value.clone() })
+        out.push(chvein.model.KvPair { key: kv.key.clone(), value: kv.value.clone() })
     }
     out
 }
@@ -296,13 +296,13 @@ priv fn decode_log_record(
     end: u64,
     svc: str,
     res_schema: str,
-    res_attrs: [vein.model.KvPair],
+    res_attrs: [chvein.model.KvPair],
     scope_schema: str,
     scope_name: str,
     scope_ver: str,
-    scope_attrs: [vein.model.KvPair],
-    policy: vein.model.RedactPolicy,
-) -> (vein.model.OtelLogRow, i64, i64, str) fails { OtlpError } {
+    scope_attrs: [chvein.model.KvPair],
+    policy: chvein.model.RedactPolicy,
+) -> (chvein.model.OtelLogRow, i64, i64, str) fails { OtlpError } {
     let cur = ProtoCursor { pos: start, end: end }
     let ts_ns: i64 = 0
     let obs_ns: i64 = 0
@@ -313,7 +313,7 @@ priv fn decode_log_record(
     let span_id = ""
     let flags: u8 = 0
     let event_name = ""
-    let log_attrs: Vec<vein.model.KvPair> = []
+    let log_attrs: Vec<chvein.model.KvPair> = []
     let status_code: i64 = 0
     let latency_ms: i64 = 0
     let path_val = ""
@@ -333,7 +333,7 @@ priv fn decode_log_record(
             sev_txt = read_string(buf, mut cur)?
         } else if field == 5 && wt == 2 {
             let (bs, be) = read_len_bounds(buf, mut cur)?
-            body = vein.pipe.redact_text(decode_any_value(buf, bs, be, 1)?, policy)
+            body = chvein.pipe.redact_text(decode_any_value(buf, bs, be, 1)?, policy)
         } else if field == 6 && wt == 2 {
             let (ks, ke) = read_len_bounds(buf, mut cur)?
             let kv = redact_kv(decode_key_value(buf, ks, ke, 1)?, policy)
@@ -365,8 +365,8 @@ priv fn decode_log_record(
     let final_ts = if ts_ns != 0 { ts_ns } else { obs_ns }
     let final_sev_txt = if sev_txt.len() > 0 { sev_txt } else { sev_text_from_num(sev_num) }
 
-    let row = vein.model.OtelLogRow {
-        Timestamp: vein.model.normalize_timestamp_ns(final_ts),
+    let row = chvein.model.OtelLogRow {
+        Timestamp: chvein.model.normalize_timestamp_ns(final_ts),
         TraceId: trace_id,
         SpanId: span_id,
         TraceFlags: flags,
@@ -390,10 +390,10 @@ priv fn decode_log_record(
 // into filtered, PII-redacted OtelLogRow records.
 pub fn decode_otlp_protobuf(
     raw_payload: [u8],
-    filter: vein.pipe.CompiledFilter,
-    policy: vein.model.RedactPolicy,
-    mut stats: vein.model.PipeStats,
-) -> Vec<vein.model.OtelLogRow> fails { OtlpError } {
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    mut stats: chvein.model.PipeStats,
+) -> Vec<chvein.model.OtelLogRow> fails { OtlpError } {
     if raw_payload.len() == 0 {
         fail OtlpError.EmptyPayload
     }
@@ -408,7 +408,7 @@ pub fn decode_otlp_protobuf(
     let buf = expanded.view_of()
     stats.bytes_in += buf.len()
 
-    let rows: Vec<vein.model.OtelLogRow> = []
+    let rows: Vec<chvein.model.OtelLogRow> = []
     let cur = ProtoCursor { pos: 0, end: buf.len() }
     while cur.pos < cur.end {
         let tag = read_varint(buf, mut cur)?
@@ -420,7 +420,7 @@ pub fn decode_otlp_protobuf(
             let rl_cur = ProtoCursor { pos: rls, end: rle }
             let svc = "unknown-service"
             let res_schema = ""
-            let res_attrs: Vec<vein.model.KvPair> = []
+            let res_attrs: Vec<chvein.model.KvPair> = []
             let scope_spans: Vec<(u64, u64)> = []
 
             while rl_cur.pos < rl_cur.end {
@@ -447,7 +447,7 @@ pub fn decode_otlp_protobuf(
                 let scope_name = ""
                 let scope_ver = ""
                 let scope_schema = ""
-                let scope_attrs: Vec<vein.model.KvPair> = []
+                let scope_attrs: Vec<chvein.model.KvPair> = []
                 let rec_spans: Vec<(u64, u64)> = []
 
                 while sl_cur.pos < sl_cur.end {
@@ -479,7 +479,7 @@ pub fn decode_otlp_protobuf(
                         scope_schema, scope_name, scope_ver, scope_attrs.view_of(),
                         policy,
                     )?
-                    let filter_view = vein.model.ClickStackLog {
+                    let filter_view = chvein.model.ClickStackLog {
                         Timestamp: row.Timestamp,
                         SeverityText: row.SeverityText.clone(),
                         SeverityNumber: row.SeverityNumber,
@@ -509,11 +509,11 @@ pub fn decode_otlp_protobuf(
 // Ingest an OTLP/HTTP protobuf payload (raw or gzipped) directly into a Batcher.
 pub fn ingest_otlp_protobuf(
     payload: [u8],
-    filter: vein.pipe.CompiledFilter,
-    policy: vein.model.RedactPolicy,
-    mut batcher: vein.sink.Batcher,
-    mut stats: vein.model.PipeStats,
-) -> u64 needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { OtlpError, std.sys.IoError } {
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    mut batcher: chvein.sink.Batcher,
+    mut stats: chvein.model.PipeStats,
+) -> u64 needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { OtlpError, std.sys.IoError } {
     let rows = decode_otlp_protobuf(payload, filter, policy, mut stats)?
     let accepted: u64 = 0
     for row in rows {

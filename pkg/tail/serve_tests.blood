@@ -1,12 +1,12 @@
-namespace vein.tail
+namespace chvein.tail
 
 
-test "vein serve dispatches /healthz, /readyz, /metrics, OTLP protobuf+gzip, and enforces 429 backpressure" {
-    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, vein.sink.FakeSink(0, 200) } {
-        let cfg = vein.model.default_serve_config()
+test "chvein serve dispatches /healthz, /readyz, /metrics, OTLP protobuf+gzip, and enforces 429 backpressure" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.FakeSink(0, 200) } {
+        let cfg = chvein.model.default_serve_config()
         cfg.batch.max_rows = 100
         cfg.max_queue_rows = 2
-        let filter = vein.pipe.compile_filter(cfg.filter)?
+        let filter = chvein.pipe.compile_filter(cfg.filter)?
         let st = ServiceState.new(move cfg, move filter)?
         let shared = std.sync.Shared.new_mutex(move st)
         defer std.sync.Shared.release_mutex(move shared)
@@ -58,23 +58,23 @@ test "vein serve dispatches /healthz, /readyz, /metrics, OTLP protobuf+gzip, and
         assert s7 == 200
         assert ct7.contains("text/plain")
         let prom = std.text.from_utf8(b7)?
-        assert prom.contains("vein_rows_in_total 2")
-        assert prom.contains("vein_batches_flushed_total 1")
-        assert prom.contains("vein_http_requests_total{endpoint=\"/v1/logs\",status=\"429\"} 1")
-        assert prom.contains("vein_flush_latency_seconds_count 1")
+        assert prom.contains("chvein_rows_in_total 2")
+        assert prom.contains("chvein_batches_flushed_total 1")
+        assert prom.contains("chvein_http_requests_total{endpoint=\"/v1/logs\",status=\"429\"} 1")
+        assert prom.contains("chvein_flush_latency_seconds_count 1")
     } }
 }
 
-test "vein serve live file tailer follows appends and file rotation without loss" {
-    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, vein.sink.FakeSink(0, 200) } {
+test "chvein serve live file tailer follows appends and file rotation without loss" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.FakeSink(0, 200) } {
         std.sys.Fs.make_dir_all("/var/log")?
         let log_path = "/var/log/app.ndjson"
         let ckpt_path = "/var/lib/vein/state.ckpt"
-        let cfg = vein.model.default_serve_config()
+        let cfg = chvein.model.default_serve_config()
         cfg.tail_files = [log_path.clone()]
         cfg.checkpoint_path = ckpt_path
         cfg.batch.max_rows = 1
-        let filter = vein.pipe.compile_filter(cfg.filter)?
+        let filter = chvein.pipe.compile_filter(cfg.filter)?
         let st = ServiceState.new(move cfg, move filter)?
         let shared = std.sync.Shared.new_mutex(move st)
         defer std.sync.Shared.release_mutex(move shared)

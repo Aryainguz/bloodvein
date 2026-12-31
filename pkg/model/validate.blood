@@ -1,4 +1,4 @@
-namespace vein.model
+namespace chvein.model
 
 @derive(Eq, Show)
 pub enum ConfigError {

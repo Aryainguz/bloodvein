@@ -1,4 +1,4 @@
-namespace vein.sink
+namespace chvein.sink
 
 test "percentile_us computes p50, p99, and p999 accurately" {
     let samples: Vec<u64> = []
@@ -13,17 +13,17 @@ test "percentile_us computes p50, p99, and p999 accurately" {
 
 test "DLQ replay recovers persisted batches and cleans up only on success" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, FakeSink(10, 503) } {
-        let bcfg = vein.model.BatchConfig {
+        let bcfg = chvein.model.BatchConfig {
             max_rows: 1, max_bytes: 65536, flush_interval_ms: 1000,
-            format: vein.model.WireFormat.JsonEachRow,
-            compression: vein.model.Compression.None, gzip_level: 6,
+            format: chvein.model.WireFormat.JsonEachRow,
+            compression: chvein.model.Compression.None, gzip_level: 6,
         }
-        let rcfg = vein.model.RetryConfig {
+        let rcfg = chvein.model.RetryConfig {
             max_retries: 1, base_backoff_ms: 10, max_backoff_ms: 50,
             dlq_path: "/dlq_replay/out",
         }
         let batcher = Batcher.new(bcfg, move rcfg)
-        let stats = vein.model.empty_stats()
+        let stats = chvein.model.empty_stats()
         batcher.buf.push_str("{\"msg\":\"saved-in-dlq\"}\n")
         batcher.pending_rows = 1
         let ok = batcher.flush(mut stats)?
@@ -33,9 +33,9 @@ test "DLQ replay recovers persisted batches and cleans up only on success" {
         // Replay while ClickHouse is still returning 503 -> file must remain intact
         let still_down = replay_dlq_dir(
             "/dlq_replay",
-            vein.model.WireFormat.JsonEachRow,
-            vein.model.Compression.None,
-            vein.model.RetryConfig { max_retries: 1, base_backoff_ms: 10, max_backoff_ms: 50, dlq_path: "" },
+            chvein.model.WireFormat.JsonEachRow,
+            chvein.model.Compression.None,
+            chvein.model.RetryConfig { max_retries: 1, base_backoff_ms: 10, max_backoff_ms: 50, dlq_path: "" },
             mut stats,
         )?
         assert still_down.replayed == 0
@@ -46,9 +46,9 @@ test "DLQ replay recovers persisted batches and cleans up only on success" {
         provide { FakeSink(0, 200) } {
             let recovered = replay_dlq_dir(
                 "/dlq_replay",
-                vein.model.WireFormat.JsonEachRow,
-                vein.model.Compression.None,
-                vein.model.default_retry_config(),
+                chvein.model.WireFormat.JsonEachRow,
+                chvein.model.Compression.None,
+                chvein.model.default_retry_config(),
                 mut stats,
             )?
             assert recovered.replayed == 1

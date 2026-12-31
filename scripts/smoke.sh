@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VEIN="${VEIN_BIN:-${ROOT_DIR}/bin/vein-generic}"
-CH_URL="${VEIN_TEST_CH_URL:-${CLICKHOUSE_URL:-http://127.0.0.1:8123}}"
+VEIN="${CHVEIN_BIN:-${ROOT_DIR}/bin/chvein-generic}"
+CH_URL="${CHVEIN_TEST_CH_URL:-${CLICKHOUSE_URL:-http://127.0.0.1:8123}}"
 SMOKE_TABLE="smoke_otel_logs"
-SERVE_PORT="${VEIN_SMOKE_PORT:-14328}"
+SERVE_PORT="${CHVEIN_SMOKE_PORT:-14328}"
 
 ch_sql() {
   curl -fsS -X POST "${CH_URL}/" --data-binary "$1"
@@ -14,10 +14,10 @@ ch_sql() {
 echo "==> Smoke test using VEIN=${VEIN} CH_URL=${CH_URL}"
 
 # 1. check-config
-"${VEIN}" check-config --config "${ROOT_DIR}/deploy/vein.toml.example"
-echo "[PASS] 1. vein check-config validated deploy/vein.toml.example"
+"${VEIN}" check-config --config "${ROOT_DIR}/deploy/chvein.toml.example"
+echo "[PASS] 1. chvein check-config validated deploy/chvein.toml.example"
 
-# 2. vein init (ClickStack 16-col table)
+# 2. chvein init (ClickStack 16-col table)
 ch_sql "DROP TABLE IF EXISTS default.${SMOKE_TABLE}" >/dev/null
 "${VEIN}" init --endpoint "${CH_URL}" --table "${SMOKE_TABLE}"
 EXISTS="$(ch_sql "EXISTS TABLE default.${SMOKE_TABLE}")"
@@ -25,7 +25,7 @@ if [ "${EXISTS}" != "1" ]; then
   echo "FAIL: table default.${SMOKE_TABLE} was not created" >&2
   exit 1
 fi
-echo "[PASS] 2. vein init created ClickStack 16-col table default.${SMOKE_TABLE}"
+echo "[PASS] 2. chvein init created ClickStack 16-col table default.${SMOKE_TABLE}"
 
 # 3. ship fixture file (filter + PII redaction + RowBinary+LZ4)
 "${VEIN}" ship "${ROOT_DIR}/test/fixtures/smoke.ndjson"   --endpoint "${CH_URL}" --table "${SMOKE_TABLE}"   --schema clickstack --format rowbinary --compression lz4   --min-status 400 --min-latency 500 --min-severity error --match-any
@@ -50,7 +50,7 @@ if [ "${REDACTED_CNT}" -lt 2 ]; then
   echo "FAIL: expected >=2 redacted rows, got ${REDACTED_CNT}" >&2
   exit 1
 fi
-echo "[PASS] 3. vein ship fixture: 4/6 rows kept, 2 INFO dropped, PII redacted"
+echo "[PASS] 3. chvein ship fixture: 4/6 rows kept, 2 INFO dropped, PII redacted"
 
 # 4. ship via stdin
 printf '%s
@@ -63,9 +63,9 @@ if [ "${STDIN_CNT}" != "2" ] || [ "${STDIN_PII}" != "0" ]; then
   echo "FAIL: stdin ship expected 2 rows & 0 PII leaks, got rows=${STDIN_CNT} pii=${STDIN_PII}" >&2
   exit 1
 fi
-echo "[PASS] 4. vein ship stdin (-): 2 rows committed & PII redacted"
+echo "[PASS] 4. chvein ship stdin (-): 2 rows committed & PII redacted"
 
-# 5. vein serve: /healthz, /readyz, OTLP JSON, OTLP Protobuf+Gzip, /metrics, SIGTERM drain
+# 5. chvein serve: /healthz, /readyz, OTLP JSON, OTLP Protobuf+Gzip, /metrics, SIGTERM drain
 SERVE_TABLE="smoke_serve_otel_logs"
 ch_sql "DROP TABLE IF EXISTS default.${SERVE_TABLE}" >/dev/null
 SERVE_LOG="$(mktemp)"
@@ -153,8 +153,8 @@ PYEOF
 # Wait briefly for flush, verify /metrics
 sleep 0.35
 METRICS="$(curl -fsS "http://127.0.0.1:${SERVE_PORT}/metrics")"
-echo "${METRICS}" | grep -q "vein_rows_in_total"
-echo "${METRICS}" | grep -q "vein_batches_flushed_total"
+echo "${METRICS}" | grep -q "chvein_rows_in_total"
+echo "${METRICS}" | grep -q "chvein_batches_flushed_total"
 
 # Graceful SIGTERM drain
 kill -TERM "${SERVE_PID}"
@@ -169,5 +169,5 @@ if [ "${JSON_CNT}" != "1" ] || [ "${PROTO_CNT}" != "3" ] || [ "${SERVE_PII}" != 
   cat "${SERVE_LOG}" >&2
   exit 1
 fi
-echo "[PASS] 5. vein serve: /healthz, /readyz, OTLP JSON (1) + Protobuf+Gzip (3), /metrics, SIGTERM drain, PII redacted"
+echo "[PASS] 5. chvein serve: /healthz, /readyz, OTLP JSON (1) + Protobuf+Gzip (3), /metrics, SIGTERM drain, PII redacted"
 echo "ALL SMOKE TESTS PASSED!"

@@ -1,4 +1,4 @@
-namespace vein.pipe
+namespace chvein.pipe
 
 pub struct CompiledFilter {
     pub min_status: i64,
@@ -9,7 +9,7 @@ pub struct CompiledFilter {
     priv exclude_rx: Option<regex.Matcher>,
 }
 
-pub fn compile_filter(cfg: vein.model.FilterConfig) -> CompiledFilter fails { regex.Refused } {
+pub fn compile_filter(cfg: chvein.model.FilterConfig) -> CompiledFilter fails { regex.Refused } {
     let opts = regex.CompileOptions {}
     let inc: Option<regex.Matcher> = if cfg.include_pattern.len() > 0 {
         .Some(regex.Matcher.compile(cfg.include_pattern, opts)?)
@@ -31,7 +31,7 @@ pub fn compile_filter(cfg: vein.model.FilterConfig) -> CompiledFilter fails { re
     }
 }
 
-pub fn CompiledFilter.matches(f: CompiledFilter, log: vein.model.ClickStackLog) -> bool {
+pub fn CompiledFilter.matches(f: CompiledFilter, log: chvein.model.ClickStackLog) -> bool {
     if f.exclude_rx is .Some(rx) {
         if regex.is_match(rx, log.Body) || regex.is_match(rx, log.Path) {
             return false
@@ -82,7 +82,7 @@ pub fn CompiledFilter.matches(f: CompiledFilter, log: vein.model.ClickStackLog) 
     true
 }
 
-pub fn compile_filter_or_default(cfg: vein.model.FilterConfig) -> CompiledFilter {
+pub fn compile_filter_or_default(cfg: chvein.model.FilterConfig) -> CompiledFilter {
     compile_filter(cfg) catch {
         regex.Refused { .. } => CompiledFilter {
             min_status: cfg.min_status,

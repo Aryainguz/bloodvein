@@ -1,4 +1,4 @@
-# Full local ClickStack-ready demo: ClickHouse + vein serve (+ optional HyperDX UI)
+# Full local ClickStack-ready demo: ClickHouse + chvein serve (+ optional HyperDX UI)
 # Usage:
 #   ./scripts/build-release.sh
 #   docker compose -f deploy/docker-compose.yml up -d
@@ -24,7 +24,7 @@ services:
       timeout: 3s
       retries: 20
 
-  vein:
+  chvein:
     build:
       context: ..
       dockerfile: Dockerfile
@@ -34,10 +34,10 @@ services:
     ports:
       - "4318:4318"
     environment:
-      VEIN_CLICKHOUSE_ENDPOINT: http://clickhouse:8123
-      VEIN_CLICKHOUSE_DATABASE: default
-      VEIN_CLICKHOUSE_TABLE: otel_logs
-      VEIN_SCHEMA: clickstack
+      CHVEIN_CLICKHOUSE_ENDPOINT: http://clickhouse:8123
+      CHVEIN_CLICKHOUSE_DATABASE: default
+      CHVEIN_CLICKHOUSE_TABLE: otel_logs
+      CHVEIN_SCHEMA: clickstack
     command:
       - serve
       - --listen=0.0.0.0:4318
@@ -48,10 +48,10 @@ services:
       - --batch-rows=50000
       - --batch-bytes=33554432
       - --create-table
-      - --checkpoint=/state/vein.ckpt
+      - --checkpoint=/state/chvein.ckpt
       - --dlq=/state/dlq
     volumes:
-      - vein-state:/state
+      - chvein-state:/state
     deploy:
       resources:
         limits:
@@ -73,4 +73,4 @@ services:
 
 volumes:
   ch-data:
-  vein-state:
+  chvein-state:

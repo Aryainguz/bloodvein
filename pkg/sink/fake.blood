@@ -1,4 +1,4 @@
-namespace vein.sink
+namespace chvein.sink
 
 @derive(Copy)
 pub struct FakeSinkState {
@@ -21,16 +21,16 @@ priv fn fake_record_attempt(
     store: std.sync.Shared<std.sync.Mutex<FakeSinkState>>,
     rows: u64,
     bytes: u64,
-) -> Option<vein.model.SinkError> {
-    std.sync.Shared.with_mutex<FakeSinkState, Option<vein.model.SinkError>>(store, |mut st: FakeSinkState| {
+) -> Option<chvein.model.SinkError> {
+    std.sync.Shared.with_mutex<FakeSinkState, Option<chvein.model.SinkError>>(store, |mut st: FakeSinkState| {
         st.attempts += 1
         if st.fail_remaining > 0 {
             st.fail_remaining -= 1
             let code = st.fail_status
             if code == 429 || code >= 500 {
-                .Some(vein.model.SinkError.Transient { status: code, detail: "simulated outage" })
+                .Some(chvein.model.SinkError.Transient { status: code, detail: "simulated outage" })
             } else {
-                .Some(vein.model.SinkError.Permanent { status: code, detail: "simulated reject" })
+                .Some(chvein.model.SinkError.Permanent { status: code, detail: "simulated reject" })
             }
         } else {
             st.accepted_batches += 1
@@ -57,7 +57,7 @@ priv fn fake_store_new(fail_count: u64, fail_status: u16) -> std.sync.Shared<std
 pub layer FakeSink(fail_count: u64, fail_status: u16): Sink, FakeSinkCtrl {
     let store: std.sync.Shared<std.sync.Mutex<FakeSinkState>> = fake_store_new(fail_count, fail_status)
 
-    fn write_batch(batch: vein.model.EncodedBatch) fails { vein.model.SinkError } {
+    fn write_batch(batch: chvein.model.EncodedBatch) fails { chvein.model.SinkError } {
         let err = fake_record_attempt(store, batch.row_count, batch.payload.len())
         if err is .Some(e) {
             fail e

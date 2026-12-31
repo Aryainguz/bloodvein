@@ -11,3 +11,12 @@ bench/logs_*.ndjson
 bench/baselines/rust_shipper/target/
 site/node_modules/
 site/dist/
+release-dist/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+__pycache__/
+*.pyc

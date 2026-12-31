@@ -1,23 +1,23 @@
-namespace vein.sink
+namespace chvein.sink
 
 // Pluggable Sink interface. ClickHouse HTTP is the primary layer;
 // Postgres, S3, Kafka, or test doubles implement this same service.
-pub shareable service vein.sink.Sink {
-    fn write_batch(batch: vein.model.EncodedBatch) fails { vein.model.SinkError };
+pub shareable service chvein.sink.Sink {
+    fn write_batch(batch: chvein.model.EncodedBatch) fails { chvein.model.SinkError };
     fn name() -> str;
 }
 
 pub fn compress_payload(
     raw: [u8],
-    compression: vein.model.Compression,
+    compression: chvein.model.Compression,
     gzip_level: u8,
 ) -> Vec<u8> {
     match compression {
-        vein.model.Compression.None => raw.to_vec(),
-        vein.model.Compression.Gzip => {
+        chvein.model.Compression.None => raw.to_vec(),
+        chvein.model.Compression.Gzip => {
             std.compress.gzip.compress_level(raw, gzip_level)
         },
-        vein.model.Compression.Lz4 => {
+        chvein.model.Compression.Lz4 => {
             let scratch = lz4.CompressScratch.new()
             let out: Vec<u8> = Vec.with_capacity(raw.len() + 64)
             let _ = lz4.compress_frame_with_scratch_into(
@@ -31,7 +31,7 @@ pub fn compress_payload(
     }
 }
 
-pub fn compute_backoff_ms(attempt: u64, cfg: vein.model.RetryConfig) -> u64 {
+pub fn compute_backoff_ms(attempt: u64, cfg: chvein.model.RetryConfig) -> u64 {
     let shift = if attempt > 10 { 10 } else { attempt }
     let mult: u64 = 1 << shift
     let delay = cfg.base_backoff_ms * mult
@@ -59,10 +59,10 @@ priv fn persist_dlq(
 }
 
 pub fn send_with_retry(
-    batch: vein.model.EncodedBatch,
-    retry: vein.model.RetryConfig,
+    batch: chvein.model.EncodedBatch,
+    retry: chvein.model.RetryConfig,
     batch_seq: u64,
-    mut stats: vein.model.PipeStats,
+    mut stats: chvein.model.PipeStats,
 ) -> bool needs { Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let attempt: u64 = 0
     while true {
@@ -74,10 +74,10 @@ pub fn send_with_retry(
             return true
         }
         let err = match res {
-            .Ok(_) => vein.model.SinkError.Transport { detail: "" },
+            .Ok(_) => chvein.model.SinkError.Transport { detail: "" },
             .Err(e) => e,
         }
-        let can_retry = vein.model.is_retryable(err) && attempt < retry.max_retries
+        let can_retry = chvein.model.is_retryable(err) && attempt < retry.max_retries
         if !can_retry {
             persist_dlq(retry.dlq_path, batch_seq, batch.payload)?
             stats.batches_dlq += 1
@@ -92,8 +92,8 @@ pub fn send_with_retry(
 }
 
 pub struct Batcher {
-    pub cfg: vein.model.BatchConfig,
-    pub retry: vein.model.RetryConfig,
+    pub cfg: chvein.model.BatchConfig,
+    pub retry: chvein.model.RetryConfig,
     pub buf: std.bytes.Bytes,
     pub pending_rows: u64,
     pub last_flush_ns: u64,
@@ -102,8 +102,8 @@ pub struct Batcher {
 }
 
 pub fn Batcher.new(
-    cfg: vein.model.BatchConfig,
-    move retry: vein.model.RetryConfig,
+    cfg: chvein.model.BatchConfig,
+    move retry: chvein.model.RetryConfig,
 ) -> Batcher needs { std.sys.Clock } {
     let cap = if cfg.max_bytes > 0 { cfg.max_bytes } else { 1048576 }
     Batcher {
@@ -140,18 +140,16 @@ pub fn Batcher.should_flush(b: Batcher) -> bool needs { std.sys.Clock } {
 
 pub fn Batcher.flush(
     mut b: Batcher,
-    mut stats: vein.model.PipeStats,
+    mut stats: chvein.model.PipeStats,
 ) -> bool needs { Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     if b.pending_rows == 0 {
         return true
     }
-    let raw_len = b.buf.len()
     let payload = compress_payload(b.buf.view_of(), b.cfg.compression, b.cfg.gzip_level)
     stats.bytes_compressed += payload.len()
 
-    let batch = vein.model.EncodedBatch {
+    let batch = chvein.model.EncodedBatch {
         row_count: b.pending_rows,
-        raw_bytes: raw_len,
         payload: payload,
         format: b.cfg.format,
         compression: b.cfg.compression,
@@ -191,14 +189,14 @@ pub fn Batcher.latency_summary_us(b: Batcher) -> (u64, u64, u64) {
 
 pub fn Batcher.push_otel_log(
     mut b: Batcher,
-    row: vein.model.OtelLogRow,
-    mut stats: vein.model.PipeStats,
+    row: chvein.model.OtelLogRow,
+    mut stats: chvein.model.PipeStats,
 ) -> bool needs { Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let before = b.buf.len()
     match b.cfg.schema {
-        vein.model.SchemaMode.ClickStack => vein.pipe.encode_otel_log(row, b.cfg.format, mut b.buf),
-        vein.model.SchemaMode.Compact => {
-            let compact = vein.model.ClickStackLog {
+        chvein.model.SchemaMode.ClickStack => chvein.pipe.encode_otel_log(row, b.cfg.format, mut b.buf),
+        chvein.model.SchemaMode.Compact => {
+            let compact = chvein.model.ClickStackLog {
                 Timestamp: row.Timestamp,
                 SeverityText: row.SeverityText.clone(),
                 SeverityNumber: row.SeverityNumber,
@@ -211,7 +209,7 @@ pub fn Batcher.push_otel_log(
                 Body: row.Body.clone(),
                 LogAttributes: "{}",
             }
-            vein.pipe.encode_log(compact, b.cfg.format, mut b.buf)
+            chvein.pipe.encode_log(compact, b.cfg.format, mut b.buf)
         },
     }
     let added = b.buf.len() - before

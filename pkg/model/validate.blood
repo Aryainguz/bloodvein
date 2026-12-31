@@ -8,6 +8,18 @@ pub enum ConfigError {
     InvalidBatchLimit { detail: str },
     InvalidRetryLimit { detail: str },
     InvalidValue { field: str, detail: str },
+    // The value of a flag or environment variable, which the caller names.
+    BadArgument { detail: str },
+}
+
+pub fn describe_config_error(e: ConfigError) -> str {
+    match e {
+        ConfigError.InvalidEndpoint { detail } | ConfigError.TlsNotSupported { detail } => "clickhouse.endpoint: $detail",
+        ConfigError.InvalidIdentifier { field, value } =>
+            "clickhouse.$field: invalid name '$value' (letters, digits and '_', not starting with a digit)",
+        ConfigError.InvalidBatchLimit { detail } | ConfigError.InvalidRetryLimit { detail } | ConfigError.BadArgument { detail } => detail.clone(),
+        ConfigError.InvalidValue { field, detail } => "$field: $detail",
+    }
 }
 
 priv fn is_ident_start(b: u8) -> bool {
@@ -51,11 +63,54 @@ pub fn validate_clickhouse_config(cfg: ClickHouseConfig) fails { ConfigError } {
     if cfg.endpoint.len() <= 7 {
         fail ConfigError.InvalidEndpoint { detail: "endpoint missing host" }
     }
+    // Not echoed: the text may hold a password. The HTTP client takes neither of these in the base URL.
+    if cfg.endpoint.contains("@") {
+        fail ConfigError.InvalidEndpoint { detail: "endpoint must not contain credentials; set user and password instead" }
+    }
+    if cfg.endpoint.contains("?") || cfg.endpoint.contains("#") {
+        fail ConfigError.InvalidEndpoint { detail: "endpoint must not contain a query string or fragment" }
+    }
     validate_identifier("database", cfg.database)?
     validate_identifier("table", cfg.table)?
 }
 
+// The token travels in a header, so it must be printable ASCII without spaces.
+pub fn validate_auth_token(token: str) fails { ConfigError } {
+    let v: [u8] = token
+    for b in v {
+        if b <= 32 || b >= 127 {
+            fail ConfigError.InvalidValue { field: "server.auth_token", detail: "must be printable ASCII without spaces" }
+        }
+    }
+}
+
+pub fn validate_redact_policy(p: RedactPolicy) fails { ConfigError } {
+    for name in p.extra_keys { validate_key_name("redact.extra_keys", name)? }
+    for name in p.allow_keys { validate_key_name("redact.allow_keys", name)? }
+}
+
+priv fn validate_key_name(field: str, name: str) fails { ConfigError } {
+    let has_word = false
+    let v: [u8] = name
+    for b in v {
+        if is_ident_char(b) && b != '_' {
+            has_word = true
+        } else if b != '_' && b != '-' && b != '.' {
+            fail ConfigError.InvalidValue { field: field.clone(), detail: "key names may contain only letters, digits, '.', '_' and '-'" }
+        }
+    }
+    if !has_word {
+        fail ConfigError.InvalidValue { field: field.clone(), detail: "a key name needs at least one letter or digit" }
+    }
+}
+
+// One day. Longer waits are typing errors, and huge ones would overflow when converted to ns.
+const MAX_WAIT_MS: u64 = 86400000
+
 pub fn validate_batch_config(cfg: BatchConfig) fails { ConfigError } {
+    if cfg.flush_interval_ms > MAX_WAIT_MS {
+        fail ConfigError.InvalidBatchLimit { detail: "flush_interval_ms must be <= $MAX_WAIT_MS" }
+    }
     if cfg.max_rows == 0 || cfg.max_rows > 1000000 {
         fail ConfigError.InvalidBatchLimit { detail: "batch max_rows must be in 1..=1000000" }
     }
@@ -70,6 +125,9 @@ pub fn validate_batch_config(cfg: BatchConfig) fails { ConfigError } {
 pub fn validate_retry_config(cfg: RetryConfig) fails { ConfigError } {
     if cfg.max_retries > 20 {
         fail ConfigError.InvalidRetryLimit { detail: "max_retries must be <= 20" }
+    }
+    if cfg.max_backoff_ms > MAX_WAIT_MS {
+        fail ConfigError.InvalidRetryLimit { detail: "max_backoff_ms must be <= $MAX_WAIT_MS" }
     }
     if cfg.base_backoff_ms > cfg.max_backoff_ms {
         fail ConfigError.InvalidRetryLimit { detail: "base_backoff_ms must be <= max_backoff_ms" }
@@ -99,6 +157,14 @@ pub fn parse_schema_mode_strict(raw: str) -> SchemaMode fails { ConfigError } {
         "compact" => SchemaMode.Compact,
         _ => fail ConfigError.InvalidValue { field: "schema", detail: "expected 'clickstack' or 'compact', got '$raw'" },
     }
+}
+
+pub fn parse_gzip_level(raw: str) -> u8 fails { ConfigError } {
+    let n = std.num.parse_u64(raw.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if n == 0 || n > 9 {
+        fail ConfigError.InvalidValue { field: "gzip_level", detail: "must be 1..9" }
+    }
+    n.to_u8()
 }
 
 pub fn parse_severity_strict(raw: str) -> Severity fails { ConfigError } {

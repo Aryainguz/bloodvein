@@ -1,16 +1,16 @@
 # vein
 
-**A 2 MiB, zero-GC, high-throughput OTLP & NDJSON log gateway for ClickHouse — written in [Blood](https://blood-lang.org).**
+**A ~2.5 MiB, zero-GC, ClickStack-native OTLP & NDJSON log gateway for ClickHouse — written in [Blood](https://blood-lang.org).**
 
-`vein` tails NDJSON log files (or stdin / OTLP JSON `/v1/logs`), filters noisy traffic, redacts PII fields on the fly, compresses batches with **LZ4** or **Gzip**, and streams directly into ClickHouse `MergeTree` using native **`RowBinary`** or **`JSONEachRow`** over HTTP.
+`vein` runs either as a **long-lived service daemon (`vein serve`)** or a **high-speed batch CLI (`vein ship`)**. It ingests **OTLP/HTTP Protobuf (`application/x-protobuf`)** and **OTLP/HTTP JSON** on `/v1/logs` (with bounded `gzip` decompression), live-tails NDJSON files across rotation/truncation, filters noisy traffic, redacts PII on the fly, exposes `/healthz`, `/readyz`, and **Prometheus `/metrics`**, and streams directly into **ClickStack / HyperDX `otel_logs`** using native **`RowBinary + LZ4`** or **`JSONEachRow + Gzip`**.
 
-On **1,000,000 NDJSON logs (208 MiB)** into a live **ClickHouse `27.1.1`** server:
+### Live ClickHouse `27.1.1` — 1,000,000 NDJSON Logs (208 MiB)
 
 | Collector | Throughput (1M logs) | Total CPU | Peak RAM (RSS) | Binary Size |
 |---|---:|---:|---:|---:|
-| **`vein` (`RowBinary + LZ4`, 100k batch)** | **800,845 rows/s** (166.8 MiB/s) | **0.72 s** | **36.2 MiB** | **2.07 MiB** |
-| **`vein` (`RowBinary + LZ4`, 50k batch)** | **539,465 rows/s** (112.3 MiB/s) | **0.71 s** | **22.9 MiB** | **2.07 MiB** |
-| **`vein` (`JSONEachRow + Gzip6`, 50k batch)** | **422,353 rows/s** (87.9 MiB/s) | **1.39 s** | **24.3 MiB** | **2.07 MiB** |
+| **`vein` (`RowBinary + LZ4`, 100k batch)** | **848,437 rows/s** (176.7 MiB/s) | **0.68 s** | **36.5 MiB** | **2.47 MiB** |
+| **`vein` (`RowBinary + LZ4`, 50k batch)** | **539,465 rows/s** (112.3 MiB/s) | **0.71 s** | **22.9 MiB** | **2.07–2.47 MiB** |
+| **`vein` (`JSONEachRow + Gzip6`, 50k batch)** | **422,353 rows/s** (87.9 MiB/s) | **1.39 s** | **24.3 MiB** | **2.07–2.47 MiB** |
 | Go `1.27` baseline (`JSON + Gzip6`) | 270,342 rows/s (56.3 MiB/s) | 2.70 s | 59.6 MiB | 9.59 MiB |
 | Rust `1.85` native baseline (`JSON + Gzip6`) | 269,876 rows/s (56.2 MiB/s) | 2.65 s | 19.1 MiB | 0.68 MiB |
 | **OpenTelemetry Collector Contrib `0.167.0`**† | 201,514 rows/s (42.0 MiB/s) | 12.51 s | 1,159.3 MiB | 390.8 MiB |
@@ -18,43 +18,58 @@ On **1,000,000 NDJSON logs (208 MiB)** into a live **ClickHouse `27.1.1`** serve
 
 † *OTel Collector Contrib ran `filelog` → `batch` → `clickhouse` (native TCP + LZ4) **without** filter or redaction processors, so it inserted all 1,000,000 rows while vein and Vector filtered down to 567,405 and redacted PII. Its binary size is the full contrib distribution; a custom build with the OpenTelemetry Collector Builder would be much smaller. The Go and Rust baselines are small hand-written shippers using idiomatic stdlib/serde_json + flate2 defaults, not tuned SIMD builds.*
 
-> On the like-for-like path (same input, same filter + redaction, same JSON + Gzip6, same 50k batch), vein is **~1.56× faster than the Go and Rust baselines** and uses **~half the CPU**. Switching vein to RowBinary + LZ4 makes it **~2× faster** with **23 MiB** peak RAM. Against Vector 0.64 (which does the same filter + redaction) vein is **~2.3× faster** on that JSON + Gzip path (**~2.9×** with RowBinary + LZ4) with **~11× less RAM**. Full 3-run median tables (10k → 5M logs), batch sweeps, and raw CSVs are in [`bench/RESULTS.md`](bench/RESULTS.md).
+> On the like-for-like path (same input, same filter + redaction, same JSON + Gzip6, same 50k batch), vein is **~1.56× faster than the Go and Rust baselines** and uses **~half the CPU**. Switching vein to RowBinary + LZ4 makes it **~2× faster** with **23 MiB** peak RAM. Against Vector 0.64 (which does the same filter + redaction) vein is **~2.3× faster** on that JSON + Gzip path (**~2.9×** with RowBinary + LZ4) with **~11× less RAM**.
+
+### Live OTLP/HTTP Protobuf + Gzip (100,000 Logs → ClickStack `otel_logs`)
+
+| Collector (50k batch, 200ms flush timeout) | Median Wall | Throughput | CPU-sec | Peak RSS | Binary Size |
+|---|---:|---:|---:|---:|---:|
+| **`vein serve` (RowBinary+LZ4, PII redact)** | 596.9 ms | 167,520 rows/s | **0.15 s** | **32.4 MiB** | **2.47 MiB** |
+| **`vein serve` (RowBinary+LZ4, `--no-redact`)** | 557.5 ms | 179,377 rows/s | **0.12 s** | **35.4 MiB** | **2.47 MiB** |
+| **OTel Collector Contrib `0.167.0`** (`otlp`→`ch` TCP+LZ4) | **319.5 ms** | **312,981 rows/s** | 0.75 s | 407.6 MiB | 390.8 MiB |
+
+*On OTLP/HTTP protobuf bursts into ClickStack, `vein serve` uses **6.3× less CPU**, **11.5× less RAM**, and a **158× smaller binary** than OTelCol Contrib, while OTelCol achieves lower burst wall-time by fanning concurrent HTTP handlers across all 8 cores (`0.75 CPU-s`) vs `vein serve`'s single-reactor HTTP listener (`0.12 CPU-s`). Full 3-run median tables (10k → 5M logs), batch sweeps, worker scaling, and raw CSVs are in [`bench/RESULTS.md`](bench/RESULTS.md).*
 
 ![vein Live ClickHouse Benchmark](docs/benchmarks.svg)
 
 ---
 
-## Why `vein` Exists
+## Features
 
-Running a 390 MiB Go-based OpenTelemetry Collector sidecar that spikes to **1.1 GiB RSS** just to ship structured logs into ClickHouse is overkill for focused log pipelines. `vein` does one job — **parse, filter, redact, batch, compress, and ship to ClickHouse** — in a single **2.07 MiB** native binary with **~23 MiB steady RSS** even across 5,000,000-row (1.02 GiB) streams.
+- **Long-running Service Mode (`vein serve`):** Non-blocking HTTP/1.1 listener (`/v1/logs`, `/healthz`, `/readyz`, Prometheus `/metrics`), decoupled background ClickHouse flusher, bounded memory backpressure (HTTP `429` / `503` when queue is full, `413` on oversized payloads), structured JSON logs to `stderr`, and graceful `SIGTERM`/`SIGINT` drain.
+- **OTLP/HTTP Protobuf & JSON Ingest:** Zero-dependency, fuzz-hardened protobuf decoder (`application/x-protobuf`) + OTLP JSON (`application/json`) with bounded `Content-Encoding: gzip` decompression (gzip-bomb proof up to 16 MiB).
+- **ClickStack / HyperDX Native (`vein init` / `--create-table`):** Emits the exact 16-column ClickStack / OpenTelemetry ClickHouse exporter `otel_logs` schema (`DateTime64(9)`, `Map(LowCardinality(String), String)`, codecs, bloom/tokenbf indexes, 5-minute ordering key) in both `RowBinary` and `JSONEachRow` — logs appear in HyperDX with zero config.
+- **Live File Tailing + Rotation Safety:** Follows file appends, rotation, and truncation with atomic byte-offset checkpoints (advanced only after ClickHouse commits).
+- **Filter + In-Place PII Redaction:** Drop noisy logs before ClickHouse (`--min-status`, `--min-latency`, `--min-severity`, `--include`, `--exclude`, `--match-any`) and redact emails, Bearer tokens, API keys, and sensitive attribute keys.
+- **Durable DLQ + Replay:** Failed batches spill to `.dlq` files after exponential backoff; recover them anytime with `vein dlq-replay <DIR>`.
+- **TOML Config + Env Overrides:** Fail-fast `vein.toml` parser with `VEIN_*` environment overrides (`deploy/vein.toml.example`).
 
 ---
 
 ## Architecture
 
 ```text
-  NDJSON file / stdin / OTLP /v1/logs JSON
-                    │
-                    ▼
-        ┌───────────────────────┐
-        │   vein.tail / parse   │  Bounded 1 MiB line & 16 MiB OTLP guards
-        │   + offset checkpoint │  Atomic .tmp -> rename, rotation detection
-        └───────────┬───────────┘
-                    │
-                    ▼
-        ┌───────────────────────┐
-        │  vein.filter + redact │  Status / latency / severity / regex predicates
-        │                       │  In-place PII scrubbing (email, card, ssn, keys)
-        └───────────┬───────────┘
-                    │
-                    ▼
-        ┌───────────────────────┐
-        │  vein.sink (batcher)  │  RowBinary or JSONEachRow · LZ4 / Gzip / None
-        │  + retry + DLQ + p99  │  Exponential backoff, durable .dlq replay,
-        └───────────┬───────────┘  per-batch p50/p99/p999 flush latency
-                    │
-                    ▼  HTTP POST (keep-alive)
-             ClickHouse MergeTree
+  OTLP/HTTP Protobuf & JSON (:4318/v1/logs, gzip)   NDJSON Files (live tail + rotation)
+                    │                                              │
+                    ▼                                              ▼
+      ┌─────────────────────────────┐                 ┌──────────────────────────┐
+      │   VeinHttpHandler (pure)    │                 │  Background Tail Poller  │
+      │  /v1/logs /healthz /readyz  │                 │  + Atomic Checkpoints    │
+      │  /metrics  429 backpressure │                 └────────────┬─────────────┘
+      └─────────────┬───────────────┘                              │
+                    └──────────────────────┬───────────────────────┘
+                                           ▼
+                            ┌─────────────────────────────┐
+                            │ Shared Bounded Ingest Buffer│  Filter + PII Redact
+                            │  RowBinary / JSONEachRow    │  ClickStack 16-col or Compact
+                            └──────────────┬──────────────┘
+                                           ▼
+                            ┌─────────────────────────────┐
+                            │ Background Flusher + Retry  │  LZ4 / Gzip / None
+                            │ + Durable .dlq + Histogram  │  SIGTERM graceful drain
+                            └──────────────┬──────────────┘
+                                           ▼  HTTP POST (keep-alive)
+                                  ClickHouse MergeTree
 ```
 
 ---
@@ -62,205 +77,123 @@ Running a 390 MiB Go-based OpenTelemetry Collector sidecar that spikes to **1.1 
 ## When to Use `vein` — and When NOT To
 
 ### Use `vein` when:
-- You ship high-volume **NDJSON application logs** or **OTLP/HTTP JSON `/v1/logs`** into **ClickHouse**.
-- You run on memory-constrained nodes, edge boxes, or dense Kubernetes DaemonSets where **23 MiB RSS** vs **265–1,159 MiB RSS** directly cuts infrastructure cost.
-- You want **drop-noise + PII redaction before ClickHouse** so you don't pay storage or MergeTree CPU on 200 OK health checks or raw emails/API keys.
-- You want **native `RowBinary + LZ4`** ingestion (up to **800k rows/s** per core) without writing a custom shipper.
+- You ship **OTLP/HTTP logs** (Protobuf or JSON) or **NDJSON files** into **ClickHouse / ClickStack (HyperDX)**.
+- You deploy on memory-constrained nodes, edge boxes, or dense Kubernetes DaemonSets where **23–35 MiB RSS** vs **265–1,159 MiB RSS** materially cuts infrastructure spend.
+- You want **noise filtering + PII redaction before ClickHouse** and **native `RowBinary + LZ4`** throughput (up to **848k rows/s**).
 
 ### Do NOT use `vein` when:
-- You need **50+ inputs/outputs** (Kafka, S3, Datadog, Splunk, Elasticsearch, Prometheus remote-write, traces + metrics). Use **Vector** or **OpenTelemetry Collector**.
-- You need **native TLS / mTLS directly in the shipper** without a sidecar or reverse proxy. `vein` currently speaks plain HTTP only (see [Honest Caveats](#honest-caveats--limitations)).
-- You need **OTLP gRPC / Protobuf** ingestion today (`vein` currently supports OTLP/HTTP JSON `/v1/logs`).
-- You need **exactly-once** delivery semantics across crashes (ClickHouse + offset checkpoints give **at-least-once** delivery; deduplicate with `ReplacingMergeTree` or insert IDs if required).
+- You need **50+ sources/sinks** (Kafka, S3, Datadog, Splunk, Prometheus remote-write, traces + metrics). Use **Vector** or **OpenTelemetry Collector**.
+- You require **OTLP/gRPC (:4317)** today — use OTLP/HTTP protobuf (`OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`, `:4318/v1/logs`) or OTel Collector.
+- You need **native TLS / mTLS directly inside the shipper** without a sidecar or reverse proxy (see [Honest Caveats & Known Gaps](#honest-caveats--known-gaps)).
 
 ---
 
-## 5-Minute Quickstart (Local ClickHouse)
+## Quickstart
 
-### 1. Start ClickHouse & create the schema
+### Option A: Docker Compose (ClickHouse + `vein serve` + optional HyperDX)
 
 ```bash
-docker run -d --name clickhouse-vein \
-  -p 18123:8123 -p 19000:9000 \
-  clickhouse/clickhouse-server:latest
+# 1. Build stripped release binaries (requires Blood 0.0.28+)
+./scripts/build-release.sh
 
-curl -sS "http://127.0.0.1:18123/" --data-binary @schema/clickhouse.sql
+# 2. Start ClickHouse + vein serve on :4318 (auto-creates ClickStack otel_logs table)
+docker compose -f deploy/docker-compose.yml up -d
+
+# Optional: include HyperDX UI on http://localhost:8080
+docker compose -f deploy/docker-compose.yml --profile hyperdx up -d
+
+# 3. Point any OpenTelemetry SDK at vein:
+export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4318"
+export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+
+# 4. Inspect health & Prometheus metrics
+curl -sS http://127.0.0.1:4318/healthz
+curl -sS http://127.0.0.1:4318/metrics
 ```
 
-### 2. Build `vein` (requires Blood `0.0.28+`)
+### Option B: Local Binary (5-Minute CLI + Service Setup)
 
 ```bash
-blood build --release --lto=full -o bin/vein
-strip -s bin/vein
-./bin/vein --help
-```
+# Build native + generic + small binaries with SHA256SUMS
+./scripts/build-release.sh
 
-*(For a portable x86-64 binary across mixed CPUs, prefix with `BLOOD_CPU=generic`. For minimum binary size — 1.53 MiB — add `--opt=s`.)*
+# Create the official ClickStack/HyperDX otel_logs table
+./bin/vein-native init --endpoint http://127.0.0.1:18123
 
-### 3. Validate config & ship logs
+# Run long-lived gateway daemon with TOML config
+./bin/vein-native serve --config deploy/vein.toml.example
 
-```bash
-# Fail-fast config validation (exits 2 on bad endpoint/table/batch bounds)
-./bin/vein check-config \
+# Or ship a local NDJSON file directly into ClickStack otel_logs
+./bin/vein-native ship /var/log/app.ndjson \
   --endpoint http://127.0.0.1:18123 \
-  --database default \
-  --table otel_logs
-
-# Generate 100k realistic NDJSON logs and ship with RowBinary + LZ4
-python3 bench/gen_logs.py 100000 /tmp/sample.ndjson
-./bin/vein ship /tmp/sample.ndjson \
-  --endpoint http://127.0.0.1:18123 \
-  --format rowbinary \
-  --compression lz4 \
-  --batch-rows 50000 \
-  --min-status 400 --min-latency 500 --min-severity error --match-any \
-  --checkpoint /tmp/sample.ckpt \
-  --dlq /tmp/vein-dlq
-
-# Verify rows landed in ClickHouse
-curl -sS "http://127.0.0.1:18123/?query=SELECT+count()+FROM+default.otel_logs"
-```
-
-### 4. Ship from `stdin`, ingest OTLP JSON, or replay DLQ
-
-```bash
-# Stream from stdin
-tail -F /var/log/app/app.ndjson | ./bin/vein ship - --endpoint http://127.0.0.1:18123
-
-# Ingest an OTLP/HTTP JSON /v1/logs payload
-./bin/vein otlp payload.json --endpoint http://127.0.0.1:18123
-
-# Replay dead-lettered batches after ClickHouse recovers (deletes .dlq files only on HTTP 200)
-./bin/vein dlq-replay /var/spool/vein/dlq --endpoint http://127.0.0.1:18123
-```
-
----
-
-## Deployment Snippets
-
-### `systemd` Service
-
-```ini
-[Unit]
-Description=vein ClickHouse log gateway
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=vein
-Group=vein
-Environment=VEIN_CLICKHOUSE_ENDPOINT=http://127.0.0.1:8123
-Environment=VEIN_CLICKHOUSE_DATABASE=default
-Environment=VEIN_CLICKHOUSE_TABLE=otel_logs
-Environment=VEIN_CLICKHOUSE_USER=default
-EnvironmentFile=-/etc/vein/secrets.env
-ExecStart=/usr/local/bin/vein ship /var/log/app/events.ndjson \
+  --schema clickstack \
   --format rowbinary \
   --compression lz4 \
   --batch-rows 50000 \
   --batch-bytes 33554432 \
-  --checkpoint /var/lib/vein/events.ckpt \
+  --checkpoint /var/lib/vein/app.ckpt \
   --dlq /var/spool/vein/dlq
-Restart=always
-RestartSec=3s
-KillSignal=SIGTERM
-TimeoutStopSec=15s
-MemoryMax=128M
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
 ```
 
-### Docker Compose (with local ClickHouse or TLS proxy)
-
-```yaml
-services:
-  vein:
-    image: debian:bookworm-slim
-    command:
-      - /usr/local/bin/vein
-      - ship
-      - /logs/app.ndjson
-      - --endpoint=http://clickhouse:8123
-      - --format=rowbinary
-      - --compression=lz4
-      - --batch-rows=50000
-      - --checkpoint=/state/app.ckpt
-      - --dlq=/state/dlq
-    environment:
-      VEIN_CLICKHOUSE_USER: default
-      VEIN_CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD}"
-    volumes:
-      - ./bin/vein:/usr/local/bin/vein:ro
-      - /var/log/app:/logs:ro
-      - vein-state:/state
-    deploy:
-      resources:
-        limits:
-          memory: 128M
-    restart: unless-stopped
-
-volumes:
-  vein-state:
-```
+### Deployment Artifacts Included
+- **Container image:** [`Dockerfile`](Dockerfile) (distroless `cc-debian13:nonroot`, ~2.5 MiB binary)
+- **Docker Compose demo:** [`deploy/docker-compose.yml`](deploy/docker-compose.yml) (ClickHouse + `vein` + optional HyperDX profile)
+- **Kubernetes DaemonSet:** [`deploy/k8s-daemonset.yaml`](deploy/k8s-daemonset.yaml) (ConfigMap, `/healthz`/`/readyz` probes, Prometheus annotations, 128Mi memory limit)
+- **systemd unit:** [`deploy/vein.service`](deploy/vein.service)
+- **TOML config template:** [`deploy/vein.toml.example`](deploy/vein.toml.example)
+- **Release build script:** [`scripts/build-release.sh`](scripts/build-release.sh) (`vein-native`, `vein-generic`, `vein-small` + `SHA256SUMS`)
 
 ---
 
-## Configuration Reference
+## ClickStack / HyperDX Integration
 
-| Flag | Env Var | Default | Description |
-|---|---|---|---|
-| `--endpoint URL` | `VEIN_CLICKHOUSE_ENDPOINT` | `http://127.0.0.1:8123` | ClickHouse HTTP endpoint (`http://` only; validated fail-fast) |
-| `--database DB` | `VEIN_CLICKHOUSE_DATABASE` | `default` | Target database (strict SQL identifier validation) |
-| `--table TABLE` | `VEIN_CLICKHOUSE_TABLE` | `otel_logs` | Target table (strict SQL identifier validation) |
-| `--user USER` | `VEIN_CLICKHOUSE_USER` | `""` | ClickHouse HTTP Basic Auth user |
-| `--password PASS` | `VEIN_CLICKHOUSE_PASSWORD` | `""` | ClickHouse HTTP Basic Auth password |
-| `--format FMT` | — | `json` | `json` (`JSONEachRow`) or `rowbinary` (`RowBinary`) |
-| `--compression ALG` | — | `gzip` | `none`, `gzip` (level 6), or `lz4` |
-| `--batch-rows N` | — | `10000` | Max rows per flush (`50000`–`100000` recommended for ClickHouse) |
-| `--batch-bytes N` | — | `4194304` | Max uncompressed bytes per flush (use `33554432` for 50k+ rows) |
-| `--min-status N` | — | off | Keep rows with HTTP status ≥ `N` |
-| `--min-latency N` | — | off | Keep rows with `latency_ms` ≥ `N` |
-| `--min-severity LVL` | — | off | Keep rows with severity ≥ `info|warn|error|fatal` |
-| `--match-any` | — | off (AND) | Combine active filter predicates with OR |
-| `--include REGEX` | — | off | Keep rows matching regex on body/path/service |
-| `--exclude REGEX` | — | off | Drop rows matching regex on body/path |
-| `--checkpoint PATH` | — | off | Atomic byte-offset checkpoint file for restart safety |
-| `--dlq PATH` | — | off | Directory/prefix for dead-lettered batches on sink failure |
-| `--no-redact` | — | off | Disable built-in PII redaction |
-| `--dry-run` | — | off | Run full parse/filter/redact/compress pipeline without HTTP POST |
+`vein init` (and `vein serve --create-table`) creates the exact 16-column `otel_logs` schema (`schema/clickstack_otel_logs.sql`) verified against **OpenTelemetry Collector Contrib `0.167.0`** on **ClickHouse `27.1.1`**:
+- `Timestamp DateTime64(9)`, `TraceId`, `SpanId`, `TraceFlags`, `SeverityText`, `SeverityNumber`, `ServiceName`, `Body`, `ResourceSchemaUrl`, `ResourceAttributes Map(LowCardinality(String), String)`, `ScopeSchemaUrl`, `ScopeName`, `ScopeVersion`, `ScopeAttributes Map`, `LogAttributes Map`, `EventName`.
+- Partitioned by `toDate(Timestamp)`, ordered by `(toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)`, with `ZSTD(3)` codecs and bloom/tokenbf indexes.
+- Point HyperDX at your ClickHouse instance and logs shipped by `vein` appear immediately with trace/span correlation and attribute search.
 
 ---
 
-## Benchmarks Summary
+## Prometheus `/metrics` Reference
 
-All benchmarks run **3 times** against a live **ClickHouse `27.1.1.2884`** server with 100% row-count verification. See [`bench/RESULTS.md`](bench/RESULTS.md) for the complete 10k / 100k / 1M / 5M tables, batch-size sweep, and raw CSVs.
+Exposed at `GET /metrics` (`text/plain; version=0.0.4; charset=utf-8`):
 
-### Scaling to 5,000,000 Logs (1.02 GiB → 2,836,135 ClickHouse rows)
+| Metric | Type | Description |
+|---|---|---|
+| `vein_rows_in_total` | counter | Total log records received (OTLP + file tail) |
+| `vein_rows_out_total` | counter | Total log records encoded and queued for ClickHouse |
+| `vein_rows_dropped_total` | counter | Total log records dropped by filter predicates |
+| `vein_rows_redacted_total` | counter | Total log records processed through PII redaction |
+| `vein_rows_malformed_total` | counter | Total malformed NDJSON lines skipped |
+| `vein_batches_flushed_total` | counter | Total batches successfully committed to ClickHouse |
+| `vein_retries_total` | counter | Total ClickHouse HTTP batch retries |
+| `vein_dlq_batches_total` | counter | Total batches spilled to dead-letter queue |
+| `vein_queue_depth` | gauge | Current buffered rows waiting to flush |
+| `vein_http_requests_total{endpoint,status}` | counter | HTTP requests by endpoint and status (`200`, `400`, `413`, `429`) |
+| `vein_flush_latency_seconds` | histogram | ClickHouse batch flush latency (`5ms` → `2.5s` + `+Inf`, `_sum`, `_count`) |
 
-| Implementation | Median Wall | Throughput | CPU-sec | Peak RSS | p50 / p99 Flush |
-|---|---:|---:|---:|---:|---:|
-| **`vein-native` (RowBinary+LZ4)** | **9,187.4 ms** | **544,225 rows/s** (113.3 MiB/s) | **3.50 s** | **23.6 MiB** | 99.5 / 106.6 ms |
-| **`vein-native` (JSON+Gzip6)** | **11,913.8 ms** | **419,681 rows/s** (87.4 MiB/s) | 6.86 s | 24.2 MiB | 88.8 / 110.3 ms |
-| Go `1.27` baseline (JSON+Gzip6) | 18,111.4 ms | 276,068 rows/s (57.5 MiB/s) | 13.15 s | 59.1 MiB | — |
-| Rust `1.85` native baseline (JSON+Gzip6) | 18,364.7 ms | 272,261 rows/s (56.7 MiB/s) | 13.13 s | 19.1 MiB | — |
+---
 
-### Binary Size Optimization
+## Configuration Reference (CLI, TOML & Env)
 
-| Build Profile | Size | Delta | 1M Dry-Run |
-|---|---:|---:|---:|
-| `--release --lto=thin` (baseline) | 2.10 MiB (2,198,368 B) | — | 745 ms |
-| **`--release --lto=full` + `strip -s`** | **2.07 MiB (2,166,408 B)** | **-1.5%** | **681 ms (-8.6% faster)** |
-| `--release --opt=s --lto=full` + `strip -s` | **1.53 MiB (1,604,328 B)** | **-27.0%** | 748 ms |
+See [`deploy/vein.toml.example`](deploy/vein.toml.example) for the complete annotated TOML config. Environment variables (`VEIN_CLICKHOUSE_*`, `VEIN_LISTEN_HOST`, `VEIN_LISTEN_PORT`, `VEIN_SCHEMA`, `VEIN_DLQ_PATH`, `VEIN_CHECKPOINT_PATH`, `VEIN_WORKERS`, `VEIN_CONFIG`) override TOML values.
+
+| Subcommand | Purpose |
+|---|---|
+| `vein serve [OPTIONS]` | Long-lived OTLP/HTTP + live file-tail daemon |
+| `vein ship [FILE|-] [OPTIONS]` | High-throughput batch/stream NDJSON shipper |
+| `vein otlp <FILE> [OPTIONS]` | One-shot OTLP protobuf/JSON (+ gzip) file ingest |
+| `vein init [OPTIONS]` | Create ClickStack/HyperDX `otel_logs` table in ClickHouse |
+| `vein dlq-replay <DIR> [OPTIONS]` | Replay `.dlq` batches into ClickHouse (deletes only on HTTP 200) |
+| `vein check-config [OPTIONS]` | Fail-fast config validation (exits 2 on errors) |
+| `vein bench <FILE> [OPTIONS]` | Local dry-run pipeline benchmark |
 
 ---
 
 ## Testing
 
 ```bash
-# Typecheck, unit/integration tests (22/22), and lint (0 findings)
+# Typecheck, 32 unit/integration/fuzz tests, and lint (0 findings)
 blood check && blood test && blood lint
 
 # Live ClickHouse E2E CLI suite (6/6: JSON+Gzip, RowBinary+LZ4, stdin, OTLP, checkpoint restart, DLQ replay)
@@ -269,12 +202,14 @@ python3 bench/e2e_live_clickhouse.py
 
 ---
 
-## Honest Caveats & Limitations
+## Honest Caveats & Known Gaps
 
-1. **Plain HTTP only (no native TLS yet):** Blood's `0.0.28` HTTP client does not yet expose native TLS/HTTPS. `vein` explicitly rejects `https://` endpoints at startup (exit code 2) rather than silently downgrading. In production over untrusted networks, run `vein` against a local TLS-terminating proxy (e.g. Caddy, Envoy, or nginx) or over a WireGuard/service-mesh tunnel.
-2. **At-least-once delivery:** Checkpoints advance atomically after each committed batch. If `vein` is killed with `SIGKILL` after ClickHouse commits a batch but before the checkpoint rename finishes, the last batch may be re-sent on restart. Use `SIGTERM`/`SIGINT` for graceful drain.
-3. **File rotation detection:** Rotation is detected when the file shrinks below the saved byte offset (`size < offset`). If a rotated file grows larger than the old offset before `vein` checks it, inode tracking would be needed (planned for a future release once Blood exposes `stat.ino`).
-4. **Toolchain maturity:** `vein` is built with **Blood `0.0.28`** (an early-stage systems language). Pin the exact compiler version in CI when building from source.
+1. **No OTLP/gRPC (`:4317`) yet:** `vein serve` implements **OTLP/HTTP Protobuf & JSON** on `:4318/v1/logs`. OTLP/gRPC (`LogsService/Export` over HTTP/2) is not wired in this release; configure OTel SDKs with `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` (supported natively by every OTel SDK).
+2. **Plain HTTP only (no native TLS yet):** Blood `0.0.28`'s TLS package is marked unaudited/not-for-production, so `vein` explicitly rejects `https://` ClickHouse endpoints at startup (exit code 2) rather than silently downgrading. Terminate TLS via a local sidecar/proxy (Envoy, Caddy, nginx, WireGuard, or service mesh).
+3. **Single-reactor HTTP ingest in `vein serve`:** Keeps CPU tiny (`0.12s` for 100k OTLP protobuf logs), though multi-core OTLP HTTP sharding (`http.serve_sharded_until`) is planned to match OTelCol's burst wall-time on 8+ cores.
+4. **Multi-core `--workers N` overhead on small blocks:** Single-worker `vein` already runs at 1.53M rows/s dry-run and 848k rows/s into live ClickHouse; `--workers > 1` currently breaks even due to chunk copying (see `bench/RESULTS.md` §6).
+5. **At-least-once delivery & size-based rotation:** Checkpoints advance atomically after each committed batch; file rotation is detected via `size < offset` (inode tracking planned once Blood exposes `stat.ino`).
+6. **Pre-alpha toolchain:** Built with **Blood `0.0.28`** — pin the exact compiler version in CI when building from source.
 
 ---
 

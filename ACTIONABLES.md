@@ -2,36 +2,46 @@
 
 Everything required to deploy `vein` into your own environment.
 
-## 1. Environment Variables
+## 1. Build Release Binaries
+
+```bash
+./scripts/build-release.sh
+# Produces bin/vein-native (2.5 MiB), bin/vein-generic (2.8 MiB), bin/vein-small (1.9 MiB), and bin/SHA256SUMS
+```
+
+## 2. Environment Variables (Override `vein.toml`)
 
 | Variable | Required | Example | Notes |
 |---|---|---|---|
-| `VEIN_CLICKHOUSE_ENDPOINT` | Yes | `http://127.0.0.1:8123` | Plain `http://` only (use local TLS proxy/Envoy/WireGuard if crossing untrusted networks) |
-| `VEIN_CLICKHOUSE_DATABASE` | No (default `default`) | `observability` | Alphanumeric + `_` only |
-| `VEIN_CLICKHOUSE_TABLE` | No (default `otel_logs`) | `otel_logs` | Must match `schema/clickhouse.sql` |
+| `VEIN_CONFIG` | Optional | `/etc/vein/vein.toml` | Path to TOML config file |
+| `VEIN_LISTEN_HOST` / `VEIN_LISTEN_PORT` | Optional | `0.0.0.0` / `4318` | HTTP OTLP + metrics bind address |
+| `VEIN_CLICKHOUSE_ENDPOINT` | Yes | `http://127.0.0.1:8123` | Plain `http://` only (use local TLS proxy/Envoy/WireGuard over untrusted networks) |
+| `VEIN_CLICKHOUSE_DATABASE` | No (default `default`) | `default` | Alphanumeric + `_` only |
+| `VEIN_CLICKHOUSE_TABLE` | No (default `otel_logs`) | `otel_logs` | Official ClickStack/HyperDX schema via `vein init` |
 | `VEIN_CLICKHOUSE_USER` | If CH auth enabled | `vein_writer` | Grant `INSERT` on target table |
-| `VEIN_CLICKHOUSE_PASSWORD` | If CH auth enabled | `<secret>` | Keep in `/etc/vein/secrets.env` (`chmod 600`) |
+| `VEIN_CLICKHOUSE_PASSWORD` | If CH auth enabled | `<secret>` | Keep in `/etc/vein/secrets.env` (`chmod 600`) or K8s Secret |
+| `VEIN_SCHEMA` | No | `clickstack` | `clickstack` (16-col HyperDX) or `compact` (11-col) |
+| `VEIN_DLQ_PATH` | Recommended | `/var/spool/vein/dlq` | Spills failed batches after retry exhaustion |
+| `VEIN_CHECKPOINT_PATH` | Recommended | `/var/lib/vein/vein.ckpt` | Atomic byte-offset state for file tailing |
 
-## 2. ClickHouse Setup
+## 3. ClickHouse / ClickStack Setup
 
-1. Apply `schema/clickhouse.sql` to create `otel_logs` (or your chosen table).
+1. Run `vein init --endpoint http://127.0.0.1:8123` (or start `vein serve --create-table`) to create `otel_logs`.
 2. Create a least-privilege writer user:
    ```sql
    CREATE USER IF NOT EXISTS vein_writer IDENTIFIED BY '<strong-password>';
    GRANT INSERT ON default.otel_logs TO vein_writer;
    ```
-3. For optimal throughput, use `--format rowbinary --compression lz4 --batch-rows 50000 --batch-bytes 33554432`.
+3. Point OTel SDKs at `vein`:
+   ```bash
+   export OTEL_EXPORTER_OTLP_ENDPOINT="http://<vein-host>:4318"
+   export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
+   ```
+4. Scrape `http://<vein-host>:4318/metrics` from Prometheus; configure liveness on `/healthz` and readiness on `/readyz`.
 
-## 3. Operational Hygiene
+## 4. Pushing Local Commits to GitHub
 
-- **Checkpoints:** Point `--checkpoint` to a persistent local disk path (`/var/lib/vein/*.ckpt`) owned by the `vein` user.
-- **DLQ Replay:** Monitor `/var/spool/vein/dlq` for `.dlq` files; run `vein dlq-replay /var/spool/vein/dlq` via cron/timer or after ClickHouse maintenance.
-- **TLS:** If ClickHouse is remote (e.g. ClickHouse Cloud on port 8443), run a local `stunnel` / `envoy` / `caddy` reverse proxy listening on `127.0.0.1:18123` forwarding to `https://<host>:8443`.
-
-## 4. Publishing to GitHub (Local Repo)
-
-All commits are currently local on `main` (not pushed). To push:
+All Phase 3 commits are local on `main` (not pushed). To push to `https://github.com/Aryainguz/bloodvein.git`:
 ```bash
-git remote -v
-git push -u origin main
+git push origin main
 ```

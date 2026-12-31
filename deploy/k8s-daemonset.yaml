@@ -1,62 +1,46 @@
-# Kubernetes DaemonSet for chvein (OTLP/HTTP ingest gateway on port 4318)
+# chvein on every node: receives OTLP from the node's pods and follows their container logs.
 #
-# Prerequisites:
-#   1. Create the namespace & ClickHouse credentials secret BEFORE applying this manifest:
-#        kubectl create namespace observability
-#        kubectl -n observability create secret generic chvein-clickhouse-creds \
-#          --from-literal=user=chvein_writer \
-#          --from-literal=password='REPLACE_WITH_STRONG_PASSWORD'
-#   2. If using a least-privilege insert-only ClickHouse user, pre-create the table with
-#      schema/clickstack_otel_logs.sql and set create_table = false below.
-#   3. Apply:
-#        kubectl apply -f deploy/k8s-daemonset.yaml
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: observability
----
+#   kubectl create namespace observability
+#   kubectl -n observability create secret generic chvein-clickhouse \
+#     --from-literal=user=chvein_writer --from-literal=password='...'
+#   kubectl apply -f deploy/k8s-daemonset.yaml        # after setting endpoint below
+#
+# Applications send to http://chvein.observability:4318. See docs/operations.md.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: chvein-config
+  name: chvein
   namespace: observability
 data:
   chvein.toml: |
     [server]
     host = "0.0.0.0"
-    port = 4318
-    max_queue_rows = 1000000
-    max_body_bytes = 16777216
+    # Create the table once with an administrator: schema/clickstack_otel_logs.sql
     create_table = false
 
     [clickhouse]
     endpoint = "http://clickhouse.observability.svc.cluster.local:8123"
-    database = "default"
-    table = "otel_logs"
-
-    [batch]
-    max_rows = 50000
-    max_bytes = 33554432
-    flush_interval_ms = 1000
-    format = "rowbinary"
-    compression = "lz4"
-    schema = "clickstack"
-
-    [redact]
-    emails = true
-    bearer_tokens = true
-    api_keys = true
-    replacement = "[REDACTED]"
 
     [retry]
-    max_retries = 3
-    base_backoff_ms = 100
-    max_backoff_ms = 5000
     dlq_path = "/var/lib/chvein/dlq"
 
     [tail]
-    files = []
-    checkpoint_path = "/var/lib/chvein/chvein.ckpt"
+    files = ["/var/log/pods/*/*/*.log"]
+    checkpoint_path = "/var/lib/chvein/checkpoint.json"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chvein
+  namespace: observability
+spec:
+  selector:
+    app: chvein
+  internalTrafficPolicy: Local   # stay on the node, where there is always a chvein pod
+  ports:
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -78,15 +62,14 @@ spec:
         prometheus.io/port: "4318"
         prometheus.io/path: "/metrics"
     spec:
-      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30   # longer than server.drain_timeout_ms
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: chvein
-          image: ghcr.io/aryainguz/chvein:v0.1.1-alpha
+          image: ghcr.io/aryainguz/chvein:v0.2.0-alpha
           args: ["serve", "--config", "/etc/chvein/chvein.toml"]
           ports:
             - name: otlp-http
@@ -94,47 +77,36 @@ spec:
           env:
             - name: CHVEIN_CLICKHOUSE_USER
               valueFrom:
-                secretKeyRef:
-                  name: chvein-clickhouse-creds
-                  key: user
+                secretKeyRef: {name: chvein-clickhouse, key: user}
             - name: CHVEIN_CLICKHOUSE_PASSWORD
               valueFrom:
-                secretKeyRef:
-                  name: chvein-clickhouse-creds
-                  key: password
+                secretKeyRef: {name: chvein-clickhouse, key: password}
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: 4318
-            initialDelaySeconds: 2
+            httpGet: {path: /healthz, port: otlp-http}
             periodSeconds: 10
           readinessProbe:
-            httpGet:
-              path: /readyz
-              port: 4318
-            initialDelaySeconds: 2
+            httpGet: {path: /readyz, port: otlp-http}
             periodSeconds: 5
           resources:
-            requests:
-              cpu: 100m
-              memory: 64Mi
-            limits:
-              cpu: "2"
-              memory: 256Mi
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}       # fits server.max_queue_bytes = 64 MiB; raise them together
           securityContext:
-            runAsNonRoot: true
-            readOnlyRootFilesystem: true
+            # Container log files are readable by root only. Without capabilities, user 0 can
+            # read what root owns and nothing more.
+            runAsUser: 0
+            runAsGroup: 0
+            capabilities:
+              drop: ["ALL"]
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
           volumeMounts:
-            - name: config
-              mountPath: /etc/chvein
-              readOnly: true
-            - name: state
-              mountPath: /var/lib/chvein
+            - {name: config, mountPath: /etc/chvein, readOnly: true}
+            - {name: state, mountPath: /var/lib/chvein}
+            - {name: logs, mountPath: /var/log/pods, readOnly: true}
       volumes:
         - name: config
-          configMap:
-            name: chvein-config
-        - name: state
-          emptyDir:
-            sizeLimit: 1Gi
+          configMap: {name: chvein}
+        - name: state                     # checkpoints and undelivered batches survive a restart
+          hostPath: {path: /var/lib/chvein, type: DirectoryOrCreate}
+        - name: logs
+          hostPath: {path: /var/log/pods}

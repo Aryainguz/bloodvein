@@ -1,0 +1,6 @@
+# Override for deploy/docker-compose.yml: compile chvein from this checkout.
+services:
+  chvein:
+    image: chvein:local
+    build:
+      context: ..

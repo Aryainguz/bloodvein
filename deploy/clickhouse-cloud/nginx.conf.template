@@ -1,0 +1,28 @@
+# The nginx image fills in ${CLICKHOUSE_HOST} and ${CLICKHOUSE_PORT} at startup.
+server {
+    listen 8123;
+    client_max_body_size 128m;          # one batch of logs
+    access_log off;
+
+    # Docker's DNS server. With a variable in proxy_pass, nginx looks the name up again when it
+    # expires instead of only once at startup.
+    resolver 127.0.0.11 valid=30s;
+    set $clickhouse https://${CLICKHOUSE_HOST}:${CLICKHOUSE_PORT};
+
+    location / {
+        proxy_pass $clickhouse;
+        proxy_set_header Host ${CLICKHOUSE_HOST};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+
+        # Without these, nginx would accept any certificate.
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 5;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+        proxy_ssl_server_name on;
+        proxy_ssl_name ${CLICKHOUSE_HOST};
+
+        proxy_next_upstream off;        # chvein decides what to send again
+        proxy_read_timeout 60s;
+    }
+}

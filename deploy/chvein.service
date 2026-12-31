@@ -1,22 +1,41 @@
+# Install: see docs/operations.md
 [Unit]
-Description=chvein ClickHouse OTLP/NDJSON log gateway
+Description=chvein log gateway for ClickHouse
+Documentation=https://aryainguz.github.io/chvein/docs/operations/
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
-User=chvein
-Group=chvein
-EnvironmentFile=-/etc/chvein/secrets.env
 ExecStart=/usr/local/bin/chvein serve --config /etc/chvein/chvein.toml
+# CHVEIN_CLICKHOUSE_PASSWORD and CHVEIN_AUTH_TOKEN; only root needs to be able to read it
+EnvironmentFile=-/etc/chvein/secrets.env
 Restart=always
-RestartSec=3s
-KillSignal=SIGTERM
-TimeoutStopSec=15s
-MemoryMax=128M
-NoNewPrivileges=true
+RestartSec=3
+# Longer than server.drain_timeout_ms
+TimeoutStopSec=30
+# Fits server.max_queue_bytes = 64 MiB; raise them together
+MemoryMax=512M
+
+# An unprivileged user that exists while the service runs. /var/lib/chvein is the only place it can write.
+DynamicUser=yes
+StateDirectory=chvein
+StateDirectoryMode=0700
+SupplementaryGroups=adm
+CapabilityBoundingSet=
+NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/chvein /var/spool/chvein
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 
 [Install]
 WantedBy=multi-user.target

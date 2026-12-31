@@ -1,78 +1,49 @@
-# Local ClickStack-ready demo: ClickHouse + chvein serve (+ optional HyperDX UI)
-# All host ports bind to 127.0.0.1 only because the local ClickHouse demo has no password.
+# One-command demo: ClickHouse and the HyperDX UI, chvein, and an app that sends OpenTelemetry logs.
 #
-# Usage:
-#   ./scripts/build-release.sh
-#   docker compose -f deploy/docker-compose.yml up -d
-#   # Optional HyperDX UI on http://127.0.0.1:8080:
-#   docker compose -f deploy/docker-compose.yml --profile hyperdx up -d
+#   docker compose -f deploy/docker-compose.yml up            # then open http://localhost:8080
+#   docker compose -f deploy/docker-compose.yml down -v       # remove everything
+#
+# To run your working copy instead of the published image (no Blood toolchain needed):
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml up --build
+#
+# Ports are only published on 127.0.0.1, because neither ClickHouse nor HyperDX asks for a password here.
+name: chvein-demo
 
 services:
-  clickhouse:
-    image: clickhouse/clickhouse-server:26.11-alpine
+  clickstack:   # ClickHouse, the HyperDX UI and the standard otel_logs table in one image
+    image: docker.hyperdx.io/hyperdx/hyperdx-local:2.49.0
     ports:
+      - "127.0.0.1:8080:8080"
       - "127.0.0.1:8123:8123"
-      - "127.0.0.1:9000:9000"
     environment:
-      CLICKHOUSE_DB: default
-      CLICKHOUSE_USER: default
-      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+      CLICKHOUSE_SKIP_USER_SETUP: 1   # let chvein connect without a password; fine for a demo only
     volumes:
-      - ../schema/clickstack_otel_logs.sql:/docker-entrypoint-initdb.d/01-otel-logs.sql:ro
-      - ch-data:/var/lib/clickhouse
+      - clickhouse:/var/lib/clickhouse
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8123/ping"]
-      interval: 3s
-      timeout: 3s
-      retries: 20
+      test: ["CMD-SHELL", "curl -sf localhost:8080/api/health && curl -sf 'localhost:8123/?query=SELECT+1+FROM+default.otel_logs+LIMIT+0'"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
 
   chvein:
-    build:
-      context: ..
-      dockerfile: Dockerfile
+    image: ghcr.io/aryainguz/chvein:${CHVEIN_VERSION:-v0.2.0-alpha}
     depends_on:
-      clickhouse:
+      clickstack:
         condition: service_healthy
     ports:
       - "127.0.0.1:4318:4318"
     environment:
-      CHVEIN_CLICKHOUSE_ENDPOINT: http://clickhouse:8123
-      CHVEIN_CLICKHOUSE_DATABASE: default
-      CHVEIN_CLICKHOUSE_TABLE: otel_logs
-      CHVEIN_SCHEMA: clickstack
-    command:
-      - serve
-      - --listen=0.0.0.0:4318
-      - --endpoint=http://clickhouse:8123
-      - --schema=clickstack
-      - --format=rowbinary
-      - --compression=lz4
-      - --batch-rows=50000
-      - --batch-bytes=33554432
-      - --create-table
-      - --checkpoint=/state/chvein.ckpt
-      - --dlq=/state/dlq
+      CHVEIN_CLICKHOUSE_ENDPOINT: http://clickstack:8123
     volumes:
-      - chvein-state:/state
-    deploy:
-      resources:
-        limits:
-          memory: 256M
+      - chvein-state:/state   # checkpoints and undeliverable batches
     restart: unless-stopped
 
-  hyperdx:
-    image: docker.hyperdx.io/hyperdx/hyperdx-local:2
-    profiles: ["hyperdx"]
-    depends_on:
-      clickhouse:
-        condition: service_healthy
-    ports:
-      - "127.0.0.1:8080:8080"
+  sample-app:
+    build: demo
+    depends_on: [chvein]
     environment:
-      CLICKHOUSE_HOST: http://clickhouse:8123
-      CLICKHOUSE_USER: default
-      CLICKHOUSE_PASSWORD: ""
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://chvein:4318
 
 volumes:
-  ch-data:
+  clickhouse:
   chvein-state:

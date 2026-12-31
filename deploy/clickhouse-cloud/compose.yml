@@ -1,0 +1,35 @@
+# chvein with a TLS proxy, for ClickHouse Cloud or any ClickHouse behind HTTPS.
+#
+#   cd deploy/clickhouse-cloud
+#   cp .env.example .env     # then fill in host, user and password
+#   docker compose up -d
+#
+# chvein itself only speaks plain HTTP. The traffic between the two containers stays on their private network.
+name: chvein-cloud
+
+services:
+  tls-proxy:
+    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    environment:
+      CLICKHOUSE_HOST: ${CLICKHOUSE_HOST:?set it in .env}
+      CLICKHOUSE_PORT: ${CLICKHOUSE_PORT:-8443}
+    volumes:
+      - ./nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+    restart: unless-stopped
+
+  chvein:
+    image: ghcr.io/aryainguz/chvein:${CHVEIN_VERSION:-v0.2.0-alpha}
+    depends_on: [tls-proxy]
+    ports:
+      - "127.0.0.1:4318:4318"
+    environment:
+      CHVEIN_CLICKHOUSE_ENDPOINT: http://tls-proxy:8123
+      CHVEIN_CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-default}
+      CHVEIN_CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CHVEIN_CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set it in .env}
+    volumes:
+      - chvein-state:/state
+    restart: unless-stopped
+
+volumes:
+  chvein-state:

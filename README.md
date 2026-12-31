@@ -16,7 +16,9 @@ On **1,000,000 NDJSON logs (208 MiB)** into a live **ClickHouse `27.1.1`** serve
 | **OpenTelemetry Collector Contrib `0.167.0`**† | 201,514 rows/s (42.0 MiB/s) | 12.51 s | 1,159.3 MiB | 390.8 MiB |
 | **Vector `0.64.0`** (Rust, VRL filter+redact) | 184,647 rows/s (38.4 MiB/s) | 10.37 s | 265.0 MiB | 161.7 MiB |
 
-> **50× less RAM, 17× less CPU, 2.7–4× faster wall-time, and 189× smaller binary than OpenTelemetry Collector Contrib** — while filtering and redacting PII that OTelCol skipped. Full 3-run median tables (10k → 5M logs), batch sweeps, and raw CSVs are in [`bench/RESULTS.md`](bench/RESULTS.md).
+† *OTel Collector Contrib ran `filelog` → `batch` → `clickhouse` (native TCP + LZ4) **without** filter or redaction processors, so it inserted all 1,000,000 rows while vein and Vector filtered down to 567,405 and redacted PII. Its binary size is the full contrib distribution; a custom build with the OpenTelemetry Collector Builder would be much smaller. The Go and Rust baselines are small hand-written shippers using idiomatic stdlib/serde_json + flate2 defaults, not tuned SIMD builds.*
+
+> On the like-for-like path (same input, same filter + redaction, same JSON + Gzip6, same 50k batch), vein is **~1.56× faster than the Go and Rust baselines** and uses **~half the CPU**. Switching vein to RowBinary + LZ4 makes it **~2× faster** with **23 MiB** peak RAM. Against Vector 0.64 (which does the same filter + redaction) vein is **~2.3× faster** on that JSON + Gzip path (**~2.9×** with RowBinary + LZ4) with **~11× less RAM**. Full 3-run median tables (10k → 5M logs), batch sweeps, and raw CSVs are in [`bench/RESULTS.md`](bench/RESULTS.md).
 
 ![vein Live ClickHouse Benchmark](docs/benchmarks.svg)
 

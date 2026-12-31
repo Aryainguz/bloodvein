@@ -1,0 +1,123 @@
+namespace vein.pipe
+
+priv fn is_email_char(b: u8) -> bool {
+    (b >= 97 && b <= 122) ||
+    (b >= 65 && b <= 90) ||
+    (b >= 48 && b <= 57) ||
+    b == 46 || b == 95 || b == 45 || b == 43
+}
+
+priv fn is_token_char(b: u8) -> bool {
+    (b >= 97 && b <= 122) ||
+    (b >= 65 && b <= 90) ||
+    (b >= 48 && b <= 57) ||
+    b == 46 || b == 95 || b == 45
+}
+
+// Single-pass email redactor: avoids regex overhead on the hot path.
+pub fn redact_emails(s: str, replacement: str) -> str {
+    if !s.contains("@") {
+        return s.clone()
+    }
+    let bytes = std.bytes.of_str(s)
+    let v = bytes.view_of()
+    let n = v.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if is_email_char(v[i]) {
+            let start = i
+            while i < n && is_email_char(v[i]) {
+                i += 1
+            }
+            if i < n && v[i] == 64 {
+                let at_pos = i
+                i += 1
+                let dom_start = i
+                let has_dot = false
+                while i < n && is_email_char(v[i]) {
+                    if v[i] == 46 {
+                        has_dot = true
+                    }
+                    i += 1
+                }
+                if i > dom_start + 2 && has_dot && at_pos > start {
+                    out.push_str(replacement)
+                } else {
+                    out.push_bytes(v[start..i])
+                }
+            } else {
+                out.push_bytes(v[start..i])
+            }
+        } else {
+            out.push_byte(v[i])
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn redact_prefix_token(s: str, prefix: str, keep_prefix: bool, min_tail: u64, replacement: str) -> str {
+    if !s.contains(prefix) {
+        return s.clone()
+    }
+    let bytes = std.bytes.of_str(s)
+    let v = bytes.view_of()
+    let n = v.len()
+    let plen = prefix.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let hit = false
+        if i + plen <= n {
+            let pbytes = std.bytes.of_str(prefix)
+            let pv = pbytes.view_of()
+            let k: u64 = 0
+            let eq = true
+            while k < plen {
+                if v[i + k] != pv[k] {
+                    eq = false
+                    break
+                }
+                k += 1
+            }
+            hit = eq
+        }
+        if hit {
+            let tok_start = i + plen
+            let j = tok_start
+            while j < n && is_token_char(v[j]) {
+                j += 1
+            }
+            if j >= tok_start + min_tail {
+                if keep_prefix {
+                    out.push_str(prefix)
+                }
+                out.push_str(replacement)
+                i = j
+            } else {
+                out.push_byte(v[i])
+                i += 1
+            }
+        } else {
+            out.push_byte(v[i])
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn redact_text(input: str, policy: vein.model.RedactPolicy) -> str {
+    let cur = input.clone()
+    if policy.redact_emails {
+        cur = redact_emails(cur, policy.replacement)
+    }
+    if policy.redact_bearer_tokens {
+        cur = redact_prefix_token(cur, "Bearer ", true, 8, policy.replacement)
+    }
+    if policy.redact_api_keys {
+        cur = redact_prefix_token(cur, "sk-", false, 12, policy.replacement)
+        cur = redact_prefix_token(cur, "ghp_", false, 12, policy.replacement)
+    }
+    cur
+}

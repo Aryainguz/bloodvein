@@ -1,0 +1,83 @@
+namespace vein.pipe
+
+pub struct CompiledFilter {
+    pub min_status: i64,
+    pub min_latency_ms: i64,
+    pub min_severity: u8,
+    pub match_any: bool,
+    priv include_rx: Option<regex.Matcher>,
+    priv exclude_rx: Option<regex.Matcher>,
+}
+
+pub fn compile_filter(cfg: vein.model.FilterConfig) -> CompiledFilter fails { regex.Refused } {
+    let opts = regex.CompileOptions {}
+    let inc: Option<regex.Matcher> = if cfg.include_pattern.len() > 0 {
+        .Some(regex.Matcher.compile(cfg.include_pattern, opts)?)
+    } else {
+        .None
+    }
+    let exc: Option<regex.Matcher> = if cfg.exclude_pattern.len() > 0 {
+        .Some(regex.Matcher.compile(cfg.exclude_pattern, opts)?)
+    } else {
+        .None
+    }
+    CompiledFilter {
+        min_status: cfg.min_status,
+        min_latency_ms: cfg.min_latency_ms,
+        min_severity: cfg.min_severity,
+        match_any: cfg.match_any,
+        include_rx: inc,
+        exclude_rx: exc,
+    }
+}
+
+pub fn CompiledFilter.matches(f: CompiledFilter, log: vein.model.ClickStackLog) -> bool {
+    if f.exclude_rx is .Some(rx) {
+        if rx.matches(log.Body) || rx.matches(log.Path) {
+            return false
+        }
+    }
+
+    let has_status = f.min_status > 0
+    let has_latency = f.min_latency_ms > 0
+    let has_sev = f.min_severity > 0
+    let has_inc = f.include_rx.is_some()
+
+    if !has_status && !has_latency && !has_sev && !has_inc {
+        return true
+    }
+
+    if f.match_any {
+        if has_status && log.StatusCode >= f.min_status {
+            return true
+        }
+        if has_latency && log.LatencyMs >= f.min_latency_ms {
+            return true
+        }
+        if has_sev && log.SeverityNumber >= f.min_severity {
+            return true
+        }
+        if f.include_rx is .Some(rx) {
+            if rx.matches(log.Body) || rx.matches(log.Path) || rx.matches(log.ServiceName) {
+                return true
+            }
+        }
+        return false
+    }
+
+    if has_status && log.StatusCode < f.min_status {
+        return false
+    }
+    if has_latency && log.LatencyMs < f.min_latency_ms {
+        return false
+    }
+    if has_sev && log.SeverityNumber < f.min_severity {
+        return false
+    }
+    if f.include_rx is .Some(rx) {
+        if !rx.matches(log.Body) && !rx.matches(log.Path) && !rx.matches(log.ServiceName) {
+            return false
+        }
+    }
+    true
+}

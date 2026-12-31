@@ -1,1 +1,78 @@
 namespace vein.pipe
+
+// Flexible incoming NDJSON log schema covering common structured app logs.
+@derive(std.Json)
+pub struct RawLog {
+    pub ts: i64,
+    pub level: str,
+    pub service: str,
+    pub trace_id: str,
+    pub status: i64,
+    pub latency_ms: i64,
+    pub user_email: str,
+    pub path: str,
+    pub msg: str,
+}
+
+// Parse a single NDJSON line into a normalized, PII-redacted ClickStackLog.
+pub fn parse_ndjson_line(line: [u8], policy: vein.model.RedactPolicy) -> vein.model.ClickStackLog fails { std.json.Bad } {
+    let raw = std.json.decode_bytes<RawLog>(line)?
+    let sev = vein.model.parse_severity(raw.level)
+    let safe_email = if policy.redact_emails && raw.user_email.len() > 0 {
+        policy.replacement.clone()
+    } else {
+        raw.user_email
+    }
+    let safe_body = redact_text(raw.msg, policy)
+    let safe_path = redact_text(raw.path, policy)
+    let attrs = "{\"user_email\":\"$safe_email\"}"
+    vein.model.ClickStackLog {
+        Timestamp: raw.ts,
+        SeverityText: vein.model.severity_text(sev),
+        SeverityNumber: vein.model.severity_number(sev),
+        ServiceName: raw.service,
+        TraceId: raw.trace_id,
+        SpanId: "",
+        StatusCode: raw.status,
+        LatencyMs: raw.latency_ms,
+        Path: safe_path,
+        Body: safe_body,
+        LogAttributes: attrs,
+    }
+}
+
+// Full single-line hot path: parse -> filter -> encode into reusable buffer.
+// Returns true if the line matched and was emitted.
+pub fn process_line(
+    line: [u8],
+    filter: CompiledFilter,
+    policy: vein.model.RedactPolicy,
+    format: vein.model.WireFormat,
+    mut out: std.bytes.Bytes,
+    mut stats: vein.model.PipeStats,
+) -> bool {
+    if line.len() == 0 {
+        return false
+    }
+    stats.lines_read += 1
+    stats.bytes_in += line.len()
+
+    let log = parse_ndjson_line(line, policy) catch {
+        _ => {
+            stats.lines_malformed += 1
+            return false
+        }
+    }
+    stats.lines_parsed += 1
+
+    if !filter.matches(log) {
+        stats.lines_dropped += 1
+        return false
+    }
+
+    let before = out.len()
+    encode_log(log, format, mut out)
+    stats.lines_matched += 1
+    stats.bytes_out += out.len() - before
+    true
+}

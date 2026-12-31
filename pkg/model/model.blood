@@ -58,6 +58,26 @@ pub fn wire_format_name(f: WireFormat) -> str {
 }
 
 @derive(Copy, Eq, Show)
+pub enum SchemaMode {
+    Compact,
+    ClickStack,
+}
+
+pub fn schema_mode_name(s: SchemaMode) -> str {
+    match s {
+        SchemaMode.Compact => "compact",
+        SchemaMode.ClickStack => "clickstack",
+    }
+}
+
+pub fn parse_schema_mode(raw: str) -> SchemaMode {
+    match std.text.ascii_lower_str(raw) {
+        "clickstack" | "hyperdx" | "otel" => SchemaMode.ClickStack,
+        _ => SchemaMode.Compact,
+    }
+}
+
+@derive(Copy, Eq, Show)
 pub enum Compression {
     None,
     Gzip,
@@ -85,6 +105,90 @@ pub struct ClickStackLog {
     pub Path: str,
     pub Body: str,
     pub LogAttributes: str,
+}
+
+@derive(Eq)
+pub struct KvPair {
+    pub key: str,
+    pub value: str,
+}
+
+// Official ClickStack / HyperDX / OpenTelemetry ClickHouse exporter otel_logs row (16 columns).
+@derive(Eq)
+pub struct OtelLogRow {
+    pub Timestamp: i64,
+    pub TraceId: str,
+    pub SpanId: str,
+    pub TraceFlags: u8,
+    pub SeverityText: str,
+    pub SeverityNumber: u8,
+    pub ServiceName: str,
+    pub Body: str,
+    pub ResourceSchemaUrl: str,
+    pub ResourceAttributes: Vec<KvPair>,
+    pub ScopeSchemaUrl: str,
+    pub ScopeName: str,
+    pub ScopeVersion: str,
+    pub ScopeAttributes: Vec<KvPair>,
+    pub LogAttributes: Vec<KvPair>,
+    pub EventName: str,
+}
+
+// Normalize Unix timestamps (seconds, milliseconds, microseconds, or nanoseconds) to nanoseconds
+// for ClickHouse DateTime64(9).
+pub fn normalize_timestamp_ns(ts: i64) -> i64 {
+    if ts <= 0 {
+        return 0
+    }
+    if ts < 100000000000 {
+        return ts * 1000000000
+    }
+    if ts < 100000000000000 {
+        return ts * 1000000
+    }
+    if ts < 100000000000000000 {
+        return ts * 1000
+    }
+    ts
+}
+
+// Convert a normalized ClickStackLog into the full 16-column ClickStack/HyperDX OtelLogRow.
+pub fn to_otel_log_row(log: ClickStackLog) -> OtelLogRow {
+    let attrs: Vec<KvPair> = []
+    if log.StatusCode > 0 {
+        attrs.push(KvPair { key: "http.response.status_code", value: "${log.StatusCode}" })
+    }
+    if log.LatencyMs > 0 {
+        attrs.push(KvPair { key: "http.server.duration_ms", value: "${log.LatencyMs}" })
+    }
+    if log.Path.len() > 0 {
+        attrs.push(KvPair { key: "url.path", value: log.Path.clone() })
+    }
+    if log.LogAttributes.len() > 0 && log.LogAttributes != "{}" {
+        attrs.push(KvPair { key: "raw.attributes", value: log.LogAttributes.clone() })
+    }
+    let res_attrs: Vec<KvPair> = []
+    if log.ServiceName.len() > 0 {
+        res_attrs.push(KvPair { key: "service.name", value: log.ServiceName.clone() })
+    }
+    OtelLogRow {
+        Timestamp: normalize_timestamp_ns(log.Timestamp),
+        TraceId: log.TraceId.clone(),
+        SpanId: log.SpanId.clone(),
+        TraceFlags: 0,
+        SeverityText: log.SeverityText.clone(),
+        SeverityNumber: log.SeverityNumber,
+        ServiceName: log.ServiceName.clone(),
+        Body: log.Body.clone(),
+        ResourceSchemaUrl: "",
+        ResourceAttributes: res_attrs,
+        ScopeSchemaUrl: "",
+        ScopeName: "vein",
+        ScopeVersion: "0.1.0",
+        ScopeAttributes: [],
+        LogAttributes: attrs,
+        EventName: "",
+    }
 }
 
 pub struct FilterConfig {
@@ -131,6 +235,7 @@ pub struct BatchConfig {
     pub format: WireFormat,
     pub compression: Compression,
     pub gzip_level: u8,
+    pub schema: SchemaMode = SchemaMode.Compact,
 }
 
 pub fn default_batch_config() -> BatchConfig {
@@ -141,6 +246,7 @@ pub fn default_batch_config() -> BatchConfig {
         format: WireFormat.JsonEachRow,
         compression: Compression.Gzip,
         gzip_level: 6,
+        schema: SchemaMode.Compact,
     }
 }
 

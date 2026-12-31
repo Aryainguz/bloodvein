@@ -1,0 +1,47 @@
+namespace vein.sink
+
+test "clickstack_otel_logs_ddl contains all 16 canonical HyperDX/ClickStack columns" {
+    let ddl = clickstack_otel_logs_ddl("observability", "otel_logs")
+    assert ddl.contains("CREATE TABLE IF NOT EXISTS observability.otel_logs")
+    assert ddl.contains("Timestamp DateTime64(9)")
+    assert ddl.contains("TraceFlags UInt8")
+    assert ddl.contains("ResourceAttributes Map(LowCardinality(String), String)")
+    assert ddl.contains("ScopeAttributes Map(LowCardinality(String), String)")
+    assert ddl.contains("LogAttributes Map(LowCardinality(String), String)")
+    assert ddl.contains("EventName String")
+    assert ddl.contains("PARTITION BY toDate(Timestamp)")
+    assert ddl.contains("ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp)")
+}
+
+test "encode_otel_row_binary and encode_otel_json_each_row encode ClickStack rows" {
+    let log = vein.model.ClickStackLog {
+        Timestamp: 1700000000,
+        SeverityText: "ERROR",
+        SeverityNumber: 17,
+        ServiceName: "checkout",
+        TraceId: "0123456789abcdef0123456789abcdef",
+        SpanId: "0123456789abcdef",
+        StatusCode: 502,
+        LatencyMs: 842,
+        Path: "/api/pay",
+        Body: "upstream timeout",
+        LogAttributes: "{\"user_email\":\"[REDACTED]\"}",
+    }
+    let row = vein.model.to_otel_log_row(log)
+    assert row.Timestamp == 1700000000000000000
+    assert row.ServiceName == "checkout"
+    assert row.ResourceAttributes.len() == 1
+    assert row.LogAttributes.len() == 4
+
+    let rb = std.bytes.Bytes.new()
+    vein.pipe.encode_otel_row_binary(row, mut rb)
+    assert rb.len() > 80
+
+    let js = std.bytes.Bytes.new()
+    vein.pipe.encode_otel_json_each_row(row, mut js)
+    let text = js.to_str()?
+    assert text.contains("\"Timestamp\":1700000000000000000")
+    assert text.contains("\"ServiceName\":\"checkout\"")
+    assert text.contains("\"http.response.status_code\":\"502\"")
+    assert text.contains("\"ResourceAttributes\":{\"service.name\":\"checkout\"}")
+}

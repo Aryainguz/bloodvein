@@ -19,6 +19,7 @@ pub struct CliConfig {
     pub batch: vein.model.BatchConfig,
     pub retry: vein.model.RetryConfig,
     pub checkpoint_path: str,
+    pub create_table: bool,
     pub dry_run: bool,
     pub show_help: bool,
     pub show_version: bool,
@@ -57,6 +58,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
     let batch = vein.model.default_batch_config()
     batch.format = parse_format(env_or("VEIN_FORMAT", "json"))
     batch.compression = parse_compression(env_or("VEIN_COMPRESSION", "gzip"))
+    batch.schema = vein.model.parse_schema_mode(env_or("VEIN_SCHEMA", "compact"))
     let retry = vein.model.default_retry_config()
     retry.dlq_path = env_or("VEIN_DLQ_PATH", "")
     let ckpt = env_or("VEIN_CHECKPOINT_PATH", "")
@@ -70,6 +72,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         batch: batch,
         retry: retry,
         checkpoint_path: ckpt,
+        create_table: false,
         dry_run: false,
         show_help: false,
         show_version: false,
@@ -91,7 +94,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         cfg.show_version = true
         return cfg
     }
-    if first == "ship" || first == "otlp" || first == "bench" || first == "check-config" || first == "dlq-replay" {
+    if first == "ship" || first == "otlp" || first == "bench" || first == "check-config" || first == "dlq-replay" || first == "init" {
         cfg.cmd = first.clone()
         i = 1
     } else {
@@ -102,6 +105,11 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         let a = args[i]
         if a == "-h" || a == "--help" {
             cfg.show_help = true
+        } else if a == "--create-table" {
+            cfg.create_table = true
+        } else if a == "--schema" && i + 1 < n {
+            i += 1
+            cfg.batch.schema = vein.model.parse_schema_mode(args[i])
         } else if a == "--dry-run" {
             cfg.dry_run = true
         } else if a == "--match-any" {
@@ -196,7 +204,8 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("  vein ship [FILE] [OPTIONS]     Stream NDJSON file (or stdin) into ClickHouse\n")?
     print_out("  vein otlp <FILE> [OPTIONS]     Ingest OTLP/HTTP JSON /v1/logs payload\n")?
     print_out("  vein bench <FILE> [OPTIONS]    Run local pipeline throughput benchmark\n")?
-    print_out("  vein dlq-replay <DIR> [OPTS]   Replay dead-lettered batches into ClickHouse\n")?
+    print_out("  vein init [OPTIONS]            Create ClickStack/HyperDX otel_logs table in ClickHouse
+  vein dlq-replay <DIR> [OPTS]   Replay dead-lettered batches into ClickHouse\n")?
     print_out("  vein check-config [OPTIONS]    Validate resolved ClickHouse & pipeline config\n\n")?
     print_out("OPTIONS:\n")?
     print_out("  --endpoint URL                 ClickHouse HTTP endpoint (env: VEIN_CLICKHOUSE_ENDPOINT)\n")?
@@ -204,7 +213,9 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("  --table TABLE                  ClickHouse table (env: VEIN_CLICKHOUSE_TABLE)\n")?
     print_out("  --user USER                    ClickHouse user (env: VEIN_CLICKHOUSE_USER)\n")?
     print_out("  --password PASS                ClickHouse password (env: VEIN_CLICKHOUSE_PASSWORD)\n")?
-    print_out("  --format json|rowbinary        Wire format (default: json)\n")?
+    print_out("  --schema clickstack|compact    ClickHouse schema (default: compact; clickstack for init)
+  --create-table                 Auto-create ClickHouse table before shipping
+  --format json|rowbinary        Wire format (default: json)\n")?
     print_out("  --compression none|gzip|lz4    Batch compression (default: gzip)\n")?
     print_out("  --batch-rows N                 Max rows per batch (default: 10000)\n")?
     print_out("  --batch-bytes N                Max uncompressed bytes per batch (default: 4194304)\n")?
@@ -322,9 +333,45 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, vein.tail.OtlpError 
             return 0
         }
 
+        if cfg.cmd == "init" {
+            let schema_to_create = if cfg.batch.schema == vein.model.SchemaMode.Compact {
+                // Default to official ClickStack/HyperDX schema for `vein init` unless explicitly overridden
+                let env_s = env_or("VEIN_SCHEMA", "")
+                if env_s == "compact" { vein.model.SchemaMode.Compact } else { vein.model.SchemaMode.ClickStack }
+            } else {
+                cfg.batch.schema
+            }
+            let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+            provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg) } {
+                let res = try {
+                    vein.sink.create_table_in_clickhouse(cfg.ch, schema_to_create)?
+                }
+                match res {
+                    .Ok(_) => {
+                        let sname = vein.model.schema_mode_name(schema_to_create)
+                        print_out("ok: ensured ${cfg.ch.database}.${cfg.ch.table} (schema=$sname)\n")?
+                        return 0
+                    },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("vein init failed: $e")
+                        return 1
+                    },
+                }
+            }
+        }
+
         let ch_cfg = cfg.ch.clone()
         let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
         provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), vein.sink.ClickHouse(move ch_cfg) } {
+            if cfg.create_table {
+                let cres = try {
+                    vein.sink.create_table_in_clickhouse(cfg.ch, cfg.batch.schema)?
+                }
+                if cres is .Err(e) {
+                    std.sys.Stdio.eprintln("vein --create-table failed: $e")
+                    return 1
+                }
+            }
             if cfg.cmd == "dlq-replay" {
                 if cfg.input_path.len() == 0 {
                     std.sys.Stdio.eprintln("vein dlq-replay: missing DLQ directory path")

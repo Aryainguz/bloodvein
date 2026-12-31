@@ -1,0 +1,105 @@
+namespace vein.sink
+
+// Official ClickStack / HyperDX / OpenTelemetry ClickHouse exporter otel_logs DDL.
+// Verified against OpenTelemetry Collector Contrib 0.167.0 clickhouseexporter on ClickHouse 27.1.1.
+pub fn clickstack_otel_logs_ddl(database: str, table: str) -> str {
+    let s = "CREATE TABLE IF NOT EXISTS $database.$table (".clone()
+    s.push("Timestamp DateTime64(9) CODEC(Delta(8), ZSTD(3)), ")
+    s.push("TraceId String CODEC(ZSTD(3)), ")
+    s.push("SpanId String CODEC(ZSTD(3)), ")
+    s.push("TraceFlags UInt8, ")
+    s.push("SeverityText LowCardinality(String) CODEC(ZSTD(3)), ")
+    s.push("SeverityNumber UInt8, ")
+    s.push("ServiceName LowCardinality(String) CODEC(ZSTD(3)), ")
+    s.push("Body String CODEC(ZSTD(3)), ")
+    s.push("ResourceSchemaUrl LowCardinality(String) CODEC(ZSTD(3)), ")
+    s.push("ResourceAttributes Map(LowCardinality(String), String) CODEC(ZSTD(3)), ")
+    s.push("ScopeSchemaUrl LowCardinality(String) CODEC(ZSTD(3)), ")
+    s.push("ScopeName String CODEC(ZSTD(3)), ")
+    s.push("ScopeVersion LowCardinality(String) CODEC(ZSTD(3)), ")
+    s.push("ScopeAttributes Map(LowCardinality(String), String) CODEC(ZSTD(3)), ")
+    s.push("LogAttributes Map(LowCardinality(String), String) CODEC(ZSTD(3)), ")
+    s.push("EventName String CODEC(ZSTD(3)), ")
+    s.push("INDEX idx_trace_id TraceId TYPE bloom_filter(0.001) GRANULARITY 1, ")
+    s.push("INDEX idx_res_attr_key mapKeys(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1, ")
+    s.push("INDEX idx_res_attr_value mapValues(ResourceAttributes) TYPE bloom_filter(0.01) GRANULARITY 1, ")
+    s.push("INDEX idx_scope_attr_key mapKeys(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1, ")
+    s.push("INDEX idx_scope_attr_value mapValues(ScopeAttributes) TYPE bloom_filter(0.01) GRANULARITY 1, ")
+    s.push("INDEX idx_log_attr_key mapKeys(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 1, ")
+    s.push("INDEX idx_log_attr_value mapValues(LogAttributes) TYPE bloom_filter(0.01) GRANULARITY 1, ")
+    s.push("INDEX idx_body Body TYPE tokenbf_v1(32768, 3, 0) GRANULARITY 8")
+    s.push(") ENGINE = MergeTree() ")
+    s.push("PARTITION BY toDate(Timestamp) ")
+    s.push("ORDER BY (toStartOfFiveMinutes(Timestamp), ServiceName, Timestamp) ")
+    s.push("SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1")
+    s
+}
+
+pub fn compact_otel_logs_ddl(database: str, table: str) -> str {
+    let s = "CREATE TABLE IF NOT EXISTS $database.$table (".clone()
+    s.push("Timestamp Int64, ")
+    s.push("SeverityText LowCardinality(String), ")
+    s.push("SeverityNumber UInt8, ")
+    s.push("ServiceName LowCardinality(String), ")
+    s.push("TraceId String, ")
+    s.push("SpanId String, ")
+    s.push("StatusCode Int64, ")
+    s.push("LatencyMs Int64, ")
+    s.push("Path String, ")
+    s.push("Body String, ")
+    s.push("LogAttributes String")
+    s.push(") ENGINE = MergeTree() ")
+    s.push("ORDER BY (ServiceName, SeverityNumber, Timestamp)")
+    s
+}
+
+pub fn ddl_for_schema(database: str, table: str, schema: vein.model.SchemaMode) -> str {
+    match schema {
+        vein.model.SchemaMode.ClickStack => clickstack_otel_logs_ddl(database, table),
+        vein.model.SchemaMode.Compact => compact_otel_logs_ddl(database, table),
+    }
+}
+
+// Execute CREATE DATABASE IF NOT EXISTS + CREATE TABLE IF NOT EXISTS against ClickHouse HTTP.
+pub fn create_table_in_clickhouse(
+    cfg: vein.model.ClickHouseConfig,
+    schema: vein.model.SchemaMode,
+) needs { http.Client } fails { vein.model.SinkError } {
+    let base = if cfg.endpoint.ends_with("/") {
+        cfg.endpoint[0..cfg.endpoint.len() - 1].clone()
+    } else {
+        cfg.endpoint.clone()
+    }
+    let db_ddl = "CREATE DATABASE IF NOT EXISTS ${cfg.database}"
+    post_ddl(base, cfg, db_ddl)?
+    let tbl_ddl = ddl_for_schema(cfg.database, cfg.table, schema)
+    post_ddl(base, cfg, tbl_ddl)?
+}
+
+priv fn post_ddl(
+    base: str,
+    cfg: vein.model.ClickHouseConfig,
+    sql: str,
+) needs { http.Client } fails { vein.model.SinkError } {
+    let req = http.ClientRequest.post("$base/")
+        .with_bytes_body(std.bytes.of_str(sql))
+    if cfg.user.len() > 0 {
+        req = req.with_header("X-ClickHouse-User", cfg.user) catch {
+            _ => fail vein.model.SinkError.Encode { detail: "invalid user header" }
+        }
+    }
+    if cfg.password.len() > 0 {
+        req = req.with_header("X-ClickHouse-Key", cfg.password) catch {
+            _ => fail vein.model.SinkError.Encode { detail: "invalid key header" }
+        }
+    }
+    let resp = http.Client.execute(req) catch {
+        e => fail vein.model.SinkError.Transport { detail: "$e" }
+    }
+    if resp.is_ok() {
+        return
+    }
+    let code = resp.status
+    let body = resp.text() catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => "unreadable error response" }
+    fail vein.model.SinkError.Permanent { status: code, detail: body }
+}

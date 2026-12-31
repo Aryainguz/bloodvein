@@ -1,6 +1,6 @@
 namespace vein.pipe
 
-// Append unsigned LEB128 varint (ClickHouse RowBinary string length prefix).
+// Append unsigned LEB128 varint (ClickHouse RowBinary string/map length prefix).
 pub fn push_varuint(mut out: std.bytes.Bytes, value: u64) {
     let val = value
     while true {
@@ -21,17 +21,69 @@ priv fn push_rb_str(mut out: std.bytes.Bytes, s: str) {
     out.push_bytes(v)
 }
 
+priv fn push_rb_map(mut out: std.bytes.Bytes, kvs: [vein.model.KvPair]) {
+    push_varuint(mut out, kvs.len())
+    for kv in kvs {
+        push_rb_str(mut out, kv.key)
+        push_rb_str(mut out, kv.value)
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34)
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    let n = v.len()
+    let i: u64 = 0
+    while i < n {
+        let c = v[i]
+        if c == 34 {
+            out.push_str("\\\"")
+        } else if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c < 32 {
+            out.push_byte(32)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.push_byte(34)
+}
+
+priv fn push_json_kv_map(mut out: std.bytes.Bytes, kvs: [vein.model.KvPair]) {
+    out.push_byte(123)
+    let n = kvs.len()
+    let i: u64 = 0
+    while i < n {
+        if i > 0 {
+            out.push_byte(44)
+        }
+        push_json_escaped(mut out, kvs[i].key)
+        out.push_byte(58)
+        push_json_escaped(mut out, kvs[i].value)
+        i += 1
+    }
+    out.push_byte(125)
+}
+
 priv fn i64_bits(x: i64) -> u64 {
     x.to_u64()
 }
 
-// ClickHouse JSONEachRow encoder: one compact JSON object per newline.
+// ClickHouse JSONEachRow encoder for the compact 11-column schema.
 pub fn encode_json_each_row(log: vein.model.ClickStackLog, mut out: std.bytes.Bytes) {
     out.push_str(std.json.encode<vein.model.ClickStackLog>(log))
     out.push_byte(10)
 }
 
-// ClickHouse RowBinary encoder matching the exact otel_logs column order:
+// ClickHouse RowBinary encoder for the compact 11-column schema:
 // Timestamp(Int64), SeverityText(String), SeverityNumber(UInt8), ServiceName(String),
 // TraceId(String), SpanId(String), StatusCode(Int64), LatencyMs(Int64),
 // Path(String), Body(String), LogAttributes(String)
@@ -53,5 +105,86 @@ pub fn encode_log(log: vein.model.ClickStackLog, format: vein.model.WireFormat, 
     match format {
         vein.model.WireFormat.JsonEachRow => encode_json_each_row(log, mut out),
         vein.model.WireFormat.RowBinary => encode_row_binary(log, mut out),
+    }
+}
+
+// Official ClickStack / HyperDX / OTel ClickHouse exporter RowBinary encoder (16 columns).
+// Matches exact column order of schema/clickstack_otel_logs.sql:
+// Timestamp(DateTime64(9)=Int64 ns LE), TraceId, SpanId, TraceFlags(UInt8),
+// SeverityText, SeverityNumber(UInt8), ServiceName, Body,
+// ResourceSchemaUrl, ResourceAttributes(Map), ScopeSchemaUrl, ScopeName,
+// ScopeVersion, ScopeAttributes(Map), LogAttributes(Map), EventName
+pub fn encode_otel_row_binary(row: vein.model.OtelLogRow, mut out: std.bytes.Bytes) {
+    out.push_u64_le(i64_bits(row.Timestamp))
+    push_rb_str(mut out, row.TraceId)
+    push_rb_str(mut out, row.SpanId)
+    out.push_byte(row.TraceFlags)
+    push_rb_str(mut out, row.SeverityText)
+    out.push_byte(row.SeverityNumber)
+    push_rb_str(mut out, row.ServiceName)
+    push_rb_str(mut out, row.Body)
+    push_rb_str(mut out, row.ResourceSchemaUrl)
+    push_rb_map(mut out, row.ResourceAttributes.view_of())
+    push_rb_str(mut out, row.ScopeSchemaUrl)
+    push_rb_str(mut out, row.ScopeName)
+    push_rb_str(mut out, row.ScopeVersion)
+    push_rb_map(mut out, row.ScopeAttributes.view_of())
+    push_rb_map(mut out, row.LogAttributes.view_of())
+    push_rb_str(mut out, row.EventName)
+}
+
+// Official ClickStack / HyperDX JSONEachRow encoder (16 columns).
+pub fn encode_otel_json_each_row(row: vein.model.OtelLogRow, mut out: std.bytes.Bytes) {
+    out.push_str("{\"Timestamp\":")
+    out.push_i64(row.Timestamp)
+    out.push_str(",\"TraceId\":")
+    push_json_escaped(mut out, row.TraceId)
+    out.push_str(",\"SpanId\":")
+    push_json_escaped(mut out, row.SpanId)
+    out.push_str(",\"TraceFlags\":")
+    out.push_u64(row.TraceFlags.to_u64())
+    out.push_str(",\"SeverityText\":")
+    push_json_escaped(mut out, row.SeverityText)
+    out.push_str(",\"SeverityNumber\":")
+    out.push_u64(row.SeverityNumber.to_u64())
+    out.push_str(",\"ServiceName\":")
+    push_json_escaped(mut out, row.ServiceName)
+    out.push_str(",\"Body\":")
+    push_json_escaped(mut out, row.Body)
+    out.push_str(",\"ResourceSchemaUrl\":")
+    push_json_escaped(mut out, row.ResourceSchemaUrl)
+    out.push_str(",\"ResourceAttributes\":")
+    push_json_kv_map(mut out, row.ResourceAttributes.view_of())
+    out.push_str(",\"ScopeSchemaUrl\":")
+    push_json_escaped(mut out, row.ScopeSchemaUrl)
+    out.push_str(",\"ScopeName\":")
+    push_json_escaped(mut out, row.ScopeName)
+    out.push_str(",\"ScopeVersion\":")
+    push_json_escaped(mut out, row.ScopeVersion)
+    out.push_str(",\"ScopeAttributes\":")
+    push_json_kv_map(mut out, row.ScopeAttributes.view_of())
+    out.push_str(",\"LogAttributes\":")
+    push_json_kv_map(mut out, row.LogAttributes.view_of())
+    out.push_str(",\"EventName\":")
+    push_json_escaped(mut out, row.EventName)
+    out.push_str("}\n")
+}
+
+pub fn encode_otel_log(row: vein.model.OtelLogRow, format: vein.model.WireFormat, mut out: std.bytes.Bytes) {
+    match format {
+        vein.model.WireFormat.JsonEachRow => encode_otel_json_each_row(row, mut out),
+        vein.model.WireFormat.RowBinary => encode_otel_row_binary(row, mut out),
+    }
+}
+
+pub fn encode_log_with_schema(
+    log: vein.model.ClickStackLog,
+    format: vein.model.WireFormat,
+    schema: vein.model.SchemaMode,
+    mut out: std.bytes.Bytes,
+) {
+    match schema {
+        vein.model.SchemaMode.Compact => encode_log(log, format, mut out),
+        vein.model.SchemaMode.ClickStack => encode_otel_log(vein.model.to_otel_log_row(log), format, mut out),
     }
 }

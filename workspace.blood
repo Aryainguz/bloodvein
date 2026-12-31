@@ -1,0 +1,15 @@
+Workspace {
+    toolchain: "0.0.28",
+    members: [
+        "pkg/model",
+        "pkg/pipe",
+        "pkg/sink",
+        "pkg/tail",
+        "app/vein",
+    ],
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+    ],
+}

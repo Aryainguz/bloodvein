@@ -1,0 +1,7 @@
+Package {
+    name: "vein.pipe"
+    deps: [
+        Dep { name: "vein.model" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

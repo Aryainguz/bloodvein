@@ -1,0 +1,10 @@
+Package {
+    name: "vein"
+    entry: "vein.main"
+    deps: [
+        Dep { name: "vein.model" }
+        Dep { name: "vein.pipe" }
+        Dep { name: "vein.sink", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "vein.tail", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -16,13 +16,13 @@ One JSON object per line. Any object works; field names are matched to columns l
 | Column | Field names, best first | Accepted values |
 |---|---|---|
 | `Body` | `msg`, `message`, `event`, `log`, `body` | string, number or boolean |
-| `Timestamp` | `ts`, `time`, `timestamp`, `@timestamp`, `t`, `time_iso8601`, `time_local` | RFC 3339 and close relatives, nginx `time_local`, Unix time in seconds, ms, µs or ns |
-| `SeverityText`, `SeverityNumber` | `level`, `severity`, `lvl`, `log.level` | names such as `warn`, `WARNING`, `err`, `critical`; numbers 10 to 60 from pino and bunyan |
-| `ServiceName` | `service`, `service.name`, `service_name`, `app`, then a plain `logger` name | string |
+| `Timestamp` | `ts`, `time`, `timestamp`, `@timestamp`, `t`, `time_iso8601`, `time_local` | RFC 3339, `YYYY-MM-DD HH:MM:SS` with an optional fraction after `.` or `,`, nginx `time_local`, Unix time in seconds, ms, µs or ns. Without an offset it is read as UTC. |
+| `SeverityText`, `SeverityNumber` | `level`, `severity`, `lvl`, `log.level` | names such as `warn`, `WARNING`, `err`, `critical`; numbers from pino and bunyan, 10 (trace) to 69 (fatal) |
+| `ServiceName` | `service`, `service.name`, `service_name`, `app`, then `logger` if it is a plain name | string; `logger` is also kept as an attribute |
 | `TraceId` | `trace_id`, `traceId`, `trace.id` | string |
 | `SpanId` | `span_id`, `spanId`, `span.id` | string |
 
-Three more fields can be [filtered](filtering.md) on, and are stored as attributes under their OpenTelemetry names:
+Three more fields can be [filtered](filtering.md) on. The `compact` table has columns for them; in the default table they are attributes with their OpenTelemetry names:
 
 | Field | Stored in `LogAttributes` as |
 |---|---|
@@ -32,7 +32,7 @@ Three more fields can be [filtered](filtering.md) on, and are stored as attribut
 
 Everything else becomes an entry in `LogAttributes`: strings as they are, nested objects and arrays as JSON text. A field whose value does not fit its column is kept as an attribute too, so no data disappears.
 
-Defaults: no time means the time chvein read the line, no level means `INFO`, no message means the whole object becomes the body.
+Defaults: without a usable time, the time from the container log is used, else the time chvein read the line. No level means `INFO`. No message means the whole object becomes the body, as JSON.
 
 For example, this line from pino
 
@@ -63,7 +63,13 @@ A line that is not JSON counts as malformed, because in a JSON log it usually me
 
 ## Malformed lines
 
-Without `--raw-text`, these are malformed: lines that are not a JSON object, and lines over 1 MiB (in every mode).
+These lines are malformed:
+
+- lines that are not a JSON object, unless `--raw-text` is set
+- empty objects, and objects with nothing but the optional fields `ts`, `level`, `service`, `trace_id`, `status`, `latency_ms`, `user_email` and `path`
+- lines over 1 MiB, in every mode
+
+What happens to them:
 
 - They are counted in the summary and in `chvein_rows_malformed_total`.
 - With `--dlq DIR` they are saved, with secrets masked, as `malformed-*.rejected`. Fix them and `chvein ship` that file.
@@ -71,8 +77,9 @@ Without `--raw-text`, these are malformed: lines that are not a JSON object, and
 
 ## Following files
 
-`--tail` can be repeated, and takes `*` and `?` within a path component: `--tail '/var/log/pods/*/*/*.log'`. New files that match are picked up while chvein runs.
+`--tail` can be repeated, and takes patterns: `--tail '/var/log/pods/*/*/*.log'`. Quote them, so that the shell does not expand them. New files that match are picked up while chvein runs.
 
+- `*` and `?` work in any part of the path. They never match a `/` or a leading dot. `**`, `[]` and `{}` have no special meaning.
 - A file is read from its start, or from the saved position if `--checkpoint` is set.
 - Renamed (`logrotate`), truncated (`copytruncate`) and symlinked files are handled. After a rename chvein finishes the old file first, including rotations that happened while it was not running, as long as the old file is still in the same directory and not compressed.
 - With `copytruncate`, lines written between logrotate's copy and its truncate are lost. That is a property of `copytruncate`; prefer renaming.
@@ -92,4 +99,3 @@ Without `--raw-text`, these are malformed: lines that are not a JSON object, and
 | `clickstack` (default) | the 16 columns of the OpenTelemetry Collector's ClickHouse exporter | HyperDX, Grafana, anything that knows `otel_logs` |
 | `compact` | 11 columns, with `StatusCode`, `LatencyMs` and `Path` as real columns and attributes as one JSON string | your own queries on request logs |
 
-`chvein init` or `--create-table` creates the table if it does not exist. The DDL of the default layout is in [`schema/clickstack_otel_logs.sql`](../schema/clickstack_otel_logs.sql). Your table may have extra columns with defaults.

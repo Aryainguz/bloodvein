@@ -32,6 +32,8 @@ cp .env.example .env    # host name, user and password
 docker compose up
 ```
 
+The proxy was tested against a public ClickHouse over HTTPS, and refuses untrusted and mismatched certificates. It has not been tested with a ClickHouse Cloud account.
+
 **From senders outside your network**, put the TLS-terminating proxy you already use (nginx, Caddy, Envoy, an ingress) in front of port 4318, and set a token.
 
 ## ClickHouse user

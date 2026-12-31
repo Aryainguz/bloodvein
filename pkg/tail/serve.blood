@@ -866,18 +866,23 @@ pub fn run_serve_with_signals(
         stop_atom.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move ctrl_task)
 
-        let final_b = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
-            st.draining = true
-            pop_ready_batch(mut st, true)
-        })
-        if final_b is .Some(b) {
-            let _ = std.sync.Channel.send(batch_ch, move b)
-        }
+        // Close batch_ch and wait for any in-flight batches in flushers to finish first,
+        // then flush any remaining buffered rows synchronously on the main thread.
         std.sync.Channel.close(batch_ch)
         let _ = std.tasks.Task.join_ok(move flusher1)
         let _ = std.tasks.Task.join_ok(move flusher2)
         let _ = std.tasks.Task.join_ok(move flusher3)
         let _ = std.tasks.Task.join_ok(move flusher4)
+
+        let final_b = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+            st.draining = true
+            pop_ready_batch(mut st, true)
+        })
+        if final_b is .Some(b) {
+            let _ = send_serve_batch(shared, b, bcfg, rcfg, ckpt_path) catch {
+                std.sys.IoError { .. } => false
+            }
+        }
 
         std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
             log_event("info", "chvein_serve_stopped", "rows_in=${st.metrics.rows_in} rows_out=${st.metrics.rows_out} batches=${st.metrics.batches_flushed} dlq=${st.metrics.dlq_batches} failed=${st.stats.batches_dropped}")

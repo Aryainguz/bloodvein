@@ -185,7 +185,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
             return cfg
         }
 
-        if !raw_arg.starts_with("-") {
+        if !raw_arg.starts_with("-") || raw_arg == "-" {
             if cfg.input_path.len() == 0 {
                 cfg.input_path = raw_arg.clone()
                 i += 1

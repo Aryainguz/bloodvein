@@ -83,18 +83,12 @@ code {
   color: var(--ch-text);
 }
 
-.ch-brand-bars {
-  display: inline-flex;
-  align-items: flex-end;
-  gap: 2.5px;
-  height: 18px;
-}
-
-.ch-brand-bars span {
+.ch-brand-mark {
   display: block;
-  width: 3px;
-  background: var(--ch-yellow);
-  border-radius: 1px;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  color: var(--ch-yellow);
 }
 
 .ch-nav-links {

@@ -10,6 +10,7 @@ import {
 } from './data/benchmarks';
 import { BinarySizeChart, OtlpComparisonCharts, WorkerScalingChart } from './components/BenchmarkCharts';
 import { ArchitectureDiagram } from './components/ArchitectureDiagram';
+import { BrandMark } from './components/BrandMark';
 
 const REPO_URL = 'https://github.com/Aryainguz/chvein';
 const BLOOD_URL = 'https://blood-lang.org';
@@ -113,11 +114,7 @@ export default function App() {
       <header className="ch-nav">
         <div className="ch-nav-inner">
           <a href="#top" className="ch-brand">
-            <span className="ch-brand-bars" aria-hidden="true">
-              <span style={{ height: 10 }} />
-              <span style={{ height: 18 }} />
-              <span style={{ height: 13 }} />
-            </span>
+            <BrandMark />
             <span>chvein</span>
           </a>
 
@@ -641,11 +638,7 @@ export default function App() {
           <div className="ch-footer-grid">
             <div>
               <div className="ch-brand" style={{ marginBottom: 12 }}>
-                <span className="ch-brand-bars" aria-hidden="true">
-                  <span style={{ height: 10 }} />
-                  <span style={{ height: 18 }} />
-                  <span style={{ height: 13 }} />
-                </span>
+                <BrandMark />
                 <span>chvein</span>
               </div>
               <p style={{ margin: 0, maxWidth: '38ch', lineHeight: 1.6 }}>

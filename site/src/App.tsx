@@ -169,7 +169,7 @@ export default function App() {
                 <h1 className="ch-h1">
                   Ingest <span className="yellow">1.43M logs/s</span>.
                   <br />
-                  With a 2.65 MiB binary.
+                  With a 2.69 MiB binary.
                 </h1>
                 <p className="ch-hero-lead">
                   chvein is a zero-GC OTLP/HTTP protobuf and NDJSON log gateway written in Blood. It filters noise, redacts PII in-flight, and streams native RowBinary + LZ4 directly into ClickStack&apos;s 16-column otel_logs table.
@@ -228,9 +228,9 @@ export default function App() {
                   <div className="ch-strip-sub">3.87× less (3.03× with PII redact)</div>
                 </div>
                 <div className="ch-strip-item">
-                  <div className="ch-strip-num">2.65 MiB</div>
+                  <div className="ch-strip-num">2.69 MiB</div>
                   <div className="ch-strip-label">Stripped release binary</div>
-                  <div className="ch-strip-sub">1.97 MiB (--opt=s) · ~147× smaller</div>
+                  <div className="ch-strip-sub">2.22 MiB small download · ~145× smaller</div>
                 </div>
               </div>
             </div>
@@ -635,9 +635,9 @@ export default function App() {
                 </p>
               </div>
               <div className="ch-caveat">
-                <h4>At-least-once delivery &amp; size-based rotation</h4>
+                <h4>At-least-once delivery &amp; file rotation</h4>
                 <p>
-                  Checkpoints advance atomically after ClickHouse commits; rotation is detected via <code>size &lt; offset</code> (inode tracking planned once Blood exposes <code>stat.ino</code>).
+                  Checkpoints advance atomically after ClickHouse commits. chvein stores each file&apos;s inode and device ID and starts again from the beginning when either changes or the file is truncated (its size becomes smaller than the saved offset).
                 </p>
               </div>
               <div className="ch-caveat">

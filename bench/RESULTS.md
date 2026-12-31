@@ -13,16 +13,16 @@ Input: synthetic NDJSON logs (`bench/gen_logs.mjs`). Filter keeps 567,405 of 1,0
 
 | Implementation | Wire format | Median (ms) | Rows/s | MiB/s | CPU (s) | Peak RSS (MiB) | Binary (MiB) | CH Rows |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| chvein-native (JSON+Gzip6) | JSONEachRow + Gzip6 | 2,367.7 | 422,353 | 87.9 | 1.39 | 24.3 | 2.65* | 567,405 |
-| chvein-generic (JSON+Gzip6) | JSONEachRow + Gzip6 | 2,471.8 | 404,562 | 84.2 | 1.49 | 24.3 | 2.89* | 567,405 |
+| chvein-native (JSON+Gzip6) | JSONEachRow + Gzip6 | 2,367.7 | 422,353 | 87.9 | 1.39 | 24.3 | 2.69* | 567,405 |
+| chvein-generic (JSON+Gzip6) | JSONEachRow + Gzip6 | 2,471.8 | 404,562 | 84.2 | 1.49 | 24.3 | 2.92* | 567,405 |
 | Go 1.27 baseline | JSONEachRow + Gzip6 | 3,699.0 | 270,342 | 56.3 | 2.70 | 59.6 | 9.59 | 567,405 |
 | Rust 1.85 native baseline | JSONEachRow + Gzip6 | 3,705.4 | 269,876 | 56.2 | 2.65 | 19.1 | 0.68 | 567,405 |
 | Vector 0.64.0 (VRL) | JSONEachRow + Gzip | 5,415.7 | 184,647 | 38.4 | 10.37 | 265.0 | 161.7 | 567,405 |
 | OTelCol Contrib 0.167† | Native TCP + LZ4 | 4,962.4 | 201,514 | 42.0 | 12.51 | 1,159.3 | 390.8 | 1,000,000 |
-| chvein-native (RowBinary+LZ4) | RowBinary + LZ4 | 1,853.7 | 539,465 | 112.3 | 0.71 | 22.9 | 2.65* | 567,405 |
-| chvein-native (RowBinary+None) | RowBinary (raw) | 1,723.6 | 580,192 | 120.8 | 0.64 | 48.8 | 2.65* | 567,405 |
+| chvein-native (RowBinary+LZ4) | RowBinary + LZ4 | 1,853.7 | 539,465 | 112.3 | 0.71 | 22.9 | 2.69* | 567,405 |
+| chvein-native (RowBinary+None) | RowBinary (raw) | 1,723.6 | 580,192 | 120.8 | 0.64 | 48.8 | 2.69* | 567,405 |
 
-*Current stripped release sizes on x86_64-linux (`chvein-native` 2.65 MiB, `chvein-generic` 2.89 MiB, `chvein-small` 1.97 MiB). The original `results_live_matrix.csv` was captured before `serve` and OTLP protobuf were added (2.07 MiB native / 2.24 MiB generic) and is preserved unmodified; post-fix verification of 1M NDJSON RowBinary+LZ4 measured 524,611 rows/s (1,906.2 ms median).
+*Current stripped binary sizes on x86_64-linux for v0.1.1-alpha: locally built `chvein-native` 2.69 MiB; portable release downloads `chvein-linux-x86_64` (`chvein-generic`) 2.92 MiB and `chvein-small-linux-x86_64` 2.22 MiB. Both downloads are built with `BLOOD_CPU=generic`, `--release --lto=full`, and `strip -s`; the small download also uses `--opt=s`. The original `results_live_matrix.csv` was captured before `serve` and OTLP protobuf were added (2.07 MiB native / 2.24 MiB generic); its measurements are unchanged, only the project name in its labels was updated. A 1M NDJSON RowBinary+LZ4 comparison before and after adding optional NDJSON fields measured 506,267 rows/s before and 502,705 rows/s after (3-run medians).
 †OTel Collector Contrib ran without filter/redaction processors in the filelog NDJSON run, inserting all 1,000,000 rows rather than 567,405.
 
 ### 5,000,000 logs (1,041.13 MiB NDJSON, 2,836,135 rows kept)

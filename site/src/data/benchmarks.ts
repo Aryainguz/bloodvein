@@ -33,7 +33,7 @@ export const OTLP_BENCHMARKS: OtlpRow[] = [
     rowsPerSec: 657856,
     cpuSec: 0.15,
     peakRssMib: 50.4,
-    binMib: 2.65,
+    binMib: 2.69,
     chVerified: 100000,
   },
   {
@@ -49,7 +49,7 @@ export const OTLP_BENCHMARKS: OtlpRow[] = [
     rowsPerSec: 612934,
     cpuSec: 0.17,
     peakRssMib: 47.4,
-    binMib: 2.65,
+    binMib: 2.69,
     chVerified: 100000,
   },
   {
@@ -82,7 +82,7 @@ export const OTLP_BENCHMARKS: OtlpRow[] = [
     rowsPerSec: 1434914,
     cpuSec: 1.23,
     peakRssMib: 190.3,
-    binMib: 2.65,
+    binMib: 2.69,
     chVerified: 1000000,
   },
   {
@@ -98,7 +98,7 @@ export const OTLP_BENCHMARKS: OtlpRow[] = [
     rowsPerSec: 1397202,
     cpuSec: 1.57,
     peakRssMib: 166.6,
-    binMib: 2.65,
+    binMib: 2.69,
     chVerified: 1000000,
   },
   {
@@ -141,8 +141,8 @@ export interface NdjsonRow {
 
 export const NDJSON_MATRIX: NdjsonRow[] = [
   // 1M (208.23 MiB)
-  { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (RowBinary+LZ4, 100k batch, --workers 8)', isChvein: true, medianMs: 691.7, minMs: 685.3, maxMs: 764.7, rowsPerSec: 1445812, mibPerSec: 301.1, cpuSec: 0.84, peakRssMib: 142.1, binMib: 2.65, chVerified: 567405 },
-  { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (RowBinary+LZ4, 100k batch, --workers 1)', isChvein: true, medianMs: 1248.7, minMs: 1236.9, maxMs: 1308.9, rowsPerSec: 800845, mibPerSec: 166.8, cpuSec: 0.72, peakRssMib: 36.2, binMib: 2.65, chVerified: 567405 },
+  { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (RowBinary+LZ4, 100k batch, --workers 8)', isChvein: true, medianMs: 691.7, minMs: 685.3, maxMs: 764.7, rowsPerSec: 1445812, mibPerSec: 301.1, cpuSec: 0.84, peakRssMib: 142.1, binMib: 2.69, chVerified: 567405 },
+  { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (RowBinary+LZ4, 100k batch, --workers 1)', isChvein: true, medianMs: 1248.7, minMs: 1236.9, maxMs: 1308.9, rowsPerSec: 800845, mibPerSec: 166.8, cpuSec: 0.72, peakRssMib: 36.2, binMib: 2.69, chVerified: 567405 },
   { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (RowBinary+None, 50k batch)', isChvein: true, medianMs: 1723.6, minMs: 1692.8, maxMs: 1742.7, rowsPerSec: 580192, mibPerSec: 120.8, cpuSec: 0.64, peakRssMib: 48.8, binMib: 2.07, chVerified: 567405 },
   { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (RowBinary+LZ4, 50k batch)', isChvein: true, medianMs: 1853.7, minMs: 1845.4, maxMs: 1895.3, rowsPerSec: 539465, mibPerSec: 112.3, cpuSec: 0.71, peakRssMib: 22.9, binMib: 2.07, chVerified: 567405 },
   { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (JSON+Gzip6, 50k batch)', isChvein: true, medianMs: 2367.7, minMs: 2363.5, maxMs: 2373.4, rowsPerSec: 422353, mibPerSec: 87.9, cpuSec: 1.39, peakRssMib: 24.3, binMib: 2.07, chVerified: 567405 },
@@ -200,9 +200,9 @@ export const WORKER_SCALING: WorkerRow[] = [
 ];
 
 export const BINARY_SIZES = [
-  { name: 'chvein-small (--opt=s --lto=full + strip)', sizeMib: 1.97, note: 'Full sharded serve + OTLP protobuf', isChvein: true },
-  { name: 'chvein-native (--release --lto=full + strip)', sizeMib: 2.60, note: 'Default release binary', isChvein: true },
-  { name: 'chvein-generic (BLOOD_CPU=generic + strip)', sizeMib: 2.89, note: 'Portable x86-64 build', isChvein: true },
+  { name: 'chvein-small-linux-x86_64 (release download)', sizeMib: 2.22, note: 'Portable size-optimized build', isChvein: true },
+  { name: 'chvein-native (--release --lto=full + strip)', sizeMib: 2.69, note: 'Local build optimized for the host CPU', isChvein: true },
+  { name: 'chvein-linux-x86_64 (release download)', sizeMib: 2.92, note: 'Portable x86-64 build', isChvein: true },
   { name: 'Rust 1.85 baseline (minimal shipper)', sizeMib: 0.68, note: 'NDJSON-only custom baseline', isChvein: false },
   { name: 'Go 1.27 baseline (minimal shipper)', sizeMib: 9.59, note: 'NDJSON-only custom baseline', isChvein: false },
   { name: 'Vector 0.64.0 (official release)', sizeMib: 161.7, note: 'Full multi-sink collector', isChvein: false },

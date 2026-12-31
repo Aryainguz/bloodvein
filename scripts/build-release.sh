@@ -15,8 +15,8 @@ echo "[2/3] Building chvein-generic (BLOOD_CPU=generic --release --lto=full)..."
 BLOOD_CPU=generic blood build chvein.main --release --lto=full -o "${OUT_DIR}/chvein-generic"
 strip -s "${OUT_DIR}/chvein-generic"
 
-echo "[3/3] Building chvein-small (--release --opt=s --lto=full)..."
-blood build chvein.main --release --opt=s --lto=full -o "${OUT_DIR}/chvein-small"
+echo "[3/3] Building chvein-small (BLOOD_CPU=generic --release --opt=s --lto=full)..."
+BLOOD_CPU=generic blood build chvein.main --release --opt=s --lto=full -o "${OUT_DIR}/chvein-small"
 strip -s "${OUT_DIR}/chvein-small"
 
 (

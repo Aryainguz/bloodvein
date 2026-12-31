@@ -14,7 +14,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 Run before opening a PR:
 
 ```bash
-# 1. Typecheck, 32 unit/fuzz tests, and lint (must be 0 findings)
+# 1. Typecheck, unit/fuzz tests, and lint (must be 0 findings)
 blood check && blood test && blood lint
 
 # 2. Build portable release binaries & verify binary size budget (+10% guard)
@@ -37,9 +37,9 @@ cd site && npm ci && npm run build
 
 | Workflow | Trigger | What it runs |
 |---|---|---|
-| `.github/workflows/ci.yml` | Push & PR to `main` | Pinned Blood `0.0.28` `check` / `test` / `lint`, `BLOOD_CPU=generic` release builds, +10% binary size budget guard, live ClickHouse `26.11` service-container smoke + 6/6 E2E suite, and `site/` TypeScript + Vite build |
+| `.github/workflows/ci.yml` | Push & PR to `main` | Pinned Blood `0.0.28` `check` / `test` / `lint`, `BLOOD_CPU=generic` release builds, +10% binary size budget guard, live ClickHouse `26.11` service-container smoke + 8/8 E2E suite, and `site/` TypeScript + Vite build |
 | `.github/workflows/pages.yml` | Push to `main` (`site/**`, `bench/RESULTS.md`, `bench/*.csv`) & manual dispatch | Builds `site/` and deploys to GitHub Pages via `actions/deploy-pages` |
-| `.github/workflows/release.yml` | Git tag `v*` | Runs full checks, builds `chvein-native-generic-x86_64-linux`, `chvein-small-x86_64-linux`, and `SHA256SUMS`, and creates a draft GitHub Release |
+| `.github/workflows/release.yml` | Git tag `v*` | Runs full checks, builds `chvein-linux-x86_64`, `chvein-small-linux-x86_64`, and `SHA256SUMS`, publishes a GitHub Release, and pushes the versioned image to GHCR |
 
 ### Updating the Binary Size Baseline
 

@@ -3,7 +3,7 @@
   <rect x="0.5" y="0.5" width="879" height="419" rx="12" fill="none" stroke="#30363d"/>
 
   <text x="28" y="38" fill="#f0f6fc" font-size="18" font-weight="700">chvein — Live ClickHouse Ingestion Benchmarks (1,000,000 logs, 3-run median)</text>
-  <text x="28" y="58" fill="#8b949e" font-size="12">Synthetic single-host runs on Linux x86_64 · 50k batch unless noted · chvein-native 2.65 MiB / chvein-small 1.97 MiB</text>
+  <text x="28" y="58" fill="#8b949e" font-size="12">Synthetic single-host runs on Linux x86_64 · 50k batch unless noted · chvein-native 2.69 MiB / portable chvein-small 2.22 MiB</text>
 
   <!-- Panel 1: NDJSON -> ClickHouse -->
   <text x="28" y="92" fill="#e6edf3" font-size="13" font-weight="600">1M NDJSON -> ClickHouse (compact schema, 567,405/1M rows kept after filter + redaction)</text>

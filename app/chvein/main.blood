@@ -638,9 +638,8 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
                         return 1
                     }
                 }
-                chvein.tail.run_serve_with_signals(move scfg, move sfilter, move sig_watcher)?
+                return if chvein.tail.run_serve_with_signals(move scfg, move sfilter, move sig_watcher)? { 0 } else { 1 }
             }
-            return 0
         }
 
         if !validate_all(cfg) {

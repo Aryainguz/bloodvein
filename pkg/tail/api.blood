@@ -1,0 +1,350 @@
+namespace chvein.tail
+
+// HTTP endpoints of `chvein serve`: POST /v1/logs, /healthz, /readyz and /metrics.
+
+// How long a refused client should wait; the queue drains in whole batches.
+const RETRY_AFTER_S: u64 = 5
+// Bodies from this size on are counted against the receive budget.
+const COUNTED_BODY_BYTES: u64 = 16384
+// Requests that expand beyond this are decoded one at a time, so a burst of them cannot multiply
+// the memory one needs.
+const LARGE_BODY_BYTES: u64 = 1048576
+
+pub struct HttpReply {
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+    // Seconds; 0 sends no Retry-After header.
+    pub retry_after: u64,
+}
+
+// What decoding needs, copied per shard so it never takes the state lock.
+pub struct IngestRules {
+    pub filter: chvein.pipe.CompiledFilter,
+    pub policy: chvein.model.RedactPolicy,
+    pub format: chvein.model.WireFormat,
+    pub schema: chvein.model.SchemaMode,
+    pub max_body_bytes: u64,
+}
+
+priv fn ingest_rules(cfg: chvein.model.ServeConfig) -> IngestRules {
+    IngestRules {
+        filter: chvein.pipe.compile_filter_or_default(cfg.filter),
+        policy: cfg.policy.clone(),
+        format: cfg.batch.format,
+        schema: cfg.batch.schema,
+        max_body_bytes: cfg.max_body_bytes,
+    }
+}
+
+priv fn json_reply(status: u16, body: str) -> HttpReply {
+    HttpReply { status: status, content_type: "application/json", body: body.clone(), retry_after: 0 }
+}
+
+// Not accepted, but worth sending again: OTLP clients retry 429 and 503.
+priv fn refuse_logs(mut st: ServiceState) -> HttpReply {
+    st.metrics.http_otlp_backpressure += 1
+    if st.draining {
+        return HttpReply { retry_after: RETRY_AFTER_S, ..json_reply(503, "{\"error\":\"shutting down, retry later\"}\n") }
+    }
+    HttpReply { retry_after: RETRY_AFTER_S, ..json_reply(429, "{\"error\":\"ingest queue full, retry later\"}\n") }
+}
+
+// Accept one POST /v1/logs. A 200 means the rows are queued, not yet in ClickHouse.
+priv fn accept_logs(
+    state: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    batches: std.sync.Sink<ServeBatch>,
+    decode_turn: std.sync.Shared<std.sync.Mutex<u64>>,
+    rules: IngestRules,
+    headers_raw: [u8],
+    body: [u8],
+) -> HttpReply {
+    // Checked before decoding too: while the queue is full, decoding is wasted work.
+    let full = std.sync.Shared.with_mutex(state, |mut st: ServiceState| -> Option<HttpReply> {
+        if is_backpressured(st) { .Some(refuse_logs(mut st)) } else { .None }
+    })
+    if full is .Some(reply) {
+        return reply
+    }
+    let decoded = if expanded_size(body) > LARGE_BODY_BYTES {
+        std.sync.Shared.with_mutex(decode_turn, |mut turns: u64| {
+            turns += 1
+            decode_and_encode_otlp_local(
+                headers_raw, body, rules.max_body_bytes, rules.filter, rules.policy, rules.format, rules.schema,
+            )
+        })
+    } else {
+        decode_and_encode_otlp_local(
+            headers_raw, body, rules.max_body_bytes, rules.filter, rules.policy, rules.format, rules.schema,
+        )
+    }
+    match decoded {
+        .Err((code, msg)) => {
+            std.sync.Shared.with_mutex(state, |mut st: ServiceState| {
+                if code == 413 { st.metrics.http_otlp_too_large += 1 } else { st.metrics.http_otlp_bad += 1 }
+            })
+            json_reply(code, msg)
+        },
+        .Ok(enc) => {
+            let (refused, ready) = std.sync.Shared.with_mutex(state, |mut st: ServiceState| -> (Option<HttpReply>, Option<ServeBatch>) {
+                if !has_room(st, enc.encoded.len()) {
+                    return (.Some(refuse_logs(mut st)), .None)
+                }
+                st.buf.push_bytes(enc.encoded.view_of())
+                st.pending_rows += enc.rows_out
+                st.stats.lines_read += enc.rows_in
+                st.stats.lines_parsed += enc.rows_in
+                st.stats.lines_matched += enc.rows_out
+                st.stats.lines_dropped += enc.rows_dropped
+                st.stats.bytes_in += enc.bytes_in
+                st.stats.bytes_out += enc.encoded.len()
+                st.metrics.rows_in += enc.rows_in
+                st.metrics.rows_out += enc.rows_out
+                st.metrics.rows_dropped += enc.rows_dropped
+                if rules.policy.redact_emails || rules.policy.redact_bearer_tokens || rules.policy.redact_api_keys {
+                    st.metrics.rows_redacted += enc.rows_out
+                }
+                st.metrics.http_otlp_ok += 1
+                (.None, pop_ready_batch(mut st, false))
+            })
+            if refused is .Some(reply) {
+                return reply
+            }
+            if move ready is .Some(b) {
+                hand_over(state, batches, move b)
+            }
+            if enc.is_protobuf {
+                return HttpReply { status: 200, content_type: "application/x-protobuf", body: "", retry_after: 0 }
+            }
+            json_reply(200, "{}\n")
+        },
+    }
+}
+
+// Queue a popped batch for the flushers. FLUSH_CHANNEL_CAP keeps the channel from filling up; if
+// it ever refused one, the rows must still show up as lost.
+priv fn hand_over(
+    state: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    batches: std.sync.Sink<ServeBatch>,
+    move batch: ServeBatch,
+) {
+    let rows = batch.row_count
+    let bytes = batch.raw.len()
+    if batches.try_send(move batch) is .Err(_) {
+        std.sync.Shared.with_mutex(state, |mut st: ServiceState| {
+            release_batch(mut st, rows, bytes)
+            st.checkpoint_halted = true
+            st.metrics.batches_failed += 1
+            st.metrics.rows_failed += rows
+            st.metrics.rows_lost += rows
+        })
+    }
+}
+
+// Decompressed size: gzip ends with it. Only a hint, the decoder enforces the limit.
+priv fn expanded_size(body: [u8]) -> u64 {
+    if body.len() < 18 || !is_gzip_magic(body) {
+        return body.len()
+    }
+    std.num.max(body.len(), std.bytes.load_u32_le(body, body.len() - 4).to_u64())
+}
+
+// GET endpoints, answered under the state lock.
+priv fn answer_get(mut st: ServiceState, path: str) -> HttpReply {
+    st.metrics.http_other += 1
+    match path {
+        "/healthz" => json_reply(200, "{\"status\":\"ok\"}\n"),
+        "/readyz" => readiness(st),
+        "/metrics" => HttpReply {
+            status: 200,
+            content_type: "text/plain; version=0.0.4; charset=utf-8",
+            body: render_metrics(mut st),
+            retry_after: 0,
+        },
+        _ => json_reply(404, "{\"error\":\"not found\"}\n"),
+    }
+}
+
+// Not ready means no traffic, so it is reserved for when taking traffic is pointless: shutting
+// down, or a full queue that nothing has left for STALLED_NS. A ClickHouse outage alone stays
+// ready: every replica shares that ClickHouse, the queue still has room, and pulling all of them
+// would turn 429 with Retry-After into refused connections. A full queue that still drains is
+// ordinary backpressure; reporting it here would flap the pod in and out of its Service.
+priv fn readiness(st: ServiceState) -> HttpReply {
+    if st.draining {
+        return json_reply(503, "{\"status\":\"draining\"}\n")
+    }
+    let stalled = st.last_success_ns == 0 || st.now_ns > st.last_success_ns + STALLED_NS
+    if queue_full(st) && stalled {
+        return json_reply(503, "{\"status\":\"not_ready\",\"reason\":\"queue full and ClickHouse accepts nothing\"}\n")
+    }
+    if st.failures > 0 {
+        return json_reply(200, "{\"status\":\"degraded\",\"reason\":\"inserts are failing, logs are queued\"}\n")
+    }
+    json_reply(200, "{\"status\":\"ready\"}\n")
+}
+
+priv fn render_metrics(mut st: ServiceState) -> str {
+    st.metrics.queue_depth = queue_rows(st)
+    st.metrics.queue_bytes = queue_bytes(st)
+    st.metrics.checkpoint_halted = st.checkpoint_halted
+    st.metrics.render_prometheus()
+}
+
+// Answers one complete request; every request to `serve` goes through here.
+priv fn answer_request(
+    state: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    batches: std.sync.Sink<ServeBatch>,
+    decode_turn: std.sync.Shared<std.sync.Mutex<u64>>,
+    rules: IngestRules,
+    method: http.Method,
+    path: str,
+    headers_raw: [u8],
+    body: [u8],
+) -> HttpReply {
+    if method == http.Method.Post && path == "/v1/logs" {
+        return accept_logs(state, batches, decode_turn, rules, headers_raw, body)
+    }
+    std.sync.Shared.with_mutex(state, |mut st: ServiceState| -> HttpReply {
+        answer_get(mut st, if method == http.Method.Get { path } else { "" })
+    })
+}
+
+priv fn write_reply(reply: HttpReply, date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+    if reply.retry_after == 0 {
+        http.write_bytes_response(mut tx, reply.status, reply.content_type, reply.body, date, close)
+        return
+    }
+    let r = http.begin_response(mut tx, reply.status, date)
+    let _ = http.push_header(mut tx, r, "Content-Type", reply.content_type)
+    let _ = http.push_header(mut tx, r, "Retry-After", "${reply.retry_after}")
+    if close {
+        let _ = http.push_header(mut tx, r, "Connection", "close")
+    }
+    let _ = http.push_header(mut tx, r, "Content-Length", "${reply.body.len()}")
+    http.finish_headers(mut tx, move r)
+    tx.push_str(reply.body)
+}
+
+@derive(Copy)
+priv struct Receiving {
+    pub bytes: u64,
+    pub until_ns: u64,
+}
+
+// One shard's view of the service. http calls it from that shard's thread only.
+priv linear struct ShardHandler {
+    pub state: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    pub batches: std.sync.Sink<ServeBatch>,
+    pub decode_turn: std.sync.Shared<std.sync.Mutex<u64>>,
+    // Bytes of bodies being received, over all shards.
+    pub receiving: std.sync.Shared<std.sync.Mutex<u64>>,
+    // This shard's part of it. http does not report aborted requests, so entries expire.
+    pub bodies: Vec<Receiving>,
+    pub rules: IngestRules,
+}
+
+priv fn body_charge(head: http.RequestHead) -> u64 {
+    if head.chunked { LARGE_BODY_BYTES } else { head.content_length }
+}
+
+priv fn ShardHandler.free_receiving(mut h: ShardHandler, bytes: u64) {
+    std.sync.Shared.with_mutex(h.receiving, |mut total: u64| { total -= bytes })
+}
+
+// Refuse a body before reading it when it is too large, or when it would only be refused or pile
+// up in memory after it arrived.
+priv fn ShardHandler.refuse_body(mut h: ShardHandler, head: http.RequestHead) -> Option<HttpReply> {
+    if !head.chunked && head.content_length > h.rules.max_body_bytes {
+        std.sync.Shared.with_mutex(h.state, |mut st: ServiceState| { st.metrics.http_otlp_too_large += 1 })
+        return .Some(json_reply(413, "{\"error\":\"payload too large\"}\n"))
+    }
+    let bytes = body_charge(head)
+    if bytes < COUNTED_BODY_BYTES {
+        return .None
+    }
+    let (now, full) = std.sync.Shared.with_mutex(h.state, |mut st: ServiceState| -> (u64, Option<HttpReply>) {
+        (st.now_ns, if is_backpressured(st) { .Some(refuse_logs(mut st)) } else { .None })
+    })
+    if full is .Some(reply) {
+        return .Some(reply)
+    }
+    let expired: u64 = 0
+    let live: Vec<Receiving> = []
+    for b in h.bodies {
+        if b.until_ns <= now { expired += b.bytes } else { live.push(b) }
+    }
+    h.bodies = live
+    let budget = receive_budget(h.rules.max_body_bytes)
+    let fits = std.sync.Shared.with_mutex(h.receiving, |mut total: u64| -> bool {
+        total -= expired
+        if total > 0 && total + bytes > budget {
+            return false
+        }
+        total += bytes
+        true
+    })
+    if !fits {
+        return .Some(std.sync.Shared.with_mutex(h.state, |mut st: ServiceState| { refuse_logs(mut st) }))
+    }
+    h.bodies.push(Receiving { bytes: bytes, until_ns: now + REQUEST_ARRIVAL_MS * 1000000 })
+    .None
+}
+
+priv fn receive_budget(max_body_bytes: u64) -> u64 {
+    std.num.max(max_body_bytes * 2, 33554432)
+}
+
+// The body has arrived: it is about to be decoded and counted by the queue instead.
+priv fn ShardHandler.body_received(mut h: ShardHandler, head: http.RequestHead) {
+    let bytes = body_charge(head)
+    let i: u64 = 0
+    while i < h.bodies.len() {
+        if h.bodies[i].bytes == bytes {
+            h.bodies[i] = h.bodies[h.bodies.len() - 1]
+            h.bodies.truncate(h.bodies.len() - 1)
+            h.free_receiving(bytes)
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn close_handler(move h: ShardHandler) {
+    let left: u64 = 0
+    for b in h.bodies { left += b.bytes }
+    h.free_receiving(left)
+    let ShardHandler { state, batches, decode_turn, receiving, bodies: _, rules: _ } = move h
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Sink.release(move batches)
+    std.sync.Shared.release_mutex(move decode_turn)
+    std.sync.Shared.release_mutex(move receiving)
+}
+
+// Request offsets count from the start of `rx`; anything outside it reads as empty.
+priv fn wire_slice(rx: [u8], off: u64, len: u64) -> [u8] {
+    if off + len <= rx.len() { rx[off..off + len] } else { rx[0..0] }
+}
+
+impl http.Handler for ShardHandler {
+    fn check_head(mut h: Self, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if h.refuse_body(head) is .Some(reply) {
+            write_reply(reply, date, true, mut tx)
+            return false
+        }
+        true
+    }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        h.body_received(req.head)
+        let path = std.text.from_utf8_slice(wire_slice(rx, req.head.target.off.to_u64(), req.head.path_len.to_u64())) catch {
+            std.Malformed { .. } => "/"
+        }
+        let reply = answer_request(
+            h.state, h.batches, h.decode_turn, h.rules, req.head.method, path,
+            wire_slice(rx, req.head.headers.off.to_u64(), req.head.headers.len.to_u64()),
+            wire_slice(rx, req.body.off.to_u64(), req.body.len.to_u64()),
+        )
+        write_reply(reply, date, close, mut tx)
+    }
+}

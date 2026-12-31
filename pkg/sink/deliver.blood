@@ -57,6 +57,11 @@ priv fn send_rows(
     .None
 }
 
+// The outcome of not sending a batch at all.
+pub fn unsent(rows: u64, why: str) -> Delivery {
+    Delivery { complete: false, delivered_rows: 0, refused_rows: 0, unsent_rows: rows, leftover: .None, error: why.clone() }
+}
+
 pub fn deliver_batch(
     batch: chvein.model.EncodedBatch,
     next: SendFailure -> NextStep,
@@ -67,7 +72,7 @@ pub fn deliver_batch(
     }
     let .Some((step, error)) = send_rows(batch, false, next) else { return whole }
     if step == NextStep.GiveUp {
-        return Delivery { complete: false, delivered_rows: 0, unsent_rows: batch.row_count, error: error, ..whole }
+        return unsent(batch.row_count, error)
     }
     let raw = decompress_payload(batch)
     let parsed: Option<Vec<RowSpan>> = if raw is .Some(r) { split_rows(r.view_of(), batch.format, batch.schema) } else { .None }

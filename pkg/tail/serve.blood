@@ -1,423 +1,17 @@
 namespace chvein.tail
 
-const FLUSH_CHANNEL_CAP: u64 = 32
+// Whole-request arrival limit, which is also how long an idle connection is kept.
+const REQUEST_ARRIVAL_MS: u64 = 60000
+// A request that stops arriving, or a client that stops reading its answer, is cut off sooner.
+const STALLED_PEER_MS: u64 = 10000
+// How long open requests may take to finish once a shutdown begins.
+const HTTP_DRAIN_MS: u64 = 500
 
-// Structured JSON self-logging to stderr (never pollutes stdout).
-pub fn log_event(level: str, msg: str, detail: str) needs { std.sys.Clock, std.sys.Stdio } {
-    let ts_ms = std.sys.Clock.now() / 1000000
-    let line = "{\"ts_ms\":$ts_ms,\"level\":\"$level\",\"msg\":\"$msg\",\"detail\":\"$detail\"}"
-    std.sys.Stdio.eprintln(line)
-}
-
-pub struct TailCursor {
-    pub path: str,
-    pub offset: u64,
-    pub inode: u64,
-    pub dev: u64,
-}
-
-pub struct ServeBatch {
-    pub raw: Vec<u8>,
-    pub row_count: u64,
-    pub seq: u64,
-    pub cursors: Vec<TailCursor>,
-}
-
-priv struct CompletedBatch {
-    pub seq: u64,
-    pub cursors: Vec<TailCursor>,
-}
-
-// Shared mutable service state.
-pub struct ServiceState {
-    pub cfg: chvein.model.ServeConfig,
-    pub filter: chvein.pipe.CompiledFilter,
-    pub buf: std.bytes.Bytes,
-    pub pending_rows: u64,
-    pub in_flight_rows: u64,
-    pub in_flight_batches: u64,
-    pub batch_seq: u64,
-    pub next_commit_seq: u64,
-    pub completed_batches: Vec<CompletedBatch>,
-    pub checkpoint_halted: bool,
-    pub stats: chvein.model.PipeStats,
-    pub metrics: MetricsRegistry,
-    pub cursors: Vec<TailCursor>,
-    pub draining: bool,
-}
-
-pub fn ServiceState.new(
-    move cfg: chvein.model.ServeConfig,
-    move filter: chvein.pipe.CompiledFilter,
-) -> ServiceState needs { std.sys.Fs } fails { std.sys.IoError } {
-    let cursors: Vec<TailCursor> = []
-    for p in cfg.tail_files {
-        let pos = load_position(cfg.checkpoint_path, p)?
-        cursors.push(TailCursor { path: p.clone(), offset: pos.offset, inode: pos.inode, dev: pos.dev })
-    }
-    let cap = if cfg.batch.max_bytes > 0 { cfg.batch.max_bytes } else { 4194304 }
-    ServiceState {
-        cfg: cfg,
-        filter: filter,
-        buf: std.bytes.Bytes.with_capacity(cap),
-        pending_rows: 0,
-        in_flight_rows: 0,
-        in_flight_batches: 0,
-        batch_seq: 0,
-        next_commit_seq: 1,
-        completed_batches: [],
-        checkpoint_halted: false,
-        stats: chvein.model.empty_stats(),
-        metrics: MetricsRegistry.new(),
-        cursors: cursors,
-        draining: false,
-    }
-}
-
-priv fn is_backpressured(st: ServiceState, max_queue_rows: u64) -> bool {
-    st.draining || (st.pending_rows + st.in_flight_rows) >= max_queue_rows || st.in_flight_batches >= FLUSH_CHANNEL_CAP
-}
-
-// Pop a ready ServeBatch from ServiceState if batch thresholds are met (or force=true).
-priv fn pop_ready_batch(mut st: ServiceState, force: bool) -> Option<ServeBatch> {
-    if st.pending_rows == 0 {
-        return Option.None
-    }
-    let rows_hit = st.cfg.batch.max_rows > 0 && st.pending_rows >= st.cfg.batch.max_rows
-    let bytes_hit = st.cfg.batch.max_bytes > 0 && st.buf.len() >= st.cfg.batch.max_bytes
-    if !force && !rows_hit && !bytes_hit {
-        return Option.None
-    }
-    if !force && st.in_flight_batches >= FLUSH_CHANNEL_CAP {
-        return Option.None
-    }
-    let raw = st.buf.view_of().to_vec()
-    let rows = st.pending_rows
-    st.batch_seq += 1
-    let seq = st.batch_seq
-    st.buf.clear()
-    st.pending_rows = 0
-    st.in_flight_rows += rows
-    st.in_flight_batches += 1
-    st.metrics.queue_depth = st.pending_rows + st.in_flight_rows
-    let cur_snap: Vec<TailCursor> = []
-    for c in st.cursors {
-        cur_snap.push(TailCursor { path: c.path.clone(), offset: c.offset, inode: c.inode, dev: c.dev })
-    }
-    Option.Some { value: ServeBatch { raw: raw, row_count: rows, seq: seq, cursors: cur_snap } }
-}
-
-// Advance contiguous completed batch sequences and return the highest committed cursor snapshot.
-priv fn record_completed_batch(mut st: ServiceState, seq: u64, cursors: Vec<TailCursor>) -> Option<Vec<TailCursor>> {
-    if st.checkpoint_halted {
-        return .None
-    }
-    let snap: Vec<TailCursor> = []
-    for c in cursors {
-        snap.push(TailCursor { path: c.path.clone(), offset: c.offset, inode: c.inode, dev: c.dev })
-    }
-    st.completed_batches.push(CompletedBatch { seq: seq, cursors: snap })
-    let advanced: Option<Vec<TailCursor>> = .None
-    let progressed = true
-    while progressed {
-        progressed = false
-        let remaining: Vec<CompletedBatch> = []
-        for cb in st.completed_batches {
-            if cb.seq == st.next_commit_seq {
-                let copy_c: Vec<TailCursor> = []
-                for c in cb.cursors {
-                    copy_c.push(TailCursor { path: c.path.clone(), offset: c.offset, inode: c.inode, dev: c.dev })
-                }
-                advanced = .Some(copy_c)
-                st.next_commit_seq += 1
-                progressed = true
-            } else {
-                let copy_c: Vec<TailCursor> = []
-                for c in cb.cursors {
-                    copy_c.push(TailCursor { path: c.path.clone(), offset: c.offset, inode: c.inode, dev: c.dev })
-                }
-                remaining.push(CompletedBatch { seq: cb.seq, cursors: copy_c })
-            }
-        }
-        st.completed_batches = remaining
-    }
-    advanced
-}
-
-// Core HTTP request dispatcher (used by unit tests directly without sockets).
-pub fn dispatch_service_request(
-    mut st: ServiceState,
-    method: http.Method,
-    path: str,
-    headers_raw: [u8],
-    body: [u8],
-) -> (u16, str, Vec<u8>) {
-    if method == http.Method.Get && path == "/healthz" {
-        st.metrics.http_other += 1
-        return (200, "application/json", std.bytes.of_str("{\"status\":\"ok\"}\n"))
-    }
-    if method == http.Method.Get && path == "/readyz" {
-        st.metrics.http_other += 1
-        if is_backpressured(st, st.cfg.max_queue_rows) {
-            return (503, "application/json", std.bytes.of_str("{\"status\":\"not_ready\"}\n"))
-        }
-        return (200, "application/json", std.bytes.of_str("{\"status\":\"ready\"}\n"))
-    }
-    if method == http.Method.Get && path == "/metrics" {
-        st.metrics.http_other += 1
-        st.metrics.queue_depth = st.pending_rows + st.in_flight_rows
-        let text = st.metrics.render_prometheus()
-        return (200, "text/plain; version=0.0.4; charset=utf-8", std.bytes.of_str(text))
-    }
-    if method == http.Method.Post && path == "/v1/logs" {
-        if is_backpressured(st, st.cfg.max_queue_rows) {
-            st.metrics.http_otlp_backpressure += 1
-            return (429, "application/json", std.bytes.of_str("{\"error\":\"ingest queue full, retry later\"}\n"))
-        }
-        let res = decode_and_encode_otlp_local(
-            headers_raw, body, st.cfg.max_body_bytes,
-            st.filter, st.cfg.policy, st.cfg.batch.format, st.cfg.batch.schema,
-        )
-        match res {
-            .Ok(enc) => {
-                st.buf.push_bytes(enc.encoded.view_of())
-                st.pending_rows += enc.rows_out
-                st.stats.lines_read += enc.rows_in
-                st.stats.lines_parsed += enc.rows_in
-                st.stats.lines_matched += enc.rows_out
-                st.stats.lines_dropped += enc.rows_dropped
-                st.stats.bytes_in += enc.bytes_in
-                st.stats.bytes_out += enc.encoded.len()
-                st.metrics.rows_in += enc.rows_in
-                st.metrics.rows_out += enc.rows_out
-                st.metrics.rows_dropped += enc.rows_dropped
-                if st.cfg.policy.redact_emails || st.cfg.policy.redact_bearer_tokens || st.cfg.policy.redact_api_keys {
-                    st.metrics.rows_redacted += enc.rows_out
-                }
-                st.metrics.queue_depth = st.pending_rows + st.in_flight_rows
-                st.metrics.http_otlp_ok += 1
-                if enc.is_protobuf {
-                    let empty_proto: Vec<u8> = []
-                    return (200, "application/x-protobuf", empty_proto)
-                }
-                return (200, "application/json", std.bytes.of_str("{}\n"))
-            },
-            .Err((code, msg)) => {
-                if code == 413 { st.metrics.http_otlp_too_large += 1 } else { st.metrics.http_otlp_bad += 1 }
-                return (code, "application/json", std.bytes.of_str(msg))
-            },
-        }
-    }
-    st.metrics.http_other += 1
-    (404, "application/json", std.bytes.of_str("{\"error\":\"not found\"}\n"))
-}
-
-// Send one ServeBatch (compress + ClickHouse HTTP POST with retries/DLQ + metrics + ordered checkpoint).
-priv fn send_serve_batch(
-    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
-    batch: ServeBatch,
-    bcfg: chvein.model.BatchConfig,
-    rcfg: chvein.model.RetryConfig,
-    ckpt_path: str,
-) -> bool needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let t0 = std.sys.Clock.now()
-    let compressed = chvein.sink.compress_payload(batch.raw.view_of(), bcfg.compression, bcfg.gzip_level)
-    let comp_len = compressed.len()
-    let enc = chvein.model.EncodedBatch {
-        row_count: batch.row_count,
-        payload: compressed,
-        format: bcfg.format,
-        compression: bcfg.compression,
-        schema: bcfg.schema,
-    }
-    let delta_stats = chvein.model.empty_stats()
-    let outcome = chvein.sink.send_batch_with_retry(enc, rcfg, batch.seq, mut delta_stats)?
-    let elapsed_us = (std.sys.Clock.now() - t0) / 1000
-
-    let to_checkpoint: Option<Vec<TailCursor>> = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| -> Option<Vec<TailCursor>> {
-        st.in_flight_rows = if st.in_flight_rows >= batch.row_count { st.in_flight_rows - batch.row_count } else { 0 }
-        st.in_flight_batches = if st.in_flight_batches > 0 { st.in_flight_batches - 1 } else { 0 }
-        st.stats.bytes_compressed += comp_len
-        st.stats.batches_sent += delta_stats.batches_sent
-        st.stats.batches_retried += delta_stats.batches_retried
-        st.stats.batches_dlq += delta_stats.batches_dlq
-        st.stats.batches_dropped += delta_stats.batches_dropped
-        st.metrics.batches_flushed += delta_stats.batches_sent
-        st.metrics.retries += delta_stats.batches_retried
-        st.metrics.dlq_batches += delta_stats.batches_dlq
-        st.metrics.queue_depth = st.pending_rows + st.in_flight_rows
-        st.metrics.observe_flush_us(elapsed_us)
-
-        if outcome == chvein.sink.SendOutcome.Failed {
-            st.checkpoint_halted = true
-            return .None
-        }
-        record_completed_batch(mut st, batch.seq, batch.cursors)
-    })
-
-    if to_checkpoint is .Some(cs) && ckpt_path.len() > 0 {
-        for c in cs {
-            save_position(ckpt_path, c.path, c.offset, c.inode, c.dev)?
-        }
-    }
-    match outcome {
-        chvein.sink.SendOutcome.Delivered => true,
-        chvein.sink.SendOutcome.SpilledToDlq => {
-            log_event("warn", "batch_spilled_to_dlq", "batch_seq=${batch.seq} rows=${batch.row_count}")
-            false
-        },
-        chvein.sink.SendOutcome.Failed => {
-            log_event("error", "batch_delivery_failed", "batch_seq=${batch.seq} rows=${batch.row_count} dlq=none")
-            false
-        },
-    }
-}
-
-// Synchronous flush helper (used by unit tests & interval flusher).
-pub fn flush_shared_state(
-    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
-    force: bool,
-    last_flush_ns: u64,
-) -> (bool, u64) needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let now = std.sys.Clock.now()
-    let extracted: Option<(ServeBatch, chvein.model.BatchConfig, chvein.model.RetryConfig, str)> =
-        std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
-            let elapsed_ns = if now >= last_flush_ns { now - last_flush_ns } else { 0 }
-            let interval_hit = st.cfg.batch.flush_interval_ms > 0 && elapsed_ns >= st.cfg.batch.flush_interval_ms * 1000000
-            let popped = pop_ready_batch(mut st, force || interval_hit)
-            match popped {
-                .Some(b) => Option.Some { value: (b, st.cfg.batch, st.cfg.retry.clone(), st.cfg.checkpoint_path.clone()) },
-                .None => Option.None,
-            }
-        })
-    if extracted is .Some(item) {
-        let (batch, bcfg, rcfg, ckpt_path) = item
-        let ok = send_serve_batch(shared, batch, bcfg, rcfg, ckpt_path)?
-        return (ok, std.sys.Clock.now())
-    }
-    (true, last_flush_ns)
-}
-
-priv linear struct ShardedChveinHandler {
-    pub state: std.sync.Shared<std.sync.Mutex<ServiceState>>,
-    pub batch_tx: std.sync.Sink<ServeBatch>,
-    pub filter: chvein.pipe.CompiledFilter,
-    pub policy: chvein.model.RedactPolicy,
-    pub format: chvein.model.WireFormat,
-    pub schema: chvein.model.SchemaMode,
-    pub max_body_bytes: u64,
-    pub max_queue_rows: u64,
-}
-
-impl http.Handler for ShardedChveinHandler {
-    fn check_head(mut h: Self, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
-        if head.content_length > h.max_body_bytes {
-            let msg = std.bytes.of_str("{\"error\":\"payload too large\"}\n")
-            http.write_bytes_response(mut tx, 413, "application/json", msg.view_of(), date, true)
-            return false
-        }
-        true
-    }
-
-    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        let p_off = req.head.target.off.to_u64()
-        let p_end = p_off + req.head.path_len.to_u64()
-        let path_slice = if p_end <= rx.len() { rx[p_off..p_end] } else { rx[0..0] }
-        let path_str = std.text.from_utf8_slice(path_slice) catch { std.Malformed { .. } => "/" }
-        let h_off = req.head.headers.off.to_u64()
-        let h_end = h_off + req.head.headers.len.to_u64()
-        let hdr_slice = if h_end <= rx.len() { rx[h_off..h_end] } else { rx[0..0] }
-        let b_off = req.body.off.to_u64()
-        let b_end = b_off + req.body.len.to_u64()
-        let body_slice = if b_end <= rx.len() { rx[b_off..b_end] } else { rx[0..0] }
-
-        if req.head.method == http.Method.Post && path_str == "/v1/logs" {
-            let local = decode_and_encode_otlp_local(
-                hdr_slice, body_slice, h.max_body_bytes,
-                h.filter, h.policy, h.format, h.schema,
-            )
-            match local {
-                .Ok(enc) => {
-                    let is_pb = enc.is_protobuf
-                    let (backpressured, ready_batch) = std.sync.Shared.with_mutex(h.state, |mut st: ServiceState| -> (bool, Option<ServeBatch>) {
-                        if is_backpressured(st, h.max_queue_rows) {
-                            st.metrics.http_otlp_backpressure += 1
-                            return (true, Option.None)
-                        }
-                        st.buf.push_bytes(enc.encoded.view_of())
-                        st.pending_rows += enc.rows_out
-                        st.stats.lines_read += enc.rows_in
-                        st.stats.lines_parsed += enc.rows_in
-                        st.stats.lines_matched += enc.rows_out
-                        st.stats.lines_dropped += enc.rows_dropped
-                        st.stats.bytes_in += enc.bytes_in
-                        st.stats.bytes_out += enc.encoded.len()
-                        st.metrics.rows_in += enc.rows_in
-                        st.metrics.rows_out += enc.rows_out
-                        st.metrics.rows_dropped += enc.rows_dropped
-                        if h.policy.redact_emails || h.policy.redact_bearer_tokens || h.policy.redact_api_keys {
-                            st.metrics.rows_redacted += enc.rows_out
-                        }
-                        st.metrics.queue_depth = st.pending_rows + st.in_flight_rows
-                        st.metrics.http_otlp_ok += 1
-                        (false, pop_ready_batch(mut st, false))
-                    })
-                    if backpressured {
-                        let msg = std.bytes.of_str("{\"error\":\"ingest queue full, retry later\"}\n")
-                        http.write_bytes_response(mut tx, 429, "application/json", msg.view_of(), date, close)
-                        return
-                    }
-                    if ready_batch is .Some(b) {
-                        let _ = h.batch_tx.try_send(move b)
-                    }
-                    if is_pb {
-                        let empty_proto: Vec<u8> = []
-                        http.write_bytes_response(mut tx, 200, "application/x-protobuf", empty_proto.view_of(), date, close)
-                    } else {
-                        let ok_json = std.bytes.of_str("{}\n")
-                        http.write_bytes_response(mut tx, 200, "application/json", ok_json.view_of(), date, close)
-                    }
-                    return
-                },
-                .Err((code, msg)) => {
-                    std.sync.Shared.with_mutex(h.state, |mut st: ServiceState| {
-                        if code == 413 { st.metrics.http_otlp_too_large += 1 } else { st.metrics.http_otlp_bad += 1 }
-                    })
-                    let body_b = std.bytes.of_str(msg)
-                    http.write_bytes_response(mut tx, code, "application/json", body_b.view_of(), date, close)
-                    return
-                },
-            }
-        }
-
-        let (status, ctype, resp_body) = std.sync.Shared.with_mutex(h.state, |mut st: ServiceState| -> (u16, str, Vec<u8>) {
-            dispatch_service_request(mut st, req.head.method, path_str, hdr_slice, body_slice)
-        })
-        http.write_bytes_response(mut tx, status, ctype, resp_body.view_of(), date, close)
-    }
-}
-
-priv fn flusher_worker_loop(
-    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
-    batch_ch: std.sync.Channel<ServeBatch>,
-    bcfg: chvein.model.BatchConfig,
-    rcfg: chvein.model.RetryConfig,
-    ckpt_path: str,
-) needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    while true {
-        let batch = std.sync.Channel.recv(batch_ch) catch {
-            std.sync.ChannelClosed { .. } => break
-        }
-        let _ = send_serve_batch(shared, batch, bcfg, rcfg, ckpt_path) catch {
-            std.sys.IoError { .. } => false
-        }
-    }
-}
-
+// Returns false when acknowledged rows were lost while shutting down, or HTTP serving failed.
 pub fn run_serve(
     move cfg: chvein.model.ServeConfig,
     move filter: chvein.pipe.CompiledFilter,
-) needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> bool needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let sw = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     run_serve_with_signals(move cfg, move filter, move sw)?
 }
@@ -426,7 +20,7 @@ pub fn run_serve_with_signals(
     move cfg: chvein.model.ServeConfig,
     move filter: chvein.pipe.CompiledFilter,
     move sig_watcher: std.sys.SignalWatcher,
-) needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> bool needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let sig_ch = std.sync.Channel.new<std.sys.SignalWatcher>(1)
     defer std.sync.Channel.close_drain(move sig_ch, |move w: std.sys.SignalWatcher| { std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => log_event("warn", "signal_close_error", "failed to close signal watcher") } })
     match std.sync.Channel.send(sig_ch, move sig_watcher) {
@@ -434,156 +28,260 @@ pub fn run_serve_with_signals(
         .Err(std.sync.SendError.Full { item: w }) => { std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => log_event("warn", "signal_close_error", "channel full") } },
         .Err(std.sync.SendError.Closed { item: w }) => { std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => log_event("warn", "signal_close_error", "channel closed") } },
     }
+    if !paths_usable(cfg) {
+        return false
+    }
     let addr = parse_ipv4_addr(cfg.host)
     let port = cfg.port
-    let max_body = cfg.max_body_bytes
-    let max_queue = cfg.max_queue_rows
-    let bcfg = cfg.batch
-    let rcfg = cfg.retry.clone()
-    let ckpt_path = cfg.checkpoint_path.clone()
-    let fcfg_copy = cfg.filter.clone()
-    let policy_copy = cfg.policy.clone()
+    let flush = flush_rules(cfg)
+    let http_cfg = http.Config {
+        max_body: cfg.max_body_bytes,
+        idle_ms: REQUEST_ARRIVAL_MS,
+        read_progress_ms: STALLED_PEER_MS,
+        write_ms: STALLED_PEER_MS,
+    }
+    let drain_ns = cfg.drain_timeout_ms * 1000000
+    // Set aside the end of the drain for writing what is left to the DLQ.
+    let spill_after_ns = drain_ns - std.num.min(drain_ns / 5, 2000000000)
     let auto_w = std.tasks.Tasks.width()
     let num_shards: u64 = if cfg.workers > 0 {
         if cfg.workers > 8 { 8 } else { cfg.workers }
     } else {
         if auto_w > 8 { 8 } else if auto_w == 0 { 4 } else { auto_w }
     }
+    let conns_per_shard = (cfg.max_connections + num_shards - 1) / num_shards
 
-    let shards = http.listen_shards(addr, port, num_shards)?
+    let shards = http.listen_shards(addr, port, num_shards) catch {
+        e => {
+            log_event("error", "listen_failed", "listen=${cfg.host}:$port error=$e")
+            return false
+        }
+    }
     defer shards.close()
 
     log_event("info", "chvein_serve_started", "listen=${cfg.host}:$port shards=$num_shards table=${cfg.ch.database}.${cfg.ch.table} schema=${chvein.model.schema_mode_name(cfg.batch.schema)}")
 
+    let checkpointed = cfg.checkpoint_path.len() > 0 && cfg.tail_files.len() > 0
+    let http_side = cfg.clone()
     let state = ServiceState.new(move cfg, move filter)?
+    state.now_ns = std.sys.Clock.now()
     let shared = std.sync.Shared.new_mutex(move state)
     defer std.sync.Shared.release_mutex(move shared)
+    let checkpoint = std.sync.Shared.new_mutex(CheckpointWriter.new())
+    defer std.sync.Shared.release_mutex(move checkpoint)
+    let decode_turn = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move decode_turn)
+    let receiving = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move receiving)
 
-    let batch_ch = std.sync.Channel.new<ServeBatch>(FLUSH_CHANNEL_CAP)
+    let batch_ch = std.sync.Channel.new<ServeBatch>(FLUSH_CHANNEL_CAP + 1)
     defer std.sync.Channel.release(move batch_ch)
+    // The channel closes with its last Sink; this one keeps it open past the HTTP shards.
+    let batches = std.sync.Channel.sink(batch_ch)
+    defer std.sync.Sink.release(move batches)
 
-    let stop_atom = std.sync.Atomic.new<bool>(false)
+    let stop = std.sync.Atomic.new<bool>(false)
+    let http_failed = std.sync.Atomic.new<bool>(false)
+    let spill_at = std.sync.Atomic.new<u64>(0)
+    let lost_before: u64 = 0
 
     scope {
-        let flusher1 = fork {
-            let st1 = shared.share()
-            flusher_worker_loop(st1, batch_ch, bcfg, rcfg, ckpt_path)
-            std.sync.Shared.release_mutex(move st1)
-        }
-        let flusher2 = fork {
-            let st2 = shared.share()
-            flusher_worker_loop(st2, batch_ch, bcfg, rcfg, ckpt_path)
-            std.sync.Shared.release_mutex(move st2)
-        }
-        let flusher3 = fork {
-            let st3 = shared.share()
-            flusher_worker_loop(st3, batch_ch, bcfg, rcfg, ckpt_path)
-            std.sync.Shared.release_mutex(move st3)
-        }
-        let flusher4 = fork {
-            let st4 = shared.share()
-            flusher_worker_loop(st4, batch_ch, bcfg, rcfg, ckpt_path)
-            std.sync.Shared.release_mutex(move st4)
-        }
+        let flush_token = std.tasks.scope_token()
+        let f1 = fork { flusher_loop(shared, checkpoint, flush, spill_at, batch_ch) }
+        let f2 = fork { flusher_loop(shared, checkpoint, flush, spill_at, batch_ch) }
+        let f3 = fork { flusher_loop(shared, checkpoint, flush, spill_at, batch_ch) }
+        let f4 = fork { flusher_loop(shared, checkpoint, flush, spill_at, batch_ch) }
 
-        let ctrl_task = fork {
-            let st_c = shared.share()
-            let maybe_sw: Option<std.sys.SignalWatcher> = match try { std.sync.Channel.recv(sig_ch)? } {
-                .Ok(w) => .Some(w),
-                .Err(_) => .None,
-            }
-            let last_flush = std.sys.Clock.now()
-            while !stop_atom.load(std.sync.Ordering.Acquire) {
-                let sig: Option<std.sys.Signal> = if maybe_sw is .Some(sw) {
-                    std.sys.Signals.try_recv(sw) catch {
-                        std.sys.IoError { .. } => .None
+        scope {
+            let ctrl = fork {
+                let maybe_sw: Option<std.sys.SignalWatcher> = match try { std.sync.Channel.recv(sig_ch)? } {
+                    .Ok(w) => .Some(w),
+                    .Err(_) => .None,
+                }
+                let last_flush = std.sys.Clock.now()
+                while !stop.load(std.sync.Ordering.Acquire) {
+                    let sig: Option<std.sys.Signal> = if maybe_sw is .Some(sw) {
+                        std.sys.Signals.try_recv(sw) catch {
+                            std.sys.IoError { .. } => .None
+                        }
+                    } else {
+                        .None
                     }
-                } else {
-                    .None
-                }
-                if sig is .Some(_) {
-                    stop_atom.store(true, std.sync.Ordering.Release)
-                    break
-                }
-                poll_tail_files_shared(st_c) catch {
-                    std.sys.IoError { .. } => log_event("warn", "tail_poll_io_error", "retrying on next tick")
-                }
-                let now = std.sys.Clock.now()
-                let maybe_b: Option<ServeBatch> = std.sync.Shared.with_mutex(st_c, |mut st: ServiceState| {
-                    let elapsed_ns = if now >= last_flush { now - last_flush } else { 0 }
-                    let interval_hit = st.cfg.batch.flush_interval_ms > 0 && elapsed_ns >= st.cfg.batch.flush_interval_ms * 1000000
-                    pop_ready_batch(mut st, interval_hit)
-                })
-                if maybe_b is .Some(b) {
-                    let _ = std.sync.Channel.send(batch_ch, move b)
-                    last_flush = std.sys.Clock.now()
-                }
-                std.sys.Clock.sleep(std.time.millis(25))
-            }
-            match move maybe_sw {
-                .Some(sw) => {
-                    std.sys.Signals.close(move sw) catch {
-                        std.sys.IoError { .. } => log_event("warn", "signal_close_error", "failed to close signal watcher")
+                    if sig is .Some(_) {
+                        break
                     }
-                },
-                .None => {},
+                    let now = std.sys.Clock.now()
+                    let full = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+                        st.now_ns = now
+                        is_backpressured(st)
+                    })
+                    // Files keep; what does not fit in the queue is read later.
+                    if !full {
+                        poll_tail_files_shared(shared) catch {
+                            std.sys.IoError { .. } => log_event("warn", "tail_poll_io_error", "retrying on next tick")
+                        }
+                    }
+                    let maybe_b: Option<ServeBatch> = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+                        let interval_ns = st.cfg.batch.flush_interval_ms * 1000000
+                        let interval_hit = interval_ns > 0 && now >= last_flush + interval_ns
+                        pop_ready_batch(mut st, interval_hit && st.in_flight_batches < FLUSHERS)
+                    })
+                    if move maybe_b is .Some(b) {
+                        hand_over(shared, batches, move b)
+                        last_flush = now
+                    }
+                    std.sys.Clock.sleep(std.time.millis(25))
+                }
+                spill_at.store(std.sys.Clock.now() + spill_after_ns, std.sync.Ordering.Release)
+                stop.store(true, std.sync.Ordering.Release)
+                match move maybe_sw {
+                    .Some(sw) => {
+                        std.sys.Signals.close(move sw) catch {
+                            std.sys.IoError { .. } => log_event("warn", "signal_close_error", "failed to close signal watcher")
+                        }
+                    },
+                    .None => {},
+                }
             }
-            std.sync.Shared.release_mutex(move st_c)
+
+            let borrowed = shards.borrowed()
+            run_shards(shared, batch_ch, decode_turn, receiving, http_side, http_cfg, conns_per_shard, stop, http_failed, borrowed.view_of())
+            let _ = std.tasks.Task.join_ok(move ctrl)
         }
 
-        let borrowed = shards.borrowed()
-        let srv_res = try {
-            http.serve_sharded_until<ShardedChveinHandler>(
-                borrowed.view_of(),
-                stop_atom,
-                25,
-                |_shard_id: u64| -> ShardedChveinHandler {
-                    let cf = chvein.pipe.compile_filter_or_default(fcfg_copy)
-                    ShardedChveinHandler {
-                        state: shared.share(),
-                        batch_tx: std.sync.Channel.sink(batch_ch),
-                        filter: cf,
-                        policy: policy_copy.clone(),
-                        format: bcfg.format,
-                        schema: bcfg.schema,
-                        max_body_bytes: max_body,
-                        max_queue_rows: max_queue,
-                    }
-                },
-                |move h: ShardedChveinHandler| {
-                    let ShardedChveinHandler { state: hs, batch_tx: htx, filter: _, policy: _, format: _, schema: _, max_body_bytes: _, max_queue_rows: _ } = h
-                    std.sync.Shared.release_mutex(move hs)
-                    std.sync.Sink.release(move htx)
-                },
-            )?
-        }
-
-        stop_atom.store(true, std.sync.Ordering.Release)
-        let _ = std.tasks.Task.join_ok(move ctrl_task)
-
-        // Close batch_ch and wait for any in-flight batches in flushers to finish first,
-        // then flush any remaining buffered rows synchronously on the main thread.
-        std.sync.Channel.close(batch_ch)
-        let _ = std.tasks.Task.join_ok(move flusher1)
-        let _ = std.tasks.Task.join_ok(move flusher2)
-        let _ = std.tasks.Task.join_ok(move flusher3)
-        let _ = std.tasks.Task.join_ok(move flusher4)
-
-        let final_b = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+        // Every accepted request is in the queue now. Hand over the rest of it and let the
+        // flushers work until it is time to save what they could not deliver.
+        let last = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
             st.draining = true
+            lost_before = st.metrics.rows_lost
             pop_ready_batch(mut st, true)
         })
-        if final_b is .Some(b) {
-            let _ = send_serve_batch(shared, b, bcfg, rcfg, ckpt_path) catch {
-                std.sys.IoError { .. } => false
+        if move last is .Some(b) {
+            hand_over(shared, batches, move b)
+        }
+        std.sync.Channel.close(batch_ch)
+        let deadline = spill_at.load(std.sync.Ordering.Acquire)
+        while !(f1.is_finished() && f2.is_finished() && f3.is_finished() && f4.is_finished()) {
+            if std.sys.Clock.now() >= deadline {
+                // Ends requests that a hung ClickHouse still holds open.
+                flush_token.cancel()
+                break
             }
+            std.sys.Clock.sleep(std.time.millis(5))
         }
+        let _ = std.tasks.Task.join_ok(move f1)
+        let _ = std.tasks.Task.join_ok(move f2)
+        let _ = std.tasks.Task.join_ok(move f3)
+        let _ = std.tasks.Task.join_ok(move f4)
+    }
+    // Out of time: save or count the batches no flusher got to.
+    while std.sync.Channel.try_recv(batch_ch) is .Ok(b) {
+        let _ = send_serve_batch(shared, checkpoint, flush, spill_at, move b)
+    }
 
-        std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
-            log_event("info", "chvein_serve_stopped", "rows_in=${st.metrics.rows_in} rows_out=${st.metrics.rows_out} batches=${st.metrics.batches_flushed} dlq=${st.metrics.dlq_batches} failed=${st.stats.batches_dropped}")
-        })
-        if srv_res is .Err(e) {
-            fail e
+    let lost = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| -> u64 {
+        log_event("info", "chvein_serve_stopped", "rows_in=${st.metrics.rows_in} rows_out=${st.metrics.rows_out} rows_delivered=${st.metrics.rows_delivered} batches=${st.metrics.batches_flushed} dlq=${st.metrics.dlq_batches} rows_lost=${st.metrics.rows_lost}")
+        st.metrics.rows_lost - lost_before
+    })
+    if lost > 0 {
+        let hint = if checkpointed { "; rows read from tailed files are read again after a restart" } else { "" }
+        log_event("error", "rows_lost_at_shutdown", "$lost acknowledged rows were not delivered within ${drain_ns / 1000000} ms and could not be saved to a DLQ$hint")
+    }
+    lost == 0 && !http_failed.load(std.sync.Ordering.Acquire)
+}
+
+// A DLQ or checkpoint that cannot be written must stop the start, not surface in the first outage.
+priv fn paths_usable(cfg: chvein.model.ServeConfig) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if cfg.retry.dlq_path.len() > 0 {
+        if try { probe_dir(cfg.retry.dlq_path)? } is .Err(e) {
+            log_event("error", "dlq_not_writable", "cannot write to the DLQ directory '${cfg.retry.dlq_path}': $e")
+            return false
         }
+    }
+    if cfg.checkpoint_path.len() > 0 {
+        let dir = std.path.parent(cfg.checkpoint_path) catch { std.NotFound { .. } => "." }
+        if try { probe_dir(if dir.len() > 0 { dir } else { "." })? } is .Err(e) {
+            log_event("error", "checkpoint_not_writable", "cannot write next to the checkpoint file '${cfg.checkpoint_path}': $e")
+            return false
+        }
+        if (std.sys.Fs.exists(cfg.checkpoint_path) catch { std.sys.IoError { .. } => false })
+            && checkpoint_damage(cfg.checkpoint_path) is .Some(why) {
+            log_event("warn", "checkpoint_ignored", "file=${cfg.checkpoint_path} reason=($why): tailed files are read from the start")
+        }
+    }
+    true
+}
+
+priv fn probe_dir(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let probe = std.path.join(dir, ".chvein-probe-${std.sys.Clock.wall().ns}")
+    std.sys.Fs.write(probe, std.bytes.of_str("ok"))?
+    std.sys.Fs.remove(probe)?
+}
+
+// One reactor per listener, each on its own task.
+priv fn run_shards(
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    batch_ch: std.sync.Channel<ServeBatch>,
+    decode_turn: std.sync.Shared<std.sync.Mutex<u64>>,
+    receiving: std.sync.Shared<std.sync.Mutex<u64>>,
+    cfg: chvein.model.ServeConfig,
+    http_cfg: http.Config,
+    max_conns: u64,
+    stop: std.sync.Atomic<bool>,
+    http_failed: std.sync.Atomic<bool>,
+    listeners: [std.os.BorrowedFd],
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+    if listeners.len() == 0 {
+        return
+    }
+    scope {
+        let others = fork {
+            run_shards(shared, batch_ch, decode_turn, receiving, cfg, http_cfg, max_conns, stop, http_failed, listeners[1..listeners.len()])
+        }
+        let handler = ShardHandler {
+            state: shared.share(),
+            batches: std.sync.Channel.sink(batch_ch),
+            decode_turn: decode_turn.share(),
+            receiving: receiving.share(),
+            bodies: [],
+            rules: ingest_rules(cfg),
+        }
+        if try { run_shard(mut handler, http_cfg, max_conns, stop, listeners[0].raw_fd())? } is .Err(e) {
+            log_event("error", "http_shard_failed", "stopping: $e")
+            http_failed.store(true, std.sync.Ordering.Release)
+            stop.store(true, std.sync.Ordering.Release)
+        }
+        close_handler(move handler)
+        let _ = std.tasks.Task.join_ok(move others)
+    }
+}
+
+// http.serve_sharded_until always runs with http's defaults (1 MiB bodies), hence this loop.
+priv fn run_shard(
+    mut handler: ShardHandler,
+    http_cfg: http.Config,
+    max_conns: u64,
+    stop: std.sync.Atomic<bool>,
+    listener: i32,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let reactor = http.Reactor.open(http_cfg, listener, max_conns)?
+    let sockets = http.SocketTransport { listener: listener }
+    defer reactor.close_sockets(sockets)
+    let clock = http.DateCache.new()
+    let now = clock.now()
+    while !stop.load(std.sync.Ordering.Acquire) {
+        reactor.wait_capped(now.ms, 25)?
+        now = clock.now()
+        reactor.dispatch_with_sockets(sockets, mut handler, now)?
+    }
+    // Answer requests that are already arriving; take no new connections.
+    now = clock.now()
+    let until = now.ms + HTTP_DRAIN_MS
+    reactor.begin_drain_sockets(sockets, now.ms, HTTP_DRAIN_MS)
+    while !reactor.is_drained() && now.ms < until {
+        reactor.wait_capped(now.ms, 25)?
+        now = clock.now()
+        reactor.dispatch_with_sockets(sockets, mut handler, now)?
     }
 }

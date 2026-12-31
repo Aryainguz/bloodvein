@@ -7,3 +7,5 @@
 *.o
 *.obj
 bin/
+bench/logs_*.ndjson
+bench/baselines/rust_shipper/target/

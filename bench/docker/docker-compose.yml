@@ -1,0 +1,37 @@
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.1-alpine
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.118.0
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - ../:/data:ro
+    profiles: ["collectors"]
+
+  vector:
+    image: timberio/vector:0.44.0-alpine
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    volumes:
+      - ./vector.toml:/etc/vector/vector.toml:ro
+      - ../:/data:ro
+    profiles: ["collectors"]

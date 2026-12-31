@@ -1,0 +1,80 @@
+[
+  {
+    "name": "vein (Blood native, RowBinary+LZ4)",
+    "median_ms": 690.4,
+    "mib_per_s": 301.6,
+    "rows_per_s": 1448467,
+    "p99_batch_ms": 0.08,
+    "peak_rss_mib": 14.6,
+    "cpu_pct": 99.2,
+    "bin_kib": 2106.8,
+    "batches": 57,
+    "wire_bytes": 20970478,
+    "output": "lines_read=1000000 parsed=1000000 matched=567405 dropped=432595 malformed=0 bytes_in=217344667 bytes_out=75092452 bytes_compressed=20970478 batches_sent=57 retried=0 dlq=0 elapsed_ms=726"
+  },
+  {
+    "name": "vein (Blood native, JSON+LZ4)",
+    "median_ms": 960.3,
+    "mib_per_s": 216.8,
+    "rows_per_s": 1041325,
+    "p99_batch_ms": 0.09,
+    "peak_rss_mib": 14.7,
+    "cpu_pct": 99.4,
+    "bin_kib": 2106.8,
+    "batches": 57,
+    "wire_bytes": 23927443,
+    "output": "lines_read=1000000 parsed=1000000 matched=567405 dropped=432595 malformed=0 bytes_in=217344667 bytes_out=161088895 bytes_compressed=23927443 batches_sent=57 retried=0 dlq=0 elapsed_ms=950"
+  },
+  {
+    "name": "vein (Blood native, JSON+Gzip6)",
+    "median_ms": 1404.7,
+    "mib_per_s": 148.2,
+    "rows_per_s": 711914,
+    "p99_batch_ms": 0.06,
+    "peak_rss_mib": 14.7,
+    "cpu_pct": 99.6,
+    "bin_kib": 2106.8,
+    "batches": 57,
+    "wire_bytes": 12236578,
+    "output": "lines_read=1000000 parsed=1000000 matched=567405 dropped=432595 malformed=0 bytes_in=217344667 bytes_out=161088895 bytes_compressed=12236578 batches_sent=57 retried=0 dlq=0 elapsed_ms=1394"
+  },
+  {
+    "name": "vein (Blood generic, JSON+Gzip6)",
+    "median_ms": 1543.0,
+    "mib_per_s": 135.0,
+    "rows_per_s": 648098,
+    "p99_batch_ms": 0.07,
+    "peak_rss_mib": 14.7,
+    "cpu_pct": 99.6,
+    "bin_kib": 2275.9,
+    "batches": 57,
+    "wire_bytes": 12236578,
+    "output": "lines_read=1000000 parsed=1000000 matched=567405 dropped=432595 malformed=0 bytes_in=217344667 bytes_out=161088895 bytes_compressed=12236578 batches_sent=57 retried=0 dlq=0 elapsed_ms=1543"
+  },
+  {
+    "name": "Go 1.27.3 (JSON+Gzip6, net/http)",
+    "median_ms": 2613.0,
+    "mib_per_s": 79.7,
+    "rows_per_s": 382708,
+    "p99_batch_ms": 0.09,
+    "peak_rss_mib": 22.8,
+    "cpu_pct": 101.6,
+    "bin_kib": 9824.1,
+    "batches": 57,
+    "wire_bytes": 12721391,
+    "output": "matched=567405 batches=57 bytes_compressed=12721391"
+  },
+  {
+    "name": "Rust 1.85.1 (native, JSON+Gzip6)",
+    "median_ms": 2633.4,
+    "mib_per_s": 79.1,
+    "rows_per_s": 379730,
+    "p99_batch_ms": 0.06,
+    "peak_rss_mib": 14.7,
+    "cpu_pct": 99.8,
+    "bin_kib": 699.7,
+    "batches": 57,
+    "wire_bytes": 12449340,
+    "output": "matched=567405 batches=57 bytes_compressed=12449340"
+  }
+]

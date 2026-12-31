@@ -31,18 +31,20 @@ fn sev(s: &str) -> (&'static str, u8) {
     else { ("INFO", 9) }
 }
 
-fn flush(stream: &mut TcpStream, host: &str, buf: &mut Vec<u8>) -> usize {
+fn flush(_stream: &mut TcpStream, host: &str, buf: &mut Vec<u8>) -> usize {
     let mut gz = GzEncoder::new(Vec::with_capacity(buf.len() / 4), Compression::new(6));
     gz.write_all(buf).unwrap();
     let comp = gz.finish().unwrap();
+    let mut conn = TcpStream::connect(host).expect("connect failed");
     let header = format!(
-        "POST /?database=default&query=INSERT+INTO+otel_logs+FORMAT+JSONEachRow HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "POST /?database=default&query=INSERT+INTO+otel_logs+FORMAT+JSONEachRow HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         host, comp.len()
     );
-    stream.write_all(header.as_bytes()).unwrap();
-    stream.write_all(&comp).unwrap();
-    let mut resp = [0u8; 512];
-    let _ = stream.read(&mut resp).unwrap();
+    conn.write_all(header.as_bytes()).unwrap();
+    conn.write_all(&comp).unwrap();
+    let mut resp = Vec::new();
+    conn.read_to_end(&mut resp).unwrap();
+    assert!(resp.starts_with(b"HTTP/1.1 200"), "ClickHouse non-200");
     buf.clear();
     comp.len()
 }
@@ -51,6 +53,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let path = &args[1];
     let host = args[2].trim_start_matches("http://");
+    let batch_rows: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(10000);
     let mut stream = TcpStream::connect(host).expect("connect failed");
     let file = File::open(path).expect("open failed");
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
@@ -79,7 +82,7 @@ fn main() {
                 serde_json::to_writer(&mut out_buf, &out).unwrap();
                 out_buf.push(b'\n');
                 pending += 1;
-                if pending >= 10000 || out_buf.len() >= 4_194_304 {
+                if pending >= batch_rows || out_buf.len() >= 33_554_432 {
                     comp_bytes += flush(&mut stream, host, &mut out_buf);
                     batches += 1;
                     pending = 0;

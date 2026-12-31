@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -77,6 +78,8 @@ func flush(client *http.Client, url string, buf *bytes.Buffer, gzBuf *bytes.Buff
 func main() {
 	path := os.Args[1]
 	endpoint := os.Args[2]
+	batchRows := 10000
+	if len(os.Args) > 3 { if v, err := strconv.Atoi(os.Args[3]); err == nil && v > 0 { batchRows = v } }
 	url := endpoint + "/?database=default&query=INSERT+INTO+otel_logs+FORMAT+JSONEachRow"
 
 	f, err := os.Open(path)
@@ -114,7 +117,7 @@ func main() {
 				Body: raw.Msg, LogAttributes: "{\"user_email\":\"[REDACTED]\"}",
 			})
 			pending++
-			if pending >= 10000 || outBuf.Len() >= 4194304 {
+			if pending >= batchRows || outBuf.Len() >= 33554432 {
 				compBytes += int64(flush(client, url, &outBuf, &gzBuf))
 				batches++
 				pending = 0

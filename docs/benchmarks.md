@@ -20,7 +20,7 @@ Maintainers can also start the [benchmark workflow](https://github.com/Aryainguz
 
 **OTLP.** Eight senders post gzipped OTLP/HTTP protobuf requests of 1,000 logs each. The receiver writes them to the 16-column `otel_logs` table. chvein masks secrets, its default; the Collector passes the logs through unchanged. chvein without masking is a separate row.
 
-**NDJSON.** A file of request logs is filtered (`status >= 400`, `latency_ms >= 500` or level `error`, which keeps about 57%), one e-mail field is masked, and the rest goes to an 11-column table.
+**NDJSON.** A file of request logs is filtered (`status >= 400`, `latency_ms >= 500` or level `error`, which keeps about 57%), one e-mail field is masked, and the rest is stored. chvein, Vector and the Go and Rust shippers write an 11-column table. The Collector writes the table its exporter creates, with the same values, each stored once: message as body, the other fields as attributes.
 
 - *CPU time* is user plus system time of the process, from start to exit.
 - *Peak memory* is the largest resident set.
@@ -30,6 +30,8 @@ Maintainers can also start the [benchmark workflow](https://github.com/Aryainguz
 ## Read this before you quote a number
 
 - **Wall time is unfair to Vector and the Collector on files.** They are daemons: their wall time includes startup of the process and a batch timer of up to one second at the end, while `chvein ship` exits when it is done. The sustained rate cancels both. CPU time is the better comparison.
+- **The Collector's memory is the peak of a burst.** A million logs arrive as fast as it accepts them, and it runs without `memory_limiter` or `GOMEMLIMIT`. Limiting its memory lowers the peak and costs CPU: with `GOMEMLIMIT=300MiB`, one trial went from 1,339 to 855 MiB and from 3.2 to 9.5 seconds of CPU.
+- **The Collector can be faster on the clock.** On small or busy machines it sometimes finished the OTLP test first, using more CPU to do so. Quote CPU and memory, not wall time.
 - **ClickHouse runs on the same machine** and competes for the same cores. Without a network in between, throughput says little about your setup. CPU per log and memory carry over better.
 - **Synthetic logs.** They are short and regular. Long bodies and many attributes shift the balance towards compression.
 - **"Go" and "Rust" mean the two small programs in [`bench/baselines`](../bench/baselines/)**, not the languages. The simple versions use what most people would reach for first. The harness also builds tuned versions with faster JSON and gzip libraries. They are not in the published tables yet; in our trial run, the tuned Go version used less CPU than chvein when both sent gzipped JSON.

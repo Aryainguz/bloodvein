@@ -395,7 +395,7 @@ processors:
     error_mode: propagate
     logs:
       log_record:
-        - 'not (attributes["status"] >= 400 or attributes["latency_ms"] >= 500 or attributes["level"] == "error")'
+        - 'not (attributes["status"] >= 400 or attributes["latency_ms"] >= 500 or severity_number >= SEVERITY_NUMBER_ERROR)'
   transform:
     log_statements:
       - context: log
@@ -425,6 +425,29 @@ service:
 """
 
 
+# The message becomes the body, so that each value is stored once and the raw line, which holds the
+# address to mask, not at all.
+FILELOG = """\
+  filelog:
+    include: ["{path}"]
+    start_at: beginning
+    operators:
+      - type: json_parser
+        timestamp:
+          parse_from: attributes.ts
+          layout_type: epoch
+          layout: ms
+        severity:
+          parse_from: attributes.level
+      - type: move
+        from: attributes.msg
+        to: body
+      - type: remove
+        field: attributes.ts
+      - type: remove
+        field: attributes.level"""
+
+
 def suite_collectors():
     """The same NDJSON job on Vector and the OpenTelemetry Collector.
 
@@ -449,8 +472,7 @@ def suite_collectors():
                     else:
                         table, cfg = "otelcol_logs", os.path.join(tmp, "otel.yaml")
                         ch(f"DROP TABLE IF EXISTS {A.db}.{table} SYNC")
-                        receiver = (f'  filelog:\n    include: ["{path}"]\n    start_at: beginning\n'
-                                    '    operators:\n      - type: json_parser')
+                        receiver = FILELOG.format(path=path)
                         text = OTEL_YAML.format(receiver=receiver, receiver_name="filelog", timeout="1s", native=A.native,
                                                 db=A.db, table=table, processors="filter, transform, batch")
                         cmd = [binary, "--config", cfg]
@@ -459,6 +481,9 @@ def suite_collectors():
                     with Daemon(name, cmd) as d:
                         walls.append(wait_rows(name, expected, d.proc, 180, table) - d.t0)
                         cpu, rss = d.stop()
+                    if ch(f"SELECT count() FROM {A.db}.{table} WHERE Body LIKE '%@example-corp.io%' "
+                          "OR toString(LogAttributes) LIKE '%@example-corp.io%'") != "0":
+                        raise SystemExit(f"{name}: unredacted addresses reached ClickHouse")
                     cpus.append(cpu), rsss.append(rss)
             s = summary(walls, cpus, rsss, SIZES[size], "rows_per_s", "cpu_s")
             rows.append({"dataset": size, "input_lines": SIZES[size], "input_mib": round(mib(path), 2),

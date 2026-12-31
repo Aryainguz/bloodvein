@@ -155,6 +155,7 @@ These rows are unit tests in `pkg/pipe/redact_tests.blood`, which has more of th
 - The prose, count and literal exceptions listed above.
 - `session.id`, `sig=`, and percent- or base64-encoded secrets.
 - Card numbers, government IDs, phone numbers, names and IP addresses without a telling key. PEM private key blocks.
+- The end of a URL password that contains both `@` and `/`, and the part of an e-mail address before an apostrophe (`o'brien@example.com`).
 - Addresses without a dotted domain (`root@localhost`) or with non-ASCII letters next to the `@`.
 
 Use `extra_keys` for names specific to your systems, and keep secrets out of logs at the source where you can.

@@ -316,7 +316,6 @@ pub fn ship_file_parallel(
                 f_stats.bytes_compressed += compressed.len()
                 let enc = chvein.model.EncodedBatch {
                     row_count: item.row_count,
-                    raw_bytes: item.raw.len(),
                     payload: compressed,
                     format: batch_cfg.format,
                     compression: batch_cfg.compression,

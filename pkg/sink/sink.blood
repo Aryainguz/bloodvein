@@ -145,13 +145,11 @@ pub fn Batcher.flush(
     if b.pending_rows == 0 {
         return true
     }
-    let raw_len = b.buf.len()
     let payload = compress_payload(b.buf.view_of(), b.cfg.compression, b.cfg.gzip_level)
     stats.bytes_compressed += payload.len()
 
     let batch = chvein.model.EncodedBatch {
         row_count: b.pending_rows,
-        raw_bytes: raw_len,
         payload: payload,
         format: b.cfg.format,
         compression: b.cfg.compression,

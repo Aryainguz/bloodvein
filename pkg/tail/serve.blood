@@ -319,7 +319,6 @@ priv fn send_serve_batch(
     let comp_len = compressed.len()
     let enc = chvein.model.EncodedBatch {
         row_count: batch.row_count,
-        raw_bytes: batch.raw.len(),
         payload: compressed,
         format: bcfg.format,
         compression: bcfg.compression,

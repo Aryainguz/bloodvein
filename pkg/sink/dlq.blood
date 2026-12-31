@@ -38,7 +38,6 @@ pub fn replay_dlq_dir(
         seq += 1
         let batch = chvein.model.EncodedBatch {
             row_count: 0,
-            raw_bytes: plen,
             payload: payload,
             format: format,
             compression: compression,

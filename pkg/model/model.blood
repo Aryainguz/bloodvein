@@ -336,7 +336,6 @@ pub fn is_retryable(err: SinkError) -> bool {
 
 pub struct EncodedBatch {
     pub row_count: u64,
-    pub raw_bytes: u64,
     pub payload: Vec<u8>,
     pub format: WireFormat,
     pub compression: Compression,

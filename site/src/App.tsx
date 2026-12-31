@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { CodeBlock } from '@clickhouse/click-ui';
 import {
   CLI_COMMANDS,

@@ -1,1 +1,164 @@
 namespace vein.sink
+
+// Pluggable Sink interface. ClickHouse HTTP is the primary layer;
+// Postgres, S3, Kafka, or test doubles implement this same service.
+pub shareable service vein.sink.Sink {
+    fn write_batch(batch: vein.model.EncodedBatch) fails { vein.model.SinkError };
+    fn name() -> str;
+}
+
+pub fn compress_payload(
+    raw: [u8],
+    compression: vein.model.Compression,
+    gzip_level: u8,
+) -> Vec<u8> {
+    match compression {
+        vein.model.Compression.None => raw.to_vec(),
+        vein.model.Compression.Gzip => {
+            std.compress.gzip.compress_level(raw, gzip_level)
+        },
+        vein.model.Compression.Lz4 => {
+            let scratch = lz4.CompressScratch.new()
+            let out: Vec<u8> = Vec.with_capacity(raw.len() + 64)
+            let _ = lz4.compress_frame_with_scratch_into(
+                raw,
+                lz4.FrameOptions.default(),
+                mut scratch,
+                mut out,
+            )
+            out
+        },
+    }
+}
+
+pub fn compute_backoff_ms(attempt: u64, cfg: vein.model.RetryConfig) -> u64 {
+    let shift = if attempt > 10 { 10 } else { attempt }
+    let mult: u64 = 1 << shift
+    let delay = cfg.base_backoff_ms * mult
+    if delay > cfg.max_backoff_ms {
+        cfg.max_backoff_ms
+    } else {
+        delay
+    }
+}
+
+priv fn persist_dlq(
+    dlq_path: str,
+    batch_seq: u64,
+    payload: Vec<u8>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dlq_path.len() == 0 {
+        return
+    }
+    let file_path = "$dlq_path.batch-$batch_seq.dlq"
+    let dir = std.path.parent(file_path) catch { std.NotFound { .. } => "." }
+    if dir != "." {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    std.sys.Fs.write(file_path, payload)?
+}
+
+pub fn send_with_retry(
+    batch: vein.model.EncodedBatch,
+    retry: vein.model.RetryConfig,
+    batch_seq: u64,
+    mut stats: vein.model.PipeStats,
+) -> bool needs { Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let attempt: u64 = 0
+    while true {
+        let res = try {
+            Sink.write_batch(batch)?
+        }
+        if res.is_ok() {
+            stats.batches_sent += 1
+            return true
+        }
+        let err = match res {
+            .Ok(_) => vein.model.SinkError.Transport { detail: "" },
+            .Err(e) => e,
+        }
+        let can_retry = vein.model.is_retryable(err) && attempt < retry.max_retries
+        if !can_retry {
+            persist_dlq(retry.dlq_path, batch_seq, batch.payload)?
+            stats.batches_dlq += 1
+            return false
+        }
+        stats.batches_retried += 1
+        let wait_ms = compute_backoff_ms(attempt, retry)
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        attempt += 1
+    }
+    false
+}
+
+pub struct Batcher {
+    pub cfg: vein.model.BatchConfig,
+    pub retry: vein.model.RetryConfig,
+    pub buf: std.bytes.Bytes,
+    pub pending_rows: u64,
+    pub last_flush_ns: u64,
+    pub batch_seq: u64,
+}
+
+pub fn Batcher.new(
+    cfg: vein.model.BatchConfig,
+    move retry: vein.model.RetryConfig,
+) -> Batcher needs { std.sys.Clock } {
+    let cap = if cfg.max_bytes > 0 { cfg.max_bytes } else { 1048576 }
+    Batcher {
+        cfg: cfg,
+        retry: retry,
+        buf: std.bytes.Bytes.with_capacity(cap),
+        pending_rows: 0,
+        last_flush_ns: std.sys.Clock.now(),
+        batch_seq: 0,
+    }
+}
+
+pub fn Batcher.should_flush(b: Batcher) -> bool needs { std.sys.Clock } {
+    if b.pending_rows == 0 {
+        return false
+    }
+    if b.cfg.max_rows > 0 && b.pending_rows >= b.cfg.max_rows {
+        return true
+    }
+    if b.cfg.max_bytes > 0 && b.buf.len() >= b.cfg.max_bytes {
+        return true
+    }
+    if b.cfg.flush_interval_ms > 0 {
+        let now = std.sys.Clock.now()
+        let elapsed_ns = if now >= b.last_flush_ns { now - b.last_flush_ns } else { 0 }
+        let limit_ns = b.cfg.flush_interval_ms * 1000000
+        if elapsed_ns >= limit_ns {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Batcher.flush(
+    mut b: Batcher,
+    mut stats: vein.model.PipeStats,
+) -> bool needs { Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if b.pending_rows == 0 {
+        return true
+    }
+    let raw_len = b.buf.len()
+    let payload = compress_payload(b.buf.view_of(), b.cfg.compression, b.cfg.gzip_level)
+    stats.bytes_compressed += payload.len()
+
+    let batch = vein.model.EncodedBatch {
+        row_count: b.pending_rows,
+        raw_bytes: raw_len,
+        payload: payload,
+        format: b.cfg.format,
+        compression: b.cfg.compression,
+    }
+    b.batch_seq += 1
+    let seq = b.batch_seq
+    b.buf.clear()
+    b.pending_rows = 0
+    b.last_flush_ns = std.sys.Clock.now()
+
+    send_with_retry(batch, b.retry, seq, mut stats)?
+}

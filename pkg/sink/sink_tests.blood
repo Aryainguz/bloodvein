@@ -1,0 +1,124 @@
+namespace vein.sink
+
+test "build_insert_url formats database, table, and wire format" {
+    let cfg = vein.model.ClickHouseConfig {
+        endpoint: "http://127.0.0.1:8123/",
+        database: "obs",
+        table: "otel_logs",
+        user: "default",
+        password: "",
+        timeout_ms: 5000,
+    }
+    let u1 = build_insert_url(cfg, vein.model.WireFormat.JsonEachRow)
+    assert u1 == "http://127.0.0.1:8123/?database=obs&query=INSERT+INTO+otel_logs+FORMAT+JSONEachRow"
+    let u2 = build_insert_url(cfg, vein.model.WireFormat.RowBinary)
+    assert u2 == "http://127.0.0.1:8123/?database=obs&query=INSERT+INTO+otel_logs+FORMAT+RowBinary"
+}
+
+test "compress_payload shrinks repetitive logs for gzip and lz4" {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..50 {
+        buf.push_str("{\"service\":\"api-gateway\",\"level\":\"ERROR\",\"msg\":\"upstream timeout\"}\n")
+    }
+    let gz = compress_payload(buf.view_of(), vein.model.Compression.Gzip, 6)
+    let lz = compress_payload(buf.view_of(), vein.model.Compression.Lz4, 6)
+    let raw = compress_payload(buf.view_of(), vein.model.Compression.None, 6)
+    assert raw.len() == buf.len()
+    assert gz.len() < buf.len() / 5
+    assert lz.len() < buf.len() / 3
+}
+
+test "zero data loss on simulated ClickHouse 503 with exponential backoff" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, FakeSink(2, 503) } {
+        let bcfg = vein.model.BatchConfig {
+            max_rows: 2,
+            max_bytes: 65536,
+            flush_interval_ms: 1000,
+            format: vein.model.WireFormat.JsonEachRow,
+            compression: vein.model.Compression.Gzip,
+            gzip_level: 6,
+        }
+        let rcfg = vein.model.RetryConfig {
+            max_retries: 3,
+            base_backoff_ms: 50,
+            max_backoff_ms: 500,
+            dlq_path: "/tmp/vein_test",
+        }
+        let batcher = Batcher.new(bcfg, move rcfg)
+        let stats = vein.model.empty_stats()
+        batcher.buf.push_str("{\"msg\":\"line1\"}\n{\"msg\":\"line2\"}\n")
+        batcher.pending_rows = 2
+
+        assert batcher.should_flush()
+        let ok = batcher.flush(mut stats)?
+        assert ok
+        assert FakeSinkCtrl.attempts() == 3
+        assert FakeSinkCtrl.accepted_batches() == 1
+        assert FakeSinkCtrl.accepted_rows() == 2
+        assert stats.batches_sent == 1
+        assert stats.batches_retried == 2
+        assert stats.batches_dlq == 0
+    }
+}
+
+test "exhausted 503 retries spill safely to DLQ with zero data loss" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, FakeSink(10, 503) } {
+        let bcfg = vein.model.BatchConfig {
+            max_rows: 1,
+            max_bytes: 65536,
+            flush_interval_ms: 1000,
+            format: vein.model.WireFormat.JsonEachRow,
+            compression: vein.model.Compression.None,
+            gzip_level: 6,
+        }
+        let rcfg = vein.model.RetryConfig {
+            max_retries: 2,
+            base_backoff_ms: 10,
+            max_backoff_ms: 100,
+            dlq_path: "/dlq/vein",
+        }
+        let batcher = Batcher.new(bcfg, move rcfg)
+        let stats = vein.model.empty_stats()
+        batcher.buf.push_str("{\"msg\":\"critical-event\"}\n")
+        batcher.pending_rows = 1
+
+        let ok = batcher.flush(mut stats)?
+        assert !ok
+        assert FakeSinkCtrl.attempts() == 3
+        assert FakeSinkCtrl.accepted_batches() == 0
+        assert stats.batches_dlq == 1
+        assert std.sys.Fs.exists("/dlq/vein.batch-1.dlq")?
+        let saved = std.sys.Fs.read_text("/dlq/vein.batch-1.dlq")?
+        assert saved == "{\"msg\":\"critical-event\"}\n"
+    }
+}
+
+test "permanent 400 error goes straight to DLQ without retrying" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, FakeSink(5, 400) } {
+        let bcfg = vein.model.BatchConfig {
+            max_rows: 1,
+            max_bytes: 65536,
+            flush_interval_ms: 1000,
+            format: vein.model.WireFormat.JsonEachRow,
+            compression: vein.model.Compression.None,
+            gzip_level: 6,
+        }
+        let rcfg = vein.model.RetryConfig {
+            max_retries: 5,
+            base_backoff_ms: 10,
+            max_backoff_ms: 100,
+            dlq_path: "/dlq/perm",
+        }
+        let batcher = Batcher.new(bcfg, move rcfg)
+        let stats = vein.model.empty_stats()
+        batcher.buf.push_str("bad-row\n")
+        batcher.pending_rows = 1
+
+        let ok = batcher.flush(mut stats)?
+        assert !ok
+        assert FakeSinkCtrl.attempts() == 1
+        assert stats.batches_retried == 0
+        assert stats.batches_dlq == 1
+        assert std.sys.Fs.exists("/dlq/perm.batch-1.dlq")?
+    }
+}

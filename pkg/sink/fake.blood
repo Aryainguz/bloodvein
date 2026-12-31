@@ -1,0 +1,86 @@
+namespace vein.sink
+
+@derive(Copy)
+pub struct FakeSinkState {
+    pub fail_remaining: u64,
+    pub fail_status: u16,
+    pub attempts: u64,
+    pub accepted_batches: u64,
+    pub accepted_rows: u64,
+    pub accepted_bytes: u64,
+}
+
+pub shareable service FakeSinkCtrl {
+    fn attempts() -> u64;
+    fn accepted_batches() -> u64;
+    fn accepted_rows() -> u64;
+    fn accepted_bytes() -> u64;
+}
+
+priv fn fake_record_attempt(
+    store: std.sync.Shared<std.sync.Mutex<FakeSinkState>>,
+    rows: u64,
+    bytes: u64,
+) -> Option<vein.model.SinkError> {
+    std.sync.Shared.with_mutex<FakeSinkState, Option<vein.model.SinkError>>(store, |mut st: FakeSinkState| {
+        st.attempts += 1
+        if st.fail_remaining > 0 {
+            st.fail_remaining -= 1
+            let code = st.fail_status
+            if code == 429 || code >= 500 {
+                .Some(vein.model.SinkError.Transient { status: code, detail: "simulated outage" })
+            } else {
+                .Some(vein.model.SinkError.Permanent { status: code, detail: "simulated reject" })
+            }
+        } else {
+            st.accepted_batches += 1
+            st.accepted_rows += rows
+            st.accepted_bytes += bytes
+            .None
+        }
+    })
+}
+
+priv fn fake_store_new(fail_count: u64, fail_status: u16) -> std.sync.Shared<std.sync.Mutex<FakeSinkState>> {
+    std.sync.Shared.new(
+        std.sync.Mutex.new(FakeSinkState {
+            fail_remaining: fail_count,
+            fail_status: fail_status,
+            attempts: 0,
+            accepted_batches: 0,
+            accepted_rows: 0,
+            accepted_bytes: 0,
+        })
+    )
+}
+
+pub layer FakeSink(fail_count: u64, fail_status: u16): Sink, FakeSinkCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<FakeSinkState>> = fake_store_new(fail_count, fail_status)
+
+    fn write_batch(batch: vein.model.EncodedBatch) fails { vein.model.SinkError } {
+        let err = fake_record_attempt(store, batch.row_count, batch.payload.len())
+        if err is .Some(e) {
+            fail e
+        }
+    }
+
+    fn name() -> str {
+        "fake-sink"
+    }
+
+    fn attempts() -> u64 {
+        std.sync.Shared.with_mutex<FakeSinkState, u64>(store, |mut st: FakeSinkState| { st.attempts })
+    }
+
+    fn accepted_batches() -> u64 {
+        std.sync.Shared.with_mutex<FakeSinkState, u64>(store, |mut st: FakeSinkState| { st.accepted_batches })
+    }
+
+    fn accepted_rows() -> u64 {
+        std.sync.Shared.with_mutex<FakeSinkState, u64>(store, |mut st: FakeSinkState| { st.accepted_rows })
+    }
+
+    fn accepted_bytes() -> u64 {
+        std.sync.Shared.with_mutex<FakeSinkState, u64>(store, |mut st: FakeSinkState| { st.accepted_bytes })
+    }
+}

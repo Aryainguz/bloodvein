@@ -1,0 +1,61 @@
+namespace vein.sink
+
+pub fn build_insert_url(cfg: vein.model.ClickHouseConfig, format: vein.model.WireFormat) -> str {
+    let fmt = vein.model.wire_format_name(format)
+    let base = if cfg.endpoint.ends_with("/") {
+        cfg.endpoint[0..(cfg.endpoint.len() - 1)].clone()
+    } else {
+        cfg.endpoint.clone()
+    }
+    "$base/?database=${cfg.database}&query=INSERT+INTO+${cfg.table}+FORMAT+$fmt"
+}
+
+priv fn post_to_clickhouse(
+    cfg: vein.model.ClickHouseConfig,
+    batch: vein.model.EncodedBatch,
+) needs { http.Client } fails { vein.model.SinkError } {
+    let url = build_insert_url(cfg, batch.format)
+    let req = http.ClientRequest.post(url)
+        .with_bytes_body(batch.payload.clone())
+    req = req.with_header("Content-Type", "application/octet-stream") catch {
+        e => fail vein.model.SinkError.Encode { detail: "invalid content-type header" }
+    }
+    let enc = vein.model.compression_encoding(batch.compression)
+    if enc != "identity" {
+        req = req.with_header("Content-Encoding", enc) catch {
+            e => fail vein.model.SinkError.Encode { detail: "invalid content-encoding header" }
+        }
+    }
+    if cfg.user.len() > 0 {
+        req = req.with_header("X-ClickHouse-User", cfg.user) catch {
+            e => fail vein.model.SinkError.Encode { detail: "invalid user header" }
+        }
+    }
+    if cfg.password.len() > 0 {
+        req = req.with_header("X-ClickHouse-Key", cfg.password) catch {
+            e => fail vein.model.SinkError.Encode { detail: "invalid key header" }
+        }
+    }
+
+    let resp = http.Client.execute(req) catch {
+        e => fail vein.model.SinkError.Transport { detail: "$e" }
+    }
+    if resp.is_ok() {
+        return
+    }
+    let code = resp.status
+    let body = resp.text() catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => "unreadable error response" }
+    if code == 429 || code >= 500 {
+        fail vein.model.SinkError.Transient { status: code, detail: body }
+    }
+    fail vein.model.SinkError.Permanent { status: code, detail: body }
+}
+
+pub layer ClickHouse(move cfg: vein.model.ClickHouseConfig): Sink needs { http.Client } {
+    fn write_batch(batch: vein.model.EncodedBatch) fails { vein.model.SinkError } {
+        post_to_clickhouse(cfg, batch)?
+    }
+    fn name() -> str {
+        "clickhouse-http"
+    }
+}

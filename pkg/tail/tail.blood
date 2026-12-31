@@ -1,6 +1,9 @@
 namespace vein.tail
 
-// Ship complete newline-delimited JSON lines from a file starting at its saved checkpoint offset.
+const CHUNK_BYTES: u64 = 1048576
+
+// Stream complete newline-delimited JSON lines from a file in 1 MiB chunks
+// starting at its saved checkpoint offset. Bounded RSS regardless of file size.
 // Only advances the checkpoint after a batch flushes cleanly (or spills to DLQ).
 // Incomplete trailing lines (no trailing newline) are left for the next tail cycle.
 pub fn ship_file(
@@ -11,9 +14,8 @@ pub fn ship_file(
     bcfg: vein.model.BatchConfig,
     move rcfg: vein.model.RetryConfig,
 ) -> vein.model.PipeStats needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    let raw = std.sys.Fs.read(path)?
-    let view = raw.view_of()
-    let total = view.len()
+    let st = std.sys.Fs.lstat(path)?
+    let total = st.len
     let start_offset = load_offset(ckpt_path, path)?
     if start_offset > total {
         // File was rotated/truncated; restart from 0.
@@ -21,53 +23,80 @@ pub fn ship_file(
     }
 
     let stats = vein.model.empty_stats()
+    if start_offset >= total {
+        return stats
+    }
+
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+
     let batcher = vein.sink.Batcher.new(bcfg, move rcfg)
-    let pos = start_offset
+    let carry = std.bytes.Bytes.with_capacity(CHUNK_BYTES + 65536)
+    let read_cursor = start_offset
+    let stream_offset = start_offset
     let committed_offset = start_offset
 
-    while pos < total {
-        let line_start = pos
-        let found_nl = false
-        while pos < total {
-            if view[pos] == 10 {
-                found_nl = true
+    while read_cursor < total {
+        let remaining = total - read_cursor
+        let to_read = if remaining > CHUNK_BYTES { CHUNK_BYTES } else { remaining }
+        let chunk = std.sys.Fs.read_exact_at(fd, read_cursor, to_read)?
+        read_cursor += chunk.len()
+        carry.push_bytes(chunk.view_of())
+
+        let v = carry.view_of()
+        let len = v.len()
+        let pos: u64 = 0
+        let consumed: u64 = 0
+
+        while pos < len {
+            let line_start = pos
+            let found_nl = false
+            while pos < len {
+                if v[pos] == 10 {
+                    found_nl = true
+                    break
+                }
+                pos += 1
+            }
+            if !found_nl {
                 break
             }
+            let line_end = pos
             pos += 1
-        }
-        if !found_nl {
-            // Leave incomplete trailing line for next pass.
-            break
-        }
-        let line_end = pos
-        pos += 1
-        if line_end > line_start {
-            let emitted = vein.pipe.process_line(
-                view[line_start..line_end],
-                filter,
-                policy,
-                batcher.cfg.format,
-                mut batcher.buf,
-                mut stats,
-            )
-            if emitted {
-                batcher.pending_rows += 1
+            consumed = pos
+            stream_offset += pos - line_start
+            if line_end > line_start {
+                let emitted = vein.pipe.process_line(
+                    v[line_start..line_end],
+                    filter,
+                    policy,
+                    batcher.cfg.format,
+                    mut batcher.buf,
+                    mut stats,
+                )
+                if emitted {
+                    batcher.pending_rows += 1
+                }
+            }
+            if batcher.should_flush() {
+                let _ = batcher.flush(mut stats)?
+                committed_offset = stream_offset
+                save_offset(ckpt_path, path, committed_offset)?
             }
         }
-        if batcher.should_flush() {
-            let _ = batcher.flush(mut stats)?
-            committed_offset = pos
-            save_offset(ckpt_path, path, committed_offset)?
+
+        if consumed > 0 {
+            let rem = v[consumed..len].to_vec()
+            carry.clear()
+            carry.push_bytes(rem.view_of())
         }
     }
 
     if batcher.pending_rows > 0 {
         let _ = batcher.flush(mut stats)?
     }
-    if pos > committed_offset {
-        // Advance past any complete lines (including dropped ones) up to last newline.
-        let final_pos = if pos <= total { pos } else { total }
-        save_offset(ckpt_path, path, final_pos)?
+    if stream_offset > committed_offset {
+        save_offset(ckpt_path, path, stream_offset)?
     }
     stats
 }

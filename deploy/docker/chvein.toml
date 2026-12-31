@@ -1,0 +1,15 @@
+# Configuration inside the container image. The process listens on every interface of its own
+# network namespace; what can reach it is decided by `docker run -p` or your orchestrator.
+[server]
+host = "0.0.0.0"
+port = 4318
+create_table = true
+
+[clickhouse]
+endpoint = "http://clickhouse:8123"   # override with CHVEIN_CLICKHOUSE_ENDPOINT
+
+[retry]
+dlq_path = "/state/dlq"
+
+[tail]
+checkpoint_path = "/state/chvein.ckpt"

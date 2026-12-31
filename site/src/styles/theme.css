@@ -875,3 +875,9 @@ code {
     white-space: nowrap;
   }
 }
+
+@media (max-width: 420px) {
+  .ch-nav-gh-label { display: none; }
+  .ch-nav-actions { gap: 8px; }
+  .ch-btn-primary.sm { padding: 7px 11px; font-size: 12px; white-space: nowrap; }
+}

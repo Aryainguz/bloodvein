@@ -20,6 +20,7 @@ pub struct CliConfig {
     pub retry: vein.model.RetryConfig,
     pub checkpoint_path: str,
     pub create_table: bool,
+    pub workers: u64,
     pub dry_run: bool,
     pub show_help: bool,
     pub show_version: bool,
@@ -73,6 +74,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         retry: retry,
         checkpoint_path: ckpt,
         create_table: false,
+        workers: std.num.parse_u64(env_or("VEIN_WORKERS", "1")) catch { std.Malformed { .. } | std.Overflow { .. } => 1 },
         dry_run: false,
         show_help: false,
         show_version: false,
@@ -110,6 +112,9 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         } else if a == "--schema" && i + 1 < n {
             i += 1
             cfg.batch.schema = vein.model.parse_schema_mode(args[i])
+        } else if a == "--workers" && i + 1 < n {
+            i += 1
+            cfg.workers = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
         } else if a == "--dry-run" {
             cfg.dry_run = true
         } else if a == "--match-any" {
@@ -218,7 +223,8 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
   --format json|rowbinary        Wire format (default: json)\n")?
     print_out("  --compression none|gzip|lz4    Batch compression (default: gzip)\n")?
     print_out("  --batch-rows N                 Max rows per batch (default: 10000)\n")?
-    print_out("  --batch-bytes N                Max uncompressed bytes per batch (default: 4194304)\n")?
+    print_out("  --batch-bytes N                Max uncompressed bytes per batch (default: 4194304)
+  --workers N                    Parallel parse/filter/encode workers (0=auto cores, default: 1)\n")?
     print_out("  --min-status N                 Filter minimum HTTP status\n")?
     print_out("  --min-latency N                Filter minimum latency_ms\n")?
     print_out("  --min-severity LVL             Filter minimum severity (info|warn|error|fatal)\n")?

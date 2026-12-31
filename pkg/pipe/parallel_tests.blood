@@ -1,0 +1,40 @@
+namespace vein.pipe
+
+test "parallel pipeline produces byte-for-byte identical ordered output across 1, 2, 4, and 8 workers" {
+    provide { std.tasks.PoolTasks } {
+        let buf = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < 400 {
+            let status: i64 = if (i % 2) == 0 { 500 } else { 200 }
+            let line = "{\"ts\":1767150000000,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t$i\",\"status\":$status,\"latency_ms\":120,\"user_email\":\"user$i@example.com\",\"path\":\"/v1/pay\",\"msg\":\"err $i for user$i@example.com\"}\n"
+            buf.push_str(line)
+            i += 1
+        }
+        let fcfg = vein.model.FilterConfig {
+            min_status: 400,
+            min_latency_ms: 0,
+            min_severity: 0,
+            include_pattern: "",
+            exclude_pattern: "",
+            match_any: false,
+        }
+        let policy = vein.model.default_redact_policy()
+
+        let out1 = std.bytes.Bytes.new()
+        let s1 = vein.model.empty_stats()
+        let m1 = process_buffer_parallel(buf.view_of(), 1, fcfg, policy, vein.model.WireFormat.RowBinary, vein.model.SchemaMode.ClickStack, mut out1, mut s1)
+        assert m1 == 200
+        assert s1.lines_read == 400
+        assert s1.lines_dropped == 200
+
+        for w in [2u64, 4, 8] {
+            let outw = std.bytes.Bytes.new()
+            let sw = vein.model.empty_stats()
+            let mw = process_buffer_parallel(buf.view_of(), w, fcfg, policy, vein.model.WireFormat.RowBinary, vein.model.SchemaMode.ClickStack, mut outw, mut sw)
+            assert mw == m1
+            assert sw == s1
+            assert outw.len() == out1.len()
+            assert std.bytes.eq(outw.view_of(), out1.view_of())
+        }
+    }
+}

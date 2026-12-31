@@ -1,0 +1,182 @@
+namespace chvein.tail
+
+priv fn encode_otel_row_into(
+    row: chvein.model.OtelLogRow,
+    format: chvein.model.WireFormat,
+    schema: chvein.model.SchemaMode,
+    mut out: std.bytes.Bytes,
+) {
+    match schema {
+        chvein.model.SchemaMode.ClickStack => chvein.pipe.encode_otel_log(row, format, mut out),
+        chvein.model.SchemaMode.Compact => {
+            let compact = chvein.model.ClickStackLog {
+                Timestamp: row.Timestamp,
+                SeverityText: row.SeverityText.clone(),
+                SeverityNumber: row.SeverityNumber,
+                ServiceName: row.ServiceName.clone(),
+                TraceId: row.TraceId.clone(),
+                SpanId: row.SpanId.clone(),
+                StatusCode: 0,
+                LatencyMs: 0,
+                Path: "",
+                Body: row.Body.clone(),
+                LogAttributes: "{}",
+            }
+            chvein.pipe.encode_log(compact, format, mut out)
+        },
+    }
+}
+
+priv fn header_contains_ci(hdrs: [u8], needle: str) -> bool {
+    let text = std.text.from_utf8_slice(hdrs) catch { std.Malformed { .. } => return false }
+    std.text.ascii_lower_str(text).contains(needle)
+}
+
+// Extract the Content-Encoding header value (lowercased, trimmed), if present.
+priv fn extract_content_encoding(hdrs: [u8]) -> Option<str> {
+    let text = std.text.from_utf8_slice(hdrs) catch { std.Malformed { .. } => return .None }
+    for line in text.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-encoding:") {
+            let rest = lower[17..lower.len()].trim()
+            return .Some(rest.clone())
+        }
+    }
+    .None
+}
+
+priv struct LocalEncodedOtlp {
+    pub encoded: Vec<u8>,
+    pub rows_in: u64,
+    pub rows_out: u64,
+    pub rows_dropped: u64,
+    pub bytes_in: u64,
+    pub is_protobuf: bool,
+}
+
+// Pure, LOCK-FREE OTLP HTTP request decoder + filter + PII redactor + wire encoder.
+priv fn decode_and_encode_otlp_local(
+    headers_raw: [u8],
+    body: [u8],
+    max_body_bytes: u64,
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    format: chvein.model.WireFormat,
+    schema: chvein.model.SchemaMode,
+) -> Result<LocalEncodedOtlp, (u16, str)> {
+    if body.len() > max_body_bytes {
+        return .Err((413, "{\"error\":\"payload too large\"}\n"))
+    }
+    let is_proto_hdr = header_contains_ci(headers_raw, "application/x-protobuf")
+    let is_json_hdr = header_contains_ci(headers_raw, "application/json")
+    let ce = extract_content_encoding(headers_raw)
+    let is_gzip_hdr = match ce {
+        .Some(enc) => {
+            if enc == "gzip" || enc == "x-gzip" {
+                true
+            } else if enc == "identity" || enc.len() == 0 {
+                false
+            } else {
+                return .Err((415, "{\"error\":\"unsupported content-encoding\"}\n"))
+            }
+        },
+        .None => is_gzip_magic(body),
+    }
+
+    let raw_expanded: Vec<u8> = if is_gzip_hdr {
+        decompress_gzip_bounded(body, max_body_bytes) catch {
+            OtlpError.PayloadTooLarge { .. } => return .Err((413, "{\"error\":\"decompressed payload too large\"}\n")),
+            OtlpError.EmptyPayload | OtlpError.DecompressError { .. } | OtlpError.InvalidJson { .. } | OtlpError.InvalidProtobuf { .. } =>
+                return .Err((400, "{\"error\":\"invalid gzip body\"}\n")),
+        }
+    } else {
+        body.to_vec()
+    }
+
+    let payload = raw_expanded.view_of()
+    let use_protobuf = if is_proto_hdr { true } else if is_json_hdr { false } else { !is_likely_json(payload) }
+    let local_out = std.bytes.Bytes.with_capacity(payload.len() * 2 + 256)
+
+    if use_protobuf {
+        let lstats = chvein.model.empty_stats()
+        let rows_res = try { decode_otlp_protobuf(payload, filter, policy, mut lstats)? }
+        match rows_res {
+            .Ok(rows) => {
+                let out_cnt: u64 = 0
+                for row in rows {
+                    encode_otel_row_into(row, format, schema, mut local_out)
+                    out_cnt += 1
+                }
+                return .Ok(LocalEncodedOtlp {
+                    encoded: std.bytes.Bytes.into_vec(move local_out),
+                    rows_in: lstats.lines_read,
+                    rows_out: out_cnt,
+                    rows_dropped: lstats.lines_dropped,
+                    bytes_in: lstats.bytes_in,
+                    is_protobuf: true,
+                })
+            },
+            .Err(OtlpError.PayloadTooLarge { .. }) => return .Err((413, "{\"error\":\"payload too large\"}\n")),
+            .Err(_) => return .Err((400, "{\"error\":\"invalid OTLP protobuf payload\"}\n")),
+        }
+    }
+
+    // OTLP JSON path
+    if payload.len() == 0 {
+        return .Err((400, "{\"error\":\"empty OTLP JSON payload\"}\n"))
+    }
+    let req = std.json.decode_bytes<OtlpExportLogsRequest>(payload) catch {
+        std.json.Bad { .. } => return .Err((400, "{\"error\":\"invalid OTLP JSON payload\"}\n"))
+    }
+    let r_in: u64 = 0
+    let r_out: u64 = 0
+    let r_drop: u64 = 0
+    if req.resourceLogs is .Some(rls) {
+        for rl in rls {
+            let svc = extract_service_name(rl.resource)
+            if rl.scopeLogs is .Some(sls) {
+                for sl in sls {
+                    if sl.logRecords is .Some(recs) {
+                        for rec in recs {
+                            r_in += 1
+                            let ts: i64 = if rec.timeUnixNano is .Some(tstr) {
+                                std.num.parse_i64(tstr) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                            } else { 0 }
+                            let sev_num: u8 = rec.severityNumber ?? 9
+                            let sev_txt = (rec.severityText ?? chvein.model.severity_text(chvein.model.Severity.Info)).clone()
+                            let raw_body = if rec.body is .Some(b) { b.stringValue ?? "" } else { "" }
+                            let safe_body = chvein.pipe.redact_text(raw_body, policy)
+                            let log = chvein.model.ClickStackLog {
+                                Timestamp: ts,
+                                SeverityText: sev_txt,
+                                SeverityNumber: sev_num,
+                                ServiceName: svc.clone(),
+                                TraceId: (rec.traceId ?? "").clone(),
+                                SpanId: (rec.spanId ?? "").clone(),
+                                StatusCode: 0,
+                                LatencyMs: 0,
+                                Path: "",
+                                Body: safe_body,
+                                LogAttributes: "{}",
+                            }
+                            if !filter.matches(log) {
+                                r_drop += 1
+                                continue
+                            }
+                            encode_otel_row_into(chvein.model.to_otel_log_row(log), format, schema, mut local_out)
+                            r_out += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(LocalEncodedOtlp {
+        encoded: std.bytes.Bytes.into_vec(move local_out),
+        rows_in: r_in,
+        rows_out: r_out,
+        rows_dropped: r_drop,
+        bytes_in: payload.len(),
+        is_protobuf: false,
+    })
+}

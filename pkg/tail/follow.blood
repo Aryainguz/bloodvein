@@ -1,0 +1,109 @@
+namespace chvein.tail
+
+// Poll all configured tail_files once: follows appends, inode/dev rotation, and truncation.
+pub fn poll_tail_files_shared(
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let targets: Vec<TailCursor> = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+        let out: Vec<TailCursor> = []
+        for c in st.cursors {
+            out.push(TailCursor { path: c.path.clone(), offset: c.offset, inode: c.inode, dev: c.dev })
+        }
+        out
+    })
+
+    let idx: u64 = 0
+    while idx < targets.len() {
+        let path = targets[idx].path
+        let offset = targets[idx].offset
+        let prev_inode = targets[idx].inode
+        let prev_dev = targets[idx].dev
+        let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            idx += 1
+            continue
+        }
+        let meta = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { .. } => {
+                idx += 1
+                continue
+            }
+        }
+        let total = meta.len
+        let rotated = (prev_inode != 0 && prev_dev != 0 && (meta.inode != prev_inode || meta.dev != prev_dev)) || offset > total
+        if rotated {
+            log_event("info", "file_rotated_or_truncated", "path=$path old_offset=$offset new_size=$total")
+            offset = 0
+        }
+        if offset >= total {
+            idx += 1
+            continue
+        }
+        let avail = total - offset
+        let to_read = if avail > 2097152 { 2097152 } else { avail }
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let chunk = std.sys.Fs.read_exact_at(fd, offset, to_read)?
+        let v = chunk.view_of()
+        let cut: u64 = 0
+        let k = v.len()
+        while k > 0 {
+            k -= 1
+            if v[k] == 10 {
+                cut = k + 1
+                break
+            }
+        }
+        if cut > 0 {
+            let new_off = offset + cut
+            let cur_idx = idx
+            let new_ino = meta.inode
+            let new_dev = meta.dev
+            std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+                let rejected = chvein.sink.RejectedLines.new(st.cfg.retry.dlq_path)
+                let pos: u64 = 0
+                while pos < cut {
+                    let ls = pos
+                    while pos < cut && v[pos] != 10 { pos += 1 }
+                    let le = if pos > ls && v[pos - 1] == 13 { pos - 1 } else { pos }
+                    if pos < cut && v[pos] == 10 { pos += 1 }
+                    if le > ls {
+                        let prev_in = st.stats.lines_read
+                        let prev_drop = st.stats.lines_dropped
+                        let prev_mal = st.stats.lines_malformed
+                        let emitted = chvein.pipe.process_line_with_schema(
+                            v[ls..le],
+                            st.filter,
+                            st.cfg.policy,
+                            st.cfg.batch.format,
+                            st.cfg.batch.schema,
+                            mut st.buf,
+                            mut st.stats,
+                        )
+                        st.metrics.rows_in += st.stats.lines_read - prev_in
+                        st.metrics.rows_dropped += st.stats.lines_dropped - prev_drop
+                        st.metrics.rows_malformed += st.stats.lines_malformed - prev_mal
+                        if st.stats.lines_malformed != prev_mal && rejected.dir.len() > 0 {
+                            rejected.add(v[ls..le], st.cfg.policy)?
+                        }
+                        if emitted {
+                            st.pending_rows += 1
+                            st.metrics.rows_out += 1
+                            if st.cfg.policy.redact_emails || st.cfg.policy.redact_bearer_tokens || st.cfg.policy.redact_api_keys {
+                                st.metrics.rows_redacted += 1
+                            }
+                        }
+                    }
+                }
+                rejected.flush()?
+                if cur_idx < st.cursors.len() {
+                    st.cursors[cur_idx].offset = new_off
+                    st.cursors[cur_idx].inode = new_ino
+                    st.cursors[cur_idx].dev = new_dev
+                }
+                st.metrics.queue_depth = st.pending_rows + st.in_flight_rows
+            })
+        }
+        idx += 1
+    }
+}

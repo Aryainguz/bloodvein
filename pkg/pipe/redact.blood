@@ -222,3 +222,21 @@ pub fn redact_text(input: str, policy: chvein.model.RedactPolicy) -> str {
     }
     cur
 }
+
+priv fn is_sensitive_attr_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    lower.contains("email") || lower.contains("password") || lower.contains("token")
+        || lower.contains("secret") || lower.contains("api_key") || lower.contains("apikey")
+        || lower.contains("ssn") || lower.contains("card")
+}
+
+// Redact one attribute value: sensitive keys are masked whole, other values go through redact_text.
+pub fn redact_attr_value(key: str, value: str, policy: chvein.model.RedactPolicy) -> str {
+    if !(policy.redact_emails || policy.redact_bearer_tokens || policy.redact_api_keys) {
+        return value.clone()
+    }
+    if is_sensitive_attr_key(key) && value.len() > 0 {
+        return policy.replacement.clone()
+    }
+    redact_text(value, policy)
+}

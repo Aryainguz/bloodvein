@@ -202,25 +202,9 @@ priv fn decode_key_value(buf: [u8], start: u64, end: u64, depth: u64) -> chvein.
     chvein.model.KvPair { key: k, value: v }
 }
 
-priv fn is_sensitive_attr_key(key: str) -> bool {
-    let lower = std.text.ascii_lower_str(key)
-    lower.contains("email") || lower.contains("password") || lower.contains("token")
-        || lower.contains("secret") || lower.contains("api_key") || lower.contains("apikey")
-        || lower.contains("ssn") || lower.contains("card")
-}
-
 priv fn redact_kv(move kv: chvein.model.KvPair, policy: chvein.model.RedactPolicy) -> chvein.model.KvPair {
-    let any_redact = policy.redact_emails || policy.redact_bearer_tokens || policy.redact_api_keys
-    if !any_redact {
-        return kv
-    }
-    if is_sensitive_attr_key(kv.key) && kv.value.len() > 0 {
-        return chvein.model.KvPair { key: kv.key, value: policy.replacement.clone() }
-    }
-    chvein.model.KvPair {
-        key: kv.key,
-        value: chvein.pipe.redact_text(kv.value, policy),
-    }
+    let safe = chvein.pipe.redact_attr_value(kv.key, kv.value, policy)
+    chvein.model.KvPair { key: kv.key, value: safe }
 }
 
 priv fn sev_text_from_num(n: u8) -> str {

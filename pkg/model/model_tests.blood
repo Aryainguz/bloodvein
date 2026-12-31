@@ -1,0 +1,31 @@
+namespace vein.model
+
+test "severity parsing and otel numbering" {
+    assert parse_severity("error") == Severity.Error
+    assert parse_severity("ERR") == Severity.Error
+    assert parse_severity("Warning") == Severity.Warn
+    assert parse_severity("FATAL") == Severity.Fatal
+    assert parse_severity("unknown") == Severity.Info
+
+    assert severity_number(Severity.Trace) == 1
+    assert severity_number(Severity.Info) == 9
+    assert severity_number(Severity.Warn) == 13
+    assert severity_number(Severity.Error) == 17
+    assert severity_number(Severity.Fatal) == 21
+    assert severity_text(Severity.Error) == "ERROR"
+}
+
+test "wire format and compression names" {
+    assert wire_format_name(WireFormat.JsonEachRow) == "JSONEachRow"
+    assert wire_format_name(WireFormat.RowBinary) == "RowBinary"
+    assert compression_encoding(Compression.None) == "identity"
+    assert compression_encoding(Compression.Gzip) == "gzip"
+    assert compression_encoding(Compression.Lz4) == "lz4"
+}
+
+test "retryable error classification" {
+    assert is_retryable(SinkError.Transient { status: 503, detail: "overloaded" })
+    assert is_retryable(SinkError.Transport { detail: "connection reset" })
+    assert !is_retryable(SinkError.Permanent { status: 400, detail: "bad schema" })
+    assert !is_retryable(SinkError.Encode { detail: "invalid utf8" })
+}

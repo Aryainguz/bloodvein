@@ -1,3 +1,237 @@
 namespace vein.model
 
-pub fn version() -> str { "0.1.0" }
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+}
+
+pub fn severity_number(s: Severity) -> u8 {
+    match s {
+        Severity.Trace => 1,
+        Severity.Debug => 5,
+        Severity.Info => 9,
+        Severity.Warn => 13,
+        Severity.Error => 17,
+        Severity.Fatal => 21,
+    }
+}
+
+pub fn severity_text(s: Severity) -> str {
+    match s {
+        Severity.Trace => "TRACE",
+        Severity.Debug => "DEBUG",
+        Severity.Info => "INFO",
+        Severity.Warn => "WARN",
+        Severity.Error => "ERROR",
+        Severity.Fatal => "FATAL",
+    }
+}
+
+pub fn parse_severity(raw: str) -> Severity {
+    let lower = std.text.ascii_lower_str(raw)
+    match lower {
+        "trace" | "trc" => Severity.Trace,
+        "debug" | "dbg" => Severity.Debug,
+        "warn" | "warning" => Severity.Warn,
+        "error" | "err" => Severity.Error,
+        "fatal" | "crit" | "critical" | "panic" => Severity.Fatal,
+        _ => Severity.Info,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireFormat {
+    JsonEachRow,
+    RowBinary,
+}
+
+pub fn wire_format_name(f: WireFormat) -> str {
+    match f {
+        WireFormat.JsonEachRow => "JSONEachRow",
+        WireFormat.RowBinary => "RowBinary",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    None,
+    Gzip,
+    Lz4,
+}
+
+pub fn compression_encoding(c: Compression) -> str {
+    match c {
+        Compression.None => "identity",
+        Compression.Gzip => "gzip",
+        Compression.Lz4 => "lz4",
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct ClickStackLog {
+    pub Timestamp: i64,
+    pub SeverityText: str,
+    pub SeverityNumber: u8,
+    pub ServiceName: str,
+    pub TraceId: str,
+    pub SpanId: str,
+    pub StatusCode: i64,
+    pub LatencyMs: i64,
+    pub Path: str,
+    pub Body: str,
+    pub LogAttributes: str,
+}
+
+pub struct FilterConfig {
+    pub min_status: i64,
+    pub min_latency_ms: i64,
+    pub min_severity: u8,
+    pub include_pattern: str,
+    pub exclude_pattern: str,
+    pub match_any: bool,
+}
+
+pub fn default_filter_config() -> FilterConfig {
+    FilterConfig {
+        min_status: 0,
+        min_latency_ms: 0,
+        min_severity: 0,
+        include_pattern: "",
+        exclude_pattern: "",
+        match_any: false,
+    }
+}
+
+pub struct RedactPolicy {
+    pub redact_emails: bool,
+    pub redact_bearer_tokens: bool,
+    pub redact_api_keys: bool,
+    pub replacement: str,
+}
+
+pub fn default_redact_policy() -> RedactPolicy {
+    RedactPolicy {
+        redact_emails: true,
+        redact_bearer_tokens: true,
+        redact_api_keys: true,
+        replacement: "[REDACTED]",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct BatchConfig {
+    pub max_rows: u64,
+    pub max_bytes: u64,
+    pub flush_interval_ms: u64,
+    pub format: WireFormat,
+    pub compression: Compression,
+    pub gzip_level: u8,
+}
+
+pub fn default_batch_config() -> BatchConfig {
+    BatchConfig {
+        max_rows: 10000,
+        max_bytes: 4194304,
+        flush_interval_ms: 1000,
+        format: WireFormat.JsonEachRow,
+        compression: Compression.Gzip,
+        gzip_level: 6,
+    }
+}
+
+pub struct RetryConfig {
+    pub max_retries: u64,
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub dlq_path: str,
+}
+
+pub fn default_retry_config() -> RetryConfig {
+    RetryConfig {
+        max_retries: 3,
+        base_backoff_ms: 100,
+        max_backoff_ms: 5000,
+        dlq_path: "",
+    }
+}
+
+pub struct ClickHouseConfig {
+    pub endpoint: str,
+    pub database: str,
+    pub table: str,
+    pub user: str,
+    pub password: str,
+    pub timeout_ms: u64,
+}
+
+pub fn default_clickhouse_config() -> ClickHouseConfig {
+    ClickHouseConfig {
+        endpoint: "http://127.0.0.1:8123",
+        database: "default",
+        table: "otel_logs",
+        user: "default",
+        password: "",
+        timeout_ms: 10000,
+    }
+}
+
+@derive(Eq)
+pub struct PipeStats {
+    pub lines_read: u64,
+    pub lines_parsed: u64,
+    pub lines_malformed: u64,
+    pub lines_matched: u64,
+    pub lines_dropped: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub bytes_compressed: u64,
+    pub batches_sent: u64,
+    pub batches_retried: u64,
+    pub batches_dlq: u64,
+}
+
+pub fn empty_stats() -> PipeStats {
+    PipeStats {
+        lines_read: 0,
+        lines_parsed: 0,
+        lines_malformed: 0,
+        lines_matched: 0,
+        lines_dropped: 0,
+        bytes_in: 0,
+        bytes_out: 0,
+        bytes_compressed: 0,
+        batches_sent: 0,
+        batches_retried: 0,
+        batches_dlq: 0,
+    }
+}
+
+@derive(Eq, Show)
+pub enum SinkError {
+    Transient { status: u16, detail: str },
+    Permanent { status: u16, detail: str },
+    Transport { detail: str },
+    Encode { detail: str },
+}
+
+pub fn is_retryable(err: SinkError) -> bool {
+    match err {
+        SinkError.Transient { .. } => true,
+        SinkError.Transport { .. } => true,
+        SinkError.Permanent { .. } => false,
+        SinkError.Encode { .. } => false,
+    }
+}
+
+pub struct EncodedBatch {
+    pub row_count: u64,
+    pub raw_bytes: u64,
+    pub payload: Vec<u8>,
+    pub format: WireFormat,
+    pub compression: Compression,
+}

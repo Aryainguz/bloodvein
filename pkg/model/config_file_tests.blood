@@ -86,6 +86,7 @@ test "check-config output reads back as the same configuration" {
     cfg.policy.extra_keys = ["employee_id", "iban"]
     cfg.tail_files = ["/a,b"]
     cfg.batch.format = WireFormat.JsonEachRow
+    cfg.batch.raw_text = true
     let text = render_config(cfg)
     assert render_config(parse_toml_config(text)?) == text
 }

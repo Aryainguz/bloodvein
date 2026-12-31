@@ -37,9 +37,9 @@ pub fn parse_severity(raw: str) -> Severity {
     match lower {
         "trace" | "trc" | "verbose" => Severity.Trace,
         "debug" | "dbg" => Severity.Debug,
-        "warn" | "warning" => Severity.Warn,
+        "warn" | "warning" | "wrn" => Severity.Warn,
         "error" | "err" => Severity.Error,
-        "fatal" | "crit" | "critical" | "panic" | "alert" | "emerg" | "emergency" => Severity.Fatal,
+        "fatal" | "crit" | "critical" | "panic" | "alert" | "emerg" | "emergency" | "dpanic" => Severity.Fatal,
         _ => Severity.Info,
     }
 }
@@ -204,9 +204,6 @@ pub fn to_otel_log_row(log: ClickStackLog) -> OtelLogRow {
     if log.Path.len() > 0 {
         attrs.push(KvPair { key: "url.path", value: log.Path.clone() })
     }
-    if log.LogAttributes.len() > 0 && log.LogAttributes != "{}" {
-        attrs.push(KvPair { key: "raw.attributes", value: log.LogAttributes.clone() })
-    }
     let res_attrs: Vec<KvPair> = []
     if log.ServiceName.len() > 0 {
         res_attrs.push(KvPair { key: "service.name", value: log.ServiceName.clone() })
@@ -279,6 +276,8 @@ pub struct BatchConfig {
     pub compression: Compression,
     pub gzip_level: u8,
     pub schema: SchemaMode = SchemaMode.ClickStack,
+    // Accept lines that are not JSON as plain text bodies instead of counting them malformed.
+    pub raw_text: bool = false,
 }
 
 pub fn default_batch_config() -> BatchConfig {

@@ -6,19 +6,19 @@ pub struct ByteRange {
     pub end: u64,
 }
 
-pub struct ChunkOutput {
-    pub encoded: Vec<u8>,
-    pub lines_read: u64,
-    pub lines_parsed: u64,
-    pub lines_malformed: u64,
-    pub lines_matched: u64,
-    pub lines_dropped: u64,
-    pub bytes_in: u64,
-    pub bytes_out: u64,
+priv struct ChunkOutput {
+    pub encoded: std.bytes.Bytes,
+    pub rejected: std.bytes.Bytes,
+    pub stats: chvein.model.PipeStats,
 }
 
 // O(workers) newline-aligned byte-range splitter: ZERO buffer copies, ZERO per-line Vec allocs.
-pub fn split_ranges_newline(data: [u8], workers: u64) -> Vec<ByteRange> {
+// Never divides a record a container runtime split over consecutive lines.
+pub fn split_ranges_newline(
+    data: [u8],
+    workers: u64,
+    policy: chvein.model.RedactPolicy,
+) -> Vec<ByteRange> needs { std.sys.Clock } {
     let n = data.len()
     if n == 0 {
         return []
@@ -29,76 +29,49 @@ pub fn split_ranges_newline(data: [u8], workers: u64) -> Vec<ByteRange> {
     }
     let ranges: Vec<ByteRange> = Vec.with_capacity(w)
     let start: u64 = 0
-    let c: u64 = 0
-    while c < w && start < n {
-        if c + 1 == w {
-            ranges.push(ByteRange { start: start, end: n })
+    for c in 1..w {
+        let target = (c * n) / w
+        let cut = next_line_start(data, if target <= start { start } else { target })
+        while cut < n && ends_in_open_record(data[start..cut], policy) {
+            cut = next_line_start(data, cut)
+        }
+        if cut >= n {
             break
         }
-        let target = ((c + 1) * n) / w
-        let cut = if target <= start { start } else { target }
-        while cut < n && data[cut] != 10 {
-            cut += 1
-        }
-        if cut < n && data[cut] == 10 {
-            cut += 1
-        }
-        if cut > start {
-            ranges.push(ByteRange { start: start, end: cut })
-            start = cut
-        }
-        c += 1
+        ranges.push(ByteRange { start: start, end: cut })
+        start = cut
     }
+    ranges.push(ByteRange { start: start, end: n })
     ranges
 }
 
-// Process a contiguous newline-aligned byte slice directly without copying input lines.
-pub fn process_slice(
-    data: [u8],
-    filter_cfg: chvein.model.FilterConfig,
-    policy: chvein.model.RedactPolicy,
-    format: chvein.model.WireFormat,
-    schema: chvein.model.SchemaMode,
-) -> ChunkOutput needs { std.sys.Clock } {
-    let compiled = compile_filter(filter_cfg) catch {
-        regex.Refused { .. } => return ChunkOutput {
-            encoded: [],
-            lines_read: 0,
-            lines_parsed: 0,
-            lines_malformed: 0,
-            lines_matched: 0,
-            lines_dropped: 0,
-            bytes_in: 0,
-            bytes_out: 0,
-        }
-    }
-    let out = std.bytes.Bytes.with_capacity(data.len())
-    let stats = chvein.model.empty_stats()
-    let pos: u64 = 0
+priv fn next_line_start(data: [u8], from: u64) -> u64 {
     let n = data.len()
-    while pos < n {
-        let ls = pos
-        while pos < n && data[pos] != 10 {
-            pos += 1
-        }
-        let le = if pos > ls && data[pos - 1] == 13 { pos - 1 } else { pos }
-        if pos < n && data[pos] == 10 {
-            pos += 1
-        }
-        if le > ls {
-            let _ = process_line_with_schema(data[ls..le], compiled, policy, format, schema, mut out, mut stats)
-        }
+    let nl = std.bytes.find_byte(data, from, n, 10)
+    if nl < n { nl + 1 } else { n }
+}
+
+// Process a contiguous newline-aligned byte slice directly without copying input lines.
+priv fn process_slice(data: [u8], filter: CompiledFilter, opts: LineOptions) -> ChunkOutput needs { std.sys.Clock } {
+    let r = ChunkOutput {
+        encoded: std.bytes.Bytes.with_capacity(data.len()),
+        rejected: std.bytes.Bytes.new(),
+        stats: chvein.model.empty_stats(),
     }
-    ChunkOutput {
-        encoded: std.bytes.Bytes.into_vec(move out),
-        lines_read: stats.lines_read,
-        lines_parsed: stats.lines_parsed,
-        lines_malformed: stats.lines_malformed,
-        lines_matched: stats.lines_matched,
-        lines_dropped: stats.lines_dropped,
-        bytes_in: stats.bytes_in,
-        bytes_out: stats.bytes_out,
-    }
+    let state = LineState.at(0)
+    let used = process_lines(data, LineLimit {}, filter, opts, mut state, mut r.encoded, mut r.rejected, mut r.stats)
+    finish_lines(data[used..data.len()], filter, opts, mut state, mut r.encoded, mut r.rejected, mut r.stats)
+    r
+}
+
+pub fn add_line_stats(mut total: chvein.model.PipeStats, part: chvein.model.PipeStats) {
+    total.lines_read += part.lines_read
+    total.lines_parsed += part.lines_parsed
+    total.lines_malformed += part.lines_malformed
+    total.lines_matched += part.lines_matched
+    total.lines_dropped += part.lines_dropped
+    total.bytes_in += part.bytes_in
+    total.bytes_out += part.bytes_out
 }
 
 // Zero-copy parallel order-preserving NDJSON parse -> filter -> redact -> encode across `workers` OS threads.
@@ -106,45 +79,20 @@ pub fn process_slice(
 pub fn process_buffer_parallel(
     data: [u8],
     workers: u64,
-    filter_cfg: chvein.model.FilterConfig,
-    policy: chvein.model.RedactPolicy,
-    format: chvein.model.WireFormat,
-    schema: chvein.model.SchemaMode,
+    filter: CompiledFilter,
+    opts: LineOptions,
     mut out: std.bytes.Bytes,
+    mut rejected: std.bytes.Bytes,
     mut stats: chvein.model.PipeStats,
-) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
+) needs { std.tasks.Tasks, std.sys.Clock } {
     let effective_workers = if workers == 0 { std.tasks.Tasks.width() } else { workers }
-    let ranges = split_ranges_newline(data, effective_workers)
-    if ranges.len() == 0 {
-        return 0
-    }
-    if ranges.len() == 1 {
-        let res = process_slice(data[ranges[0].start..ranges[0].end], filter_cfg, policy, format, schema)
-        out.push_bytes(res.encoded.view_of())
-        stats.lines_read += res.lines_read
-        stats.lines_parsed += res.lines_parsed
-        stats.lines_malformed += res.lines_malformed
-        stats.lines_matched += res.lines_matched
-        stats.lines_dropped += res.lines_dropped
-        stats.bytes_in += res.bytes_in
-        stats.bytes_out += res.bytes_out
-        return res.lines_matched
-    }
-
+    let ranges = split_ranges_newline(data, effective_workers, opts.policy)
     let results = std.tasks.par_map(ranges, |r: ByteRange| -> ChunkOutput {
-        process_slice(data[r.start..r.end], filter_cfg, policy, format, schema)
+        process_slice(data[r.start..r.end], filter, opts)
     })
-    let matched: u64 = 0
     for res in results {
         out.push_bytes(res.encoded.view_of())
-        stats.lines_read += res.lines_read
-        stats.lines_parsed += res.lines_parsed
-        stats.lines_malformed += res.lines_malformed
-        stats.lines_matched += res.lines_matched
-        stats.lines_dropped += res.lines_dropped
-        stats.bytes_in += res.bytes_in
-        stats.bytes_out += res.bytes_out
-        matched += res.lines_matched
+        rejected.push_bytes(res.rejected.view_of())
+        add_line_stats(mut stats, res.stats)
     }
-    matched
 }

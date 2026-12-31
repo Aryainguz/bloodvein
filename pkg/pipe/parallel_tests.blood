@@ -18,23 +18,48 @@ test "parallel pipeline produces byte-for-byte identical ordered output across 1
             exclude_pattern: "",
             match_any: false,
         }
-        let policy = chvein.model.default_redact_policy()
+        let f = compile_filter(fcfg)?
+        let batch = chvein.model.default_batch_config()
+        batch.format = chvein.model.WireFormat.RowBinary
+        let opts = LineOptions.new(batch, chvein.model.default_redact_policy(), "")
+        let rejected = std.bytes.Bytes.new()
 
         let out1 = std.bytes.Bytes.new()
         let s1 = chvein.model.empty_stats()
-        let m1 = process_buffer_parallel(buf.view_of(), 1, fcfg, policy, chvein.model.WireFormat.RowBinary, chvein.model.SchemaMode.ClickStack, mut out1, mut s1)
-        assert m1 == 200
+        process_buffer_parallel(buf.view_of(), 1, f, opts, mut out1, mut rejected, mut s1)
+        assert s1.lines_matched == 200
         assert s1.lines_read == 400
         assert s1.lines_dropped == 200
 
         for w in [2u64, 4, 8] {
             let outw = std.bytes.Bytes.new()
             let sw = chvein.model.empty_stats()
-            let mw = process_buffer_parallel(buf.view_of(), w, fcfg, policy, chvein.model.WireFormat.RowBinary, chvein.model.SchemaMode.ClickStack, mut outw, mut sw)
-            assert mw == m1
+            process_buffer_parallel(buf.view_of(), w, f, opts, mut outw, mut rejected, mut sw)
             assert sw == s1
             assert outw.len() == out1.len()
             assert std.bytes.eq(outw.view_of(), out1.view_of())
+        }
+    }
+}
+
+test "worker ranges never divide a split container record" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let part = std.text.from_utf8(Vec.filled(6000, 97u8))?
+        let input = std.bytes.Bytes.new()
+        for i in 0..20 {
+            for _ in 0..5 {
+                input.push_str("2025-12-31T08:40:00Z stdout P $part\n")
+            }
+            input.push_str("2025-12-31T08:40:00Z stdout F end $i\n")
+        }
+        let f = compile_filter(chvein.model.default_filter_config())?
+        let opts = LineOptions.new(chvein.model.default_batch_config(), chvein.model.default_redact_policy(), "")
+        for w in [1u64, 3, 8, 64] {
+            let out = std.bytes.Bytes.new()
+            let rejected = std.bytes.Bytes.new()
+            let stats = chvein.model.empty_stats()
+            process_buffer_parallel(input.view_of(), w, f, opts, mut out, mut rejected, mut stats)
+            assert stats.lines_read == 20
         }
     }
 }

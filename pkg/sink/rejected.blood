@@ -2,6 +2,7 @@ namespace chvein.sink
 
 // Malformed input lines are saved as raw NDJSON, separate from encoded .dlq batches.
 // dlq-replay ignores these files; correct the lines and ship them again.
+// `buf` is filled by chvein.pipe, which redacts each line and ends it with a newline.
 pub struct RejectedLines {
     pub dir: str,
     pub buf: std.bytes.Bytes,
@@ -12,21 +13,7 @@ pub fn RejectedLines.new(dir: str) -> RejectedLines {
     RejectedLines { dir: dir.clone(), buf: std.bytes.Bytes.new(), seq: 0 }
 }
 
-pub fn RejectedLines.add(
-    mut r: RejectedLines,
-    line: [u8],
-    policy: chvein.model.RedactPolicy,
-) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    if r.dir.len() == 0 {
-        return
-    }
-    chvein.pipe.redact_bytes(line, policy, mut r.buf)
-    r.buf.push_byte(10)
-    if r.buf.len() >= 1048576 {
-        r.flush()?
-    }
-}
-
+// A failed write keeps the lines buffered, so the caller can try again.
 pub fn RejectedLines.flush(
     mut r: RejectedLines,
 ) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {

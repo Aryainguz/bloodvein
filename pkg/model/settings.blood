@@ -31,6 +31,7 @@ pub enum Setting {
     Include,
     Exclude,
     NoRedact,
+    RawText,
 }
 
 // One layer of explicitly given settings: .None means "not given, keep what the layer below says".
@@ -62,6 +63,7 @@ pub struct Overrides {
     include_pattern: Option<str> = .None,
     exclude_pattern: Option<str> = .None,
     no_redact: bool = false,
+    raw_text: Option<bool> = .None,
     // Added to the files of the layers below, not a replacement for them.
     tail_files: Vec<str> = [],
 }
@@ -130,6 +132,7 @@ pub fn Overrides.set(mut o: Overrides, setting: Setting, raw: str) fails { Confi
         Setting.Include => o.include_pattern = .Some(raw.clone()),
         Setting.Exclude => o.exclude_pattern = .Some(raw.clone()),
         Setting.NoRedact => o.no_redact = true,
+        Setting.RawText => o.raw_text = .Some(true),
     }
 }
 
@@ -151,6 +154,7 @@ pub fn Overrides.apply(move o: Overrides, mut cfg: ServeConfig) {
     put(mut cfg.batch.max_rows, move o.batch_rows)
     put(mut cfg.batch.max_bytes, move o.batch_bytes)
     put(mut cfg.batch.flush_interval_ms, move o.flush_ms)
+    put(mut cfg.batch.raw_text, move o.raw_text)
     put(mut cfg.workers, move o.workers)
     put(mut cfg.create_table, move o.create_table)
     put(mut cfg.host, move o.host)
@@ -233,6 +237,7 @@ pub fn render_config(cfg: ServeConfig) -> str {
         "compression = \"$compression\"",
         "schema = \"${schema_mode_name(cfg.batch.schema)}\"",
         "gzip_level = ${cfg.batch.gzip_level}",
+        "raw_text = ${cfg.batch.raw_text}",
         "",
         "[filter]",
         "min_status = ${cfg.filter.min_status}",

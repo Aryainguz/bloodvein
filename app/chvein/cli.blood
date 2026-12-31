@@ -110,7 +110,7 @@ priv fn option_specs() -> Vec<OptionSpec> {
         OptionSpec { flag: "", value: "TOKEN", env: "CHVEIN_AUTH_TOKEN", target: .Config(.AuthToken), commands: server.clone(),
             help: "Require 'Authorization: Bearer TOKEN' on POST /v1/logs; no flag, argv is public" },
         OptionSpec { flag: "--tail", value: "FILE", env: "", target: .Config(.TailFile), commands: move server,
-            help: "NDJSON file to follow; repeatable, adds to [tail] files" },
+            help: "Log file or quoted pattern ('/var/log/*.log') to follow; repeatable, adds to [tail] files" },
 
         OptionSpec { flag: "--format", value: "NAME", env: "CHVEIN_FORMAT", target: .Config(.Format), commands: encoded.clone(),
             help: "Insert format: json or rowbinary" },
@@ -141,6 +141,9 @@ priv fn option_specs() -> Vec<OptionSpec> {
             help: "Keep a record if any filter above matches, instead of all" },
         OptionSpec { flag: "--no-redact", value: "", env: "", target: .Config(.NoRedact), commands: move pipeline,
             help: "Turn off all masking of secrets and e-mail addresses" },
+
+        OptionSpec { flag: "--raw-text", value: "", env: "", target: .Config(.RawText), commands: [Command.Ship, Command.Serve, Command.CheckConfig, Command.Bench].to_vec(),
+            help: "Keep lines that are not JSON as plain text instead of rejecting them" },
 
         OptionSpec { flag: "--checkpoint", value: "PATH", env: "CHVEIN_CHECKPOINT_PATH", target: .Config(.CheckpointPath), commands: move resumable,
             help: "Remember file positions here and resume from them" },

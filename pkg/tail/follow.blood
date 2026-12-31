@@ -1,109 +1,627 @@
 namespace chvein.tail
 
-// Poll all configured tail_files once: follows appends, inode/dev rotation, and truncation.
-pub fn poll_tail_files_shared(
-    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let targets: Vec<TailCursor> = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
-        let out: Vec<TailCursor> = []
-        for c in st.cursors {
-            out.push(TailCursor { path: c.path.clone(), offset: c.offset, inode: c.inode, dev: c.dev })
-        }
-        out
-    })
+// Enough for one line at the limit plus its newline, and the byte before it.
+const TAIL_READ_BYTES: u64 = 2097152
+// The control loop polls every 25 ms.
+const SCAN_EVERY_POLLS: u64 = 40
+const ROTATION_CHECK_EVERY_POLLS: u64 = 10
+// A process that keeps the renamed file open may still write to it for a moment.
+const QUIET_POLLS_BEFORE_SWITCH: u64 = 20
+const MISSING_CHECKS_BEFORE_CLOSE: u64 = 20
+const MAX_READS_PER_POLL: u64 = 16
+const MAX_FINISHED_MARKS: u64 = 1024
+const LOG_REPEAT_NS: u64 = 60000000000
 
-    let idx: u64 = 0
-    while idx < targets.len() {
-        let path = targets[idx].path
-        let offset = targets[idx].offset
-        let prev_inode = targets[idx].inode
-        let prev_dev = targets[idx].dev
-        let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-        if !exists {
-            idx += 1
+// One file on disk, held open so that renaming or deleting it loses nothing.
+priv linear struct Generation {
+    pub fd: std.os.Fd,
+    pub inode: u64,
+    pub dev: u64,
+    // Size when it was opened.
+    pub len: u64,
+}
+
+// One tailed path. gens[0] is being read; later entries are the files that replaced it, oldest first.
+priv linear struct TailedFile {
+    pub path: str,
+    pub gens: Vec<Generation>,
+    pub state: chvein.pipe.LineState,
+    // Size at which the last read found no complete line.
+    pub stalled_len: u64,
+    pub quiet_polls: u64,
+    pub missing_checks: u64,
+    pub paused_until: u64,
+}
+
+@derive(Copy)
+priv struct FinishedMark {
+    pub inode: u64,
+    pub dev: u64,
+    pub offset: u64,
+}
+
+priv struct LoggedProblem {
+    pub path: str,
+    pub at_ns: u64,
+}
+
+// Parsed lines of one read, committed to the shared queue in one step with the new position.
+priv struct TailCommit {
+    pub cursor: TailCursor,
+    pub rows: std.bytes.Bytes,
+    pub stats: chvein.model.PipeStats,
+}
+
+// Follows the configured files and glob patterns. Owned by the control loop, so reading and
+// parsing never hold the lock on ServiceState.
+pub linear struct Tailer {
+    priv specs: Vec<str>,
+    priv ckpt_path: str,
+    priv filter: chvein.pipe.CompiledFilter,
+    priv opts: chvein.pipe.LineOptions,
+    priv rejected: chvein.sink.RejectedLines,
+    priv files: Vec<TailedFile>,
+    priv next_file: u64,
+    priv polls: u64,
+    priv finished: Vec<FinishedMark>,
+    priv problems: Vec<LoggedProblem>,
+    // Waits here while its malformed lines cannot be written to the DLQ.
+    priv unsaved: Option<TailCommit>,
+}
+
+pub fn Tailer.new(cfg: chvein.model.ServeConfig) -> Tailer {
+    Tailer {
+        specs: cfg.tail_files.clone(),
+        ckpt_path: cfg.checkpoint_path.clone(),
+        filter: chvein.pipe.compile_filter_or_default(cfg.filter),
+        opts: chvein.pipe.LineOptions.new(cfg.batch, cfg.policy, cfg.retry.dlq_path),
+        rejected: chvein.sink.RejectedLines.new(cfg.retry.dlq_path),
+        files: Vec.new_linear<TailedFile>(),
+        next_file: 0,
+        polls: 0,
+        finished: [],
+        problems: [],
+        unsaved: .None,
+    }
+}
+
+pub fn Tailer.close(move t: Tailer) needs { std.sys.Fs } {
+    let Tailer { files, .. } = move t
+    Vec.drain_with(move files, |move f: TailedFile| { close_tailed(move f) })
+}
+
+priv fn close_tailed(move f: TailedFile) needs { std.sys.Fs } {
+    let TailedFile { gens, .. } = move f
+    Vec.drain_with(move gens, |move g: Generation| { close_generation(move g) })
+}
+
+priv fn close_generation(move g: Generation) needs { std.sys.Fs } {
+    let Generation { fd, .. } = move g
+    std.sys.Fs.close_quiet(move fd)
+}
+
+// Tailing waits while the queue is full or a batch is ready to be taken.
+priv fn tail_should_wait(st: ServiceState) -> bool {
+    is_backpressured(st)
+        || (st.cfg.batch.max_rows > 0 && st.pending_rows >= st.cfg.batch.max_rows)
+        || (st.cfg.batch.max_bytes > 0 && st.buf.len() >= st.cfg.batch.max_bytes)
+}
+
+// Read what is new in every followed file. One file's problem is logged and never stops the others.
+pub fn Tailer.poll(
+    mut t: Tailer,
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if t.unsaved.is_some() && !t.commit_unsaved(shared) {
+        return
+    }
+    if t.polls % SCAN_EVERY_POLLS == 0 {
+        t.discover()
+    }
+    let check_rotation = t.polls % ROTATION_CHECK_EVERY_POLLS == 0
+    t.polls += 1
+    let reads: u64 = 0
+    // Files that had nothing new in a row; everything is read once this covers all of them.
+    let idle: u64 = 0
+    while idle < t.files.len() {
+        if reads >= MAX_READS_PER_POLL || std.sync.Shared.with_mutex(shared, |mut st: ServiceState| tail_should_wait(st)) {
+            return
+        }
+        if t.next_file >= t.files.len() {
+            t.next_file = 0
+        }
+        let i = t.next_file
+        if t.files[i].paused_until > t.polls {
+            idle += 1
+            t.next_file += 1
             continue
         }
-        let meta = std.sys.Fs.lstat(path) catch {
-            std.sys.IoError { .. } => {
-                idx += 1
-                continue
-            }
-        }
-        let total = meta.len
-        let rotated = (prev_inode != 0 && prev_dev != 0 && (meta.inode != prev_inode || meta.dev != prev_dev)) || offset > total
-        if rotated {
-            log_event("info", "file_rotated_or_truncated", "path=$path old_offset=$offset new_size=$total")
-            offset = 0
-        }
-        if offset >= total {
-            idx += 1
-            continue
-        }
-        let avail = total - offset
-        let to_read = if avail > 2097152 { 2097152 } else { avail }
-        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let chunk = std.sys.Fs.read_exact_at(fd, offset, to_read)?
-        let v = chunk.view_of()
-        let cut: u64 = 0
-        let k = v.len()
-        while k > 0 {
-            k -= 1
-            if v[k] == 10 {
-                cut = k + 1
-                break
-            }
-        }
-        if cut > 0 {
-            let new_off = offset + cut
-            let cur_idx = idx
-            let new_ino = meta.inode
-            let new_dev = meta.dev
-            std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
-                let rejected = chvein.sink.RejectedLines.new(st.cfg.retry.dlq_path)
-                let pos: u64 = 0
-                while pos < cut {
-                    let ls = pos
-                    while pos < cut && v[pos] != 10 { pos += 1 }
-                    let le = if pos > ls && v[pos - 1] == 13 { pos - 1 } else { pos }
-                    if pos < cut && v[pos] == 10 { pos += 1 }
-                    if le > ls {
-                        let prev_in = st.stats.lines_read
-                        let prev_drop = st.stats.lines_dropped
-                        let prev_mal = st.stats.lines_malformed
-                        let emitted = chvein.pipe.process_line_with_schema(
-                            v[ls..le],
-                            st.filter,
-                            st.cfg.policy,
-                            st.cfg.batch.format,
-                            st.cfg.batch.schema,
-                            mut st.buf,
-                            mut st.stats,
-                        )
-                        st.metrics.rows_in += st.stats.lines_read - prev_in
-                        st.metrics.rows_dropped += st.stats.lines_dropped - prev_drop
-                        st.metrics.rows_malformed += st.stats.lines_malformed - prev_mal
-                        if st.stats.lines_malformed != prev_mal && rejected.dir.len() > 0 {
-                            rejected.add(v[ls..le], st.cfg.policy)?
-                        }
-                        if emitted {
-                            st.pending_rows += 1
-                            st.metrics.rows_out += 1
-                            if st.cfg.policy.redact_emails || st.cfg.policy.redact_bearer_tokens || st.cfg.policy.redact_api_keys {
-                                st.metrics.rows_redacted += 1
-                            }
-                        }
+        let read = try t.read_file(i)
+        match read {
+            .Ok(true) => {
+                reads += 1
+                idle = 0
+                if !t.commit_unsaved(shared) {
+                    return
+                }
+            },
+            .Ok(false) => {
+                idle += 1
+                if check_rotation {
+                    t.check_path(i)
+                }
+                if t.advance_generation(i) {
+                    idle = 0
+                    if !t.commit_unsaved(shared) {
+                        return
                     }
                 }
-                rejected.flush()?
-                if cur_idx < st.cursors.len() {
-                    st.cursors[cur_idx].offset = new_off
-                    st.cursors[cur_idx].inode = new_ino
-                    st.cursors[cur_idx].dev = new_dev
-                }
-                st.metrics.queue_depth = st.pending_rows + st.in_flight_rows
+            },
+            .Err(e) => {
+                idle += 1
+                t.files[i].paused_until = t.polls + SCAN_EVERY_POLLS
+                let path = t.files[i].path.clone()
+                t.log_problem("tail_read_failed", path, "$e")
+            },
+        }
+        t.next_file += 1
+        if i < t.files.len() && t.files[i].missing_checks >= MISSING_CHECKS_BEFORE_CLOSE && t.files[i].gens.len() == 1 {
+            t.forget_file(i)
+        }
+    }
+}
+
+// Read and parse one chunk of file `i`. True when `unsaved` holds something to commit.
+priv fn Tailer.read_file(mut t: Tailer, i: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let len = std.sys.Fs.stat_fd(t.files[i].gens[0].fd)?.len
+    let from = t.files[i].state.offset
+    if len == from || len == t.files[i].stalled_len {
+        return false
+    }
+    t.files[i].quiet_polls = 0
+    // The byte before a line start must be a newline. If not, the file was truncated and has
+    // already grown past the old position (copytruncate).
+    let check = from > 0 && t.files[i].state.at_line_start()
+    let at = if check { from - 1 } else { from }
+    let data = std.bytes.Bytes.new()
+    if len > from {
+        let _ = std.sys.Fs.read_at(t.files[i].gens[0].fd, at, TAIL_READ_BYTES, mut data)?
+    }
+    let rows = std.bytes.Bytes.with_capacity(data.len())
+    let stats = chvein.model.empty_stats()
+    let replaced = len < from || (check && (data.len() == 0 || data.view_of()[0] != 10))
+    if replaced {
+        log_event("info", "tail_file_truncated", "path=${t.files[i].path} old_offset=$from new_size=$len")
+        let none: Vec<u8> = []
+        chvein.pipe.finish_lines(none.view_of(), t.filter, t.opts, mut t.files[i].state, mut rows, mut t.rejected.buf, mut stats)
+        t.files[i].state = chvein.pipe.LineState.at(0)
+        t.files[i].stalled_len = 0
+    } else {
+        let skip: u64 = if check { 1 } else { 0 }
+        let used = chvein.pipe.process_lines(
+            data.view_of()[skip..data.len()],
+            chvein.pipe.LineLimit {},
+            t.filter,
+            t.opts,
+            mut t.files[i].state,
+            mut rows,
+            mut t.rejected.buf,
+            mut stats,
+        )
+        t.files[i].stalled_len = if used == 0 { len } else { 0 }
+        if used == 0 {
+            return false
+        }
+    }
+    t.stage(i, move rows, move stats)
+    true
+}
+
+priv fn Tailer.stage(mut t: Tailer, i: u64, move rows: std.bytes.Bytes, move stats: chvein.model.PipeStats) {
+    t.unsaved = .Some(TailCommit {
+        cursor: TailCursor {
+            path: t.files[i].path.clone(),
+            offset: t.files[i].state.safe_offset(),
+            inode: t.files[i].gens[0].inode,
+            dev: t.files[i].gens[0].dev,
+        },
+        rows: move rows,
+        stats: move stats,
+    })
+}
+
+// Malformed lines are saved before the position moves past them. False when that failed; the
+// caller keeps the lines and tries again on the next poll.
+priv fn Tailer.commit_unsaved(
+    mut t: Tailer,
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let flushed = try t.rejected.flush()
+    if flushed is .Err(e) {
+        let dir = t.rejected.dir.clone()
+        t.log_problem("tail_dlq_write_failed", dir, "$e")
+        return false
+    }
+    let .Some(c) = std.mem.replace(mut t.unsaved, .None) else { return true }
+    std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+        st.buf.push_bytes(c.rows.view_of())
+        st.pending_rows += c.stats.lines_matched
+        chvein.pipe.add_line_stats(mut st.stats, c.stats)
+        st.metrics.rows_in += c.stats.lines_read
+        st.metrics.rows_dropped += c.stats.lines_dropped
+        st.metrics.rows_malformed += c.stats.lines_malformed
+        st.metrics.rows_out += c.stats.lines_matched
+        if st.cfg.policy.redact_emails || st.cfg.policy.redact_bearer_tokens || st.cfg.policy.redact_api_keys {
+            st.metrics.rows_redacted += c.stats.lines_matched
+        }
+        let known = false
+        for k in 0..st.cursors.len() {
+            if st.cursors[k].path == c.cursor.path {
+                st.cursors[k].offset = c.cursor.offset
+                st.cursors[k].inode = c.cursor.inode
+                st.cursors[k].dev = c.cursor.dev
+                known = true
+            }
+        }
+        if !known {
+            st.cursors.push(TailCursor {
+                path: c.cursor.path.clone(), offset: c.cursor.offset, inode: c.cursor.inode, dev: c.cursor.dev,
             })
         }
-        idx += 1
+    })
+    true
+}
+
+// File `i` has nothing new: see whether its path now leads to another file, or nowhere.
+priv fn Tailer.check_path(mut t: Tailer, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let path = t.files[i].path.clone()
+    let opened = try open_generation(path)
+    match move opened {
+        .Ok(g) => {
+            t.files[i].missing_checks = 0
+            let last = t.files[i].gens.len() - 1
+            if t.files[i].gens[last].inode == g.inode && t.files[i].gens[last].dev == g.dev {
+                close_generation(move g)
+                return
+            }
+            log_event("info", "tail_file_rotated", "path=$path old_inode=${t.files[i].gens[last].inode} new_inode=${g.inode}")
+            t.files[i].gens.push_linear(move g)
+        },
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                t.files[i].missing_checks += 1
+            } else {
+                t.log_problem("tail_file_unavailable", path, "$e")
+            }
+        },
     }
+}
+
+// Move on to the file that replaced gens[0] once the old one is finished: nothing new for a
+// while, and the writer has started on the new one. True when `unsaved` holds the last lines.
+priv fn Tailer.advance_generation(mut t: Tailer, i: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if t.files[i].gens.len() < 2 {
+        return false
+    }
+    let next_len = (std.sys.Fs.stat_fd(t.files[i].gens[1].fd) catch { std.sys.IoError { .. } => return false }).len
+    if next_len == 0 && t.files[i].gens.len() == 2 {
+        return false
+    }
+    t.files[i].quiet_polls += 1
+    if t.files[i].quiet_polls < QUIET_POLLS_BEFORE_SWITCH {
+        return false
+    }
+    let rows = std.bytes.Bytes.new()
+    let stats = chvein.model.empty_stats()
+    t.finish_front(i, mut rows, mut stats)
+    let old = t.files[i].gens.remove(0) catch { std.NotFound { .. } => return false }
+    close_generation(move old)
+    t.files[i].state = chvein.pipe.LineState.at(0)
+    t.files[i].stalled_len = 0
+    t.files[i].quiet_polls = 0
+    t.stage(i, move rows, move stats)
+    true
+}
+
+priv fn TailedFile.read_rest(f: TailedFile, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.read_at(f.gens[0].fd, f.state.offset, TAIL_READ_BYTES, mut into)?
+}
+
+// Take the unterminated last line of a file nobody writes to any more.
+priv fn Tailer.finish_front(
+    mut t: Tailer,
+    i: u64,
+    mut rows: std.bytes.Bytes,
+    mut stats: chvein.model.PipeStats,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let rest = std.bytes.Bytes.new()
+    let got = try t.files[i].read_rest(mut rest)
+    if got is .Err(e) {
+        let path = t.files[i].path.clone()
+        t.log_problem("tail_read_failed", path, "$e")
+    }
+    chvein.pipe.finish_lines(rest.view_of(), t.filter, t.opts, mut t.files[i].state, mut rows, mut t.rejected.buf, mut stats)
+    let mark = FinishedMark {
+        inode: t.files[i].gens[0].inode, dev: t.files[i].gens[0].dev, offset: t.files[i].state.offset,
+    }
+    if t.finished.len() >= MAX_FINISHED_MARKS {
+        t.finished.clear()
+    }
+    t.finished.push(mark)
+}
+
+// The path is gone for good: release the descriptor, and with it the disk space of a deleted file.
+priv fn Tailer.forget_file(mut t: Tailer, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let rows = std.bytes.Bytes.new()
+    let stats = chvein.model.empty_stats()
+    t.finish_front(i, mut rows, mut stats)
+    t.stage(i, move rows, move stats)
+    let gone = t.files.remove(i) catch { std.NotFound { .. } => return }
+    log_event("info", "tail_file_removed", "path=${gone.path}")
+    close_tailed(move gone)
+}
+
+// Log a problem with `path` once, then at most once a minute while it lasts.
+priv fn Tailer.log_problem(mut t: Tailer, msg: str, path: str, detail: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let key = "$msg $path"
+    let known = false
+    for p in mut t.problems {
+        if p.path == key {
+            if now < p.at_ns + LOG_REPEAT_NS {
+                return
+            }
+            p.at_ns = now
+            known = true
+        }
+    }
+    if !known {
+        if t.problems.len() >= MAX_FINISHED_MARKS {
+            t.problems.clear()
+        }
+        t.problems.push(LoggedProblem { path: key, at_ns: now })
+    }
+    log_event("warn", msg, "path=$path error=$detail")
+}
+
+// Pick up configured files and pattern matches that are not followed yet.
+priv fn Tailer.discover(mut t: Tailer) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let known: Set<str> = Set.new()
+    for i in 0..t.files.len() {
+        let _ = known.insert(t.files[i].path.clone())
+    }
+    let specs = t.specs.clone()
+    for spec in specs {
+        let paths: Vec<str> = if is_glob(spec) {
+            expand_glob(spec) catch {
+                std.sys.IoError { path, kind } => {
+                    t.log_problem("tail_pattern_unreadable", spec, "$path: ${kind.message()}")
+                    []
+                },
+            }
+        } else {
+            [spec.clone()]
+        }
+        for path in paths {
+            if !known.insert(path.clone()) {
+                continue
+            }
+            let added = try t.follow(path)
+            if added is .Err(e) {
+                t.log_problem("tail_file_unavailable", path, "$e")
+            }
+        }
+    }
+}
+
+priv fn Tailer.follow(mut t: Tailer, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let current = open_generation(path)?
+    // Another path already leads to this file: a second link, or a rotated name that matches a pattern.
+    for i in 0..t.files.len() {
+        for k in 0..t.files[i].gens.len() {
+            if t.files[i].gens[k].inode == current.inode && t.files[i].gens[k].dev == current.dev {
+                close_generation(move current)
+                return
+            }
+        }
+    }
+    let start: u64 = 0
+    let gens = Vec.new_linear<Generation>()
+    let resumed = false
+    for m in t.finished {
+        // Its last line may have had no newline, so the end of the file counts as well.
+        if m.inode == current.inode && m.dev == current.dev
+            && (m.offset == current.len || resumes_at_line(current.fd, m.offset)) {
+            start = m.offset
+            resumed = true
+        }
+    }
+    if !resumed {
+        let saved = load_position(t.ckpt_path, path) catch {
+            std.sys.IoError { path: p, kind } => {
+                t.log_problem("checkpoint_unreadable", p, kind.message())
+                FilePosition { offset: 0, inode: 0, dev: 0 }
+            },
+        }
+        if saved.inode == 0 || (saved.inode == current.inode && saved.dev == current.dev) {
+            if resumes_at_line(current.fd, saved.offset) {
+                start = saved.offset
+            } else {
+                log_event("info", "tail_file_truncated", "path=$path old_offset=${saved.offset}")
+            }
+        } else {
+            // The file was rotated while chvein was down. Finish the old one first.
+            let older = try rotated_generations(path, saved, current.inode, current.dev, mut gens)
+            if older is .Err(e) {
+                t.log_problem("tail_rotated_file_unreadable", path, "$e")
+            }
+            if gens.len() > 0 {
+                start = saved.offset
+            } else {
+                log_event("warn", "tail_rotated_file_missing", "path=$path inode=${saved.inode} offset=${saved.offset}: lines after this offset were not read")
+            }
+        }
+    }
+    gens.push_linear(move current)
+    t.files.push_linear(TailedFile {
+        path: path.clone(),
+        gens: move gens,
+        state: chvein.pipe.LineState.at(start),
+        stalled_len: 0,
+        quiet_polls: 0,
+        missing_checks: 0,
+        paused_until: 0,
+    })
+}
+
+// Open for reading, following symlinks. The descriptor identifies the file the path led to.
+priv fn open_generation(path: str) -> Generation needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    if st.kind != std.sys.FileKind.File {
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.io(std.sys.IoKind.Invalid, path)
+    }
+    Generation { fd: move fd, inode: st.inode, dev: st.dev, len: st.len }
+}
+
+// An inode number can be reused, so a saved position only counts if a line starts there.
+priv fn resumes_at_line(fd: std.os.Fd, offset: u64) -> bool needs { std.sys.Fs } {
+    if offset == 0 {
+        return true
+    }
+    let b = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, offset - 1, 1, mut b) catch { std.sys.IoError { .. } => return false }
+    n == 1 && b.view_of()[0] == 10
+}
+
+priv struct Sibling {
+    pub path: str,
+    pub modified_ns: i64,
+}
+
+// Find the file a checkpoint refers to under its new name, next to `path` or the symlink's target,
+// followed by any files rotated after it.
+priv fn rotated_generations(
+    path: str,
+    saved: FilePosition,
+    current_inode: u64,
+    current_dev: u64,
+    mut gens: Vec<Generation>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(path)?
+    let dirs: Vec<str> = [std.path.parent(target) catch { std.NotFound { .. } => "." }]
+    let own_dir = std.path.parent(path) catch { std.NotFound { .. } => "." }
+    if own_dir != dirs[0] {
+        dirs.push(own_dir)
+    }
+    let base = std.path.file_name(target) catch { std.NotFound { .. } => return }
+    let old: Option<Sibling> = .None
+    let newer: Vec<Sibling> = []
+    for dir in dirs {
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.kind != std.sys.FileKind.File {
+                continue
+            }
+            let full = std.path.join(dir, entry.name)
+            let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => continue }
+            if st.inode == saved.inode && st.dev == saved.dev {
+                old = .Some(Sibling { path: full, modified_ns: st.modified.ns })
+            } else if entry.name.starts_with(base) && !is_compressed(entry.name)
+                && !(st.inode == current_inode && st.dev == current_dev) {
+                newer.push(Sibling { path: full, modified_ns: st.modified.ns })
+            }
+        }
+    }
+    let .Some(first) = old else { return }
+    let front = open_generation(first.path)?
+    if !resumes_at_line(front.fd, saved.offset) {
+        close_generation(move front)
+        return
+    }
+    gens.push_linear(move front)
+    newer.sort_by { a, b => a.modified_ns.cmp(b.modified_ns) }
+    for s in newer {
+        if s.modified_ns >= first.modified_ns {
+            gens.push_linear(open_generation(s.path)?)
+        }
+    }
+}
+
+priv fn is_compressed(name: str) -> bool {
+    name.ends_with(".gz") || name.ends_with(".zst") || name.ends_with(".bz2") || name.ends_with(".xz")
+}
+
+pub fn is_glob(spec: str) -> bool {
+    spec.contains("*") || spec.contains("?")
+}
+
+// Paths matching a pattern, sorted. `*` and `?` match within one path component and not a leading dot.
+pub fn expand_glob(pattern: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = [if pattern.starts_with("/") { "/" } else { "" }]
+    for part in pattern.split("/") {
+        if part.len() == 0 {
+            continue
+        }
+        let next: Vec<str> = []
+        for base in found {
+            if !is_glob(part) {
+                next.push(if base.len() == 0 { part.clone() } else { std.path.join(base, part) })
+                continue
+            }
+            let entries = std.sys.Fs.list(if base.len() == 0 { "." } else { base }) catch {
+                e => {
+                    // Only a problem when it is the pattern's own fixed directory.
+                    if found.len() == 1 && e.kind != std.sys.IoKind.NotDir {
+                        fail e
+                    }
+                    continue
+                },
+            }
+            for entry in entries {
+                if wildcard_match(part, entry.name) {
+                    next.push(if base.len() == 0 { entry.name.clone() } else { std.path.join(base, entry.name) })
+                }
+            }
+        }
+        found = next
+    }
+    found.sort()
+    found
+}
+
+pub fn wildcard_match(pattern: str, name: str) -> bool {
+    let p: [u8] = pattern
+    let s: [u8] = name
+    if s.len() > 0 && s[0] == 46 && p[0] != 46 {
+        return false
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    // Where to resume when a match after the last `*` fails.
+    let star: Option<(u64, u64)> = .None
+    while j < s.len() {
+        if i < p.len() && p[i] == 42 {
+            star = .Some((i, j))
+            i += 1
+        } else if i < p.len() && (p[i] == s[j] || p[i] == 63) {
+            i += 1
+            j += 1
+        } else if star is .Some((si, sj)) {
+            star = .Some((si, sj + 1))
+            i = si + 1
+            j = sj + 1
+        } else {
+            return false
+        }
+    }
+    while i < p.len() && p[i] == 42 {
+        i += 1
+    }
+    i == p.len()
 }

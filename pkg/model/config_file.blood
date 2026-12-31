@@ -263,6 +263,7 @@ pub fn apply_toml(mut cfg: ServeConfig, text: str) fails { ConfigError } {
             else if key == "schema" {
                 cfg.batch.schema = parse_schema_mode_strict(parse_toml_str("batch.schema", val)?)?
             }
+            else if key == "raw_text" { cfg.batch.raw_text = parse_toml_bool("batch.raw_text", val)? }
             else { fail ConfigError.InvalidValue { field: "batch.$key", detail: "unknown key" } }
         } else if section == "filter" {
             if key == "min_status" { cfg.filter.min_status = parse_toml_i64("filter.min_status", val)? }

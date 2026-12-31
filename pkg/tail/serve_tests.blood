@@ -13,17 +13,12 @@ priv linear struct TestServer {
     pub spill_at: std.sync.Atomic<u64>,
 }
 
-priv fn TestServer.new(move cfg: chvein.model.ServeConfig) -> TestServer needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn TestServer.new(move cfg: chvein.model.ServeConfig) -> TestServer {
     let ch = std.sync.Channel.new<ServeBatch>(8)
     let rules = ingest_rules(cfg)
     let flush = flush_rules(cfg)
     let filter = chvein.pipe.compile_filter_or_default(cfg.filter)
-    let state = ServiceState.new(move cfg, move filter) catch {
-        e => {
-            std.sync.Channel.release(move ch)
-            fail e
-        }
-    }
+    let state = ServiceState.new(move cfg, move filter)
     TestServer {
         state: std.sync.Shared.new_mutex(move state),
         checkpoint: std.sync.Shared.new_mutex(CheckpointWriter.new()),
@@ -87,7 +82,7 @@ test "chvein serve answers /healthz, /readyz, /metrics, OTLP protobuf+gzip, and 
         let cfg = chvein.model.default_serve_config()
         cfg.batch.max_rows = 100
         cfg.max_queue_rows = 2
-        let t = TestServer.new(move cfg)?
+        let t = TestServer.new(move cfg)
         defer t.close()
 
         let health = t.get("/healthz")
@@ -137,21 +132,24 @@ test "chvein serve live file tailer follows appends and file rotation without lo
         cfg.tail_files = [log_path.clone()]
         cfg.checkpoint_path = ckpt_path.clone()
         cfg.batch.max_rows = 1
-        let t = TestServer.new(move cfg)?
+        let tailer = Tailer.new(cfg)
+        defer tailer.close()
+        let t = TestServer.new(move cfg)
         defer t.close()
 
         let l1 = "{\"ts\":1767150000000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t1\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/a\",\"msg\":\"first\"}\n"
         let l2 = "{\"ts\":1767150001000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t2\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/b\",\"msg\":\"second\"}\n"
         let initial = "$l1$l2"
         std.sys.Fs.write(log_path, std.bytes.of_str(initial))?
-        poll_tail_files_shared(t.state)?
+        tailer.poll(t.state)
         assert t.flush_now()
         assert load_offset(ckpt_path, log_path)? == initial.len()
 
         // Simulate log rotation (smaller file with 1 new line)
         let l3 = "{\"ts\":1767150002000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t3\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/c\",\"msg\":\"rotated\"}\n"
         std.sys.Fs.write(log_path, std.bytes.of_str(l3))?
-        poll_tail_files_shared(t.state)?
+        // The old file is watched a moment longer before the new one is read.
+        poll_times(mut tailer, t.state, 60)
         assert t.flush_now()
 
         let total_out = std.sync.Shared.with_mutex(t.state, |mut s: ServiceState| s.metrics.rows_out)
@@ -161,7 +159,7 @@ test "chvein serve live file tailer follows appends and file rotation without lo
 
 test "serve rejects unsupported Content-Encoding with 415" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let t = TestServer.new(chvein.model.default_serve_config())?
+        let t = TestServer.new(chvein.model.default_serve_config())
         defer t.close()
         assert t.post("Content-Type: application/json\r\nContent-Encoding: br\r\n", std.bytes.of_str("{}").view_of()).status == 415
     }
@@ -171,7 +169,7 @@ test "logs without the configured token are refused before anything else" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let cfg = json_config()
         cfg.auth_token = "0123456789abcdef"
-        let t = TestServer.new(move cfg)?
+        let t = TestServer.new(move cfg)
         defer t.close()
         std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| { st.draining = true })
         assert t.post_sample().status == 401
@@ -182,7 +180,7 @@ test "logs without the configured token are refused before anything else" {
 
 test "serve keeps retrying an outage and loses nothing" {
     provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.FakeSink(200, 503) } {
-        let t = TestServer.new(json_config())?
+        let t = TestServer.new(json_config())
         defer t.close()
         queue_text(t, "{\"Timestamp\":\"1.0\"}\n", 1)
         assert t.flush_now()
@@ -202,7 +200,7 @@ test "a refused row reaches the DLQ and its neighbours reach ClickHouse" {
     provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.PoisonSink("bad") } {
         let cfg = json_config()
         cfg.retry.dlq_path = "/dlq"
-        let t = TestServer.new(move cfg)?
+        let t = TestServer.new(move cfg)
         defer t.close()
         queue_text(t, "{\"Timestamp\":\"1.0\",\"m\":\"a\"}\n{\"Timestamp\":\"2.0\",\"m\":\"bad\"}\n{\"Timestamp\":\"3.0\",\"m\":\"b\"}\n", 3)
         assert !t.flush_now()
@@ -226,7 +224,7 @@ test "an unwritable DLQ counts the rows as lost and frees the queue" {
         let cfg = json_config()
         cfg.retry.dlq_path = "/dlq/sub"
         assert !paths_usable(cfg)
-        let t = TestServer.new(move cfg)?
+        let t = TestServer.new(move cfg)
         defer t.close()
         queue_text(t, "{\"Timestamp\":\"1.0\",\"m\":\"bad\"}\n", 1)
         assert !t.flush_now()
@@ -244,7 +242,7 @@ test "an unwritable DLQ counts the rows as lost and frees the queue" {
 
 test "refused rows without a DLQ are counted as lost but do not stop the checkpoint" {
     provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.PoisonSink("bad") } {
-        let t = TestServer.new(json_config())?
+        let t = TestServer.new(json_config())
         defer t.close()
         queue_text(t, "{\"Timestamp\":\"1.0\",\"m\":\"bad\"}\n", 1)
         assert !t.flush_now()
@@ -258,7 +256,7 @@ test "refused rows without a DLQ are counted as lost but do not stop the checkpo
 
 test "a draining server refuses new logs with 503" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let t = TestServer.new(json_config())?
+        let t = TestServer.new(json_config())
         defer t.close()
         std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| { st.draining = true })
         let r = t.post_sample()
@@ -272,7 +270,7 @@ test "the queue is bounded in bytes, except for one request that fits nowhere el
         let cfg = json_config()
         cfg.max_queue_bytes = 1000
         let filter = chvein.pipe.compile_filter_or_default(cfg.filter)
-        let st = ServiceState.new(move cfg, move filter)?
+        let st = ServiceState.new(move cfg, move filter)
         let zeros: [u8; 600] = [0; 600]
         assert has_room(st, 5000)
         st.buf.push_bytes(zeros)
@@ -295,7 +293,7 @@ test "readiness fails only while draining or when a full queue does not move" {
         let cfg = json_config()
         cfg.max_queue_rows = 1
         let filter = chvein.pipe.compile_filter_or_default(cfg.filter)
-        let st = ServiceState.new(move cfg, move filter)?
+        let st = ServiceState.new(move cfg, move filter)
         assert readiness(st).status == 200
         st.failures = 3
         assert readiness(st).status == 200
@@ -343,7 +341,7 @@ test "serve ordered checkpointing waits for earlier sequence and halts on failed
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let cfg = chvein.model.default_serve_config()
         let f = chvein.pipe.compile_filter(cfg.filter)?
-        let st = ServiceState.new(move cfg, move f)?
+        let st = ServiceState.new(move cfg, move f)
         let c1: Vec<TailCursor> = [TailCursor { path: "/a.log", offset: 100, inode: 1, dev: 1 }]
         let c2: Vec<TailCursor> = [TailCursor { path: "/a.log", offset: 200, inode: 1, dev: 1 }]
 

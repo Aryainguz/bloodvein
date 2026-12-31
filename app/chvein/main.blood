@@ -41,7 +41,7 @@ priv fn report_malformed(cmd: str, s: chvein.model.PipeStats, limit: u64, dlq: s
         "No DLQ was configured, so these lines were not saved; use --dlq DIR to keep them."
     }
     if s.lines_parsed == 0 {
-        std.sys.Stdio.eprintln("chvein $cmd: all $bad input line(s) are malformed; expected one JSON object per line with a string 'msg' field. $saved")
+        std.sys.Stdio.eprintln("chvein $cmd: all $bad input line(s) are malformed; expected one JSON object per line; use --raw-text for plain text. $saved")
         return false
     }
     let pct = (bad * 100) / total
@@ -72,14 +72,14 @@ priv fn run_ship_with_sink(
     input: str,
     cfg: chvein.model.ServeConfig,
     filter: chvein.pipe.CompiledFilter,
-) -> chvein.tail.ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> chvein.tail.ShipReport needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
     if input == "-" {
         return chvein.tail.ship_stdin(filter, cfg.policy, cfg.batch, cfg.retry.clone())?
     }
     if cfg.workers == 1 {
         return chvein.tail.ship_file(input, cfg.checkpoint_path, filter, cfg.policy, cfg.batch, cfg.retry.clone())?
     }
-    chvein.tail.ship_file_parallel(input, cfg.checkpoint_path, cfg.filter, cfg.policy, cfg.batch, cfg.retry.clone(), cfg.workers)?
+    chvein.tail.ship_file_parallel(input, cfg.checkpoint_path, filter, cfg.policy, cfg.batch, cfg.retry.clone(), cfg.workers)?
 }
 
 // Read an OTLP payload file, unpacking gzip.
@@ -169,7 +169,7 @@ priv fn run_ship(
     cfg: chvein.model.ServeConfig,
     filter: chvein.pipe.CompiledFilter,
     max_malformed_percent: u64,
-) -> u8 needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> u8 needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
     let t0 = std.sys.Clock.now()
     let report = run_ship_with_sink(input, cfg, filter)?
     let input_ok = report_malformed(cmd, report.stats, max_malformed_percent, cfg.retry.dlq_path)
@@ -237,7 +237,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                         std.sys.Signals.close(move sig_watcher)?
                         return 1
                     }
-                    if chvein.tail.run_serve_with_signals(move cfg, move filter, move sig_watcher)? { 0 } else { 1 }
+                    if chvein.tail.run_serve_with_signals(move cfg, move filter, move sig_watcher) { 0 } else { 1 }
                 }
             } else {
                 provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg), chvein.sink.ReportFailures(name) } {

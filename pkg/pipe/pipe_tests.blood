@@ -1,13 +1,71 @@
 namespace chvein.pipe
 
+@derive(Copy)
+struct NoRecord {}
+
+// The record chvein stores for one line, looking inside a container wrapper as the pipeline does.
+priv fn parse_line(line: str, policy: chvein.model.RedactPolicy) -> ParsedLog needs { std.sys.Clock } fails { NoRecord } {
+    match classify_line(line, policy) {
+        .Record { log: p } => p,
+        .Wrapped { frame: f } => frame_record(f, policy),
+        .Unknown => fail NoRecord {},
+    }
+}
+
+priv fn attr(p: ParsedLog, key: str) -> str {
+    for kv in p.attrs {
+        if kv.key == key {
+            return kv.value.clone()
+        }
+    }
+    "<absent>"
+}
+
+priv fn test_options(schema: chvein.model.SchemaMode, raw_text: bool) -> LineOptions {
+    let batch = chvein.model.default_batch_config()
+    batch.schema = schema
+    batch.raw_text = raw_text
+    LineOptions.new(batch, chvein.model.default_redact_policy(), "/dlq")
+}
+
+struct Ran {
+    pub out: str,
+    pub rejected: str,
+    pub stats: chvein.model.PipeStats,
+    pub offset: u64,
+}
+
+// Feed `text` in pieces of `step` bytes, as the serial, stdin and tail readers do.
+priv fn run_lines(text: str, step: u64, opts: LineOptions) -> Ran needs { std.sys.Clock } fails { regex.Refused, std.Malformed } {
+    let f = compile_filter(chvein.model.default_filter_config())?
+    let input: [u8] = text
+    let buf = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let rejected = std.bytes.Bytes.new()
+    let stats = chvein.model.empty_stats()
+    let state = LineState.at(0)
+    let at: u64 = 0
+    while at < input.len() {
+        let end = if at + step < input.len() { at + step } else { input.len() }
+        buf.push_bytes(input[at..end])
+        at = end
+        let used = process_lines(buf.view_of(), LineLimit {}, f, opts, mut state, mut out, mut rejected, mut stats)
+        let rest = buf.view_of()[used..buf.len()].to_vec()
+        buf.clear()
+        buf.push_bytes(rest.view_of())
+    }
+    finish_lines(buf.view_of(), f, opts, mut state, mut out, mut rejected, mut stats)
+    Ran { out: out.to_str()?, rejected: rejected.to_str()?, stats: stats, offset: state.safe_offset() }
+}
+
 test "parse, redact, and map to ClickStackLog" {
     provide { std.sys.Clock.Fixed } {
     let line = "{\"ts\":1767150000000,\"level\":\"error\",\"service\":\"api-gateway\",\"trace_id\":\"abc123\",\"status\":503,\"latency_ms\":820,\"user_email\":\"alice@corp.io\",\"path\":\"/v1/pay\",\"msg\":\"auth failed for bob@corp.io with Bearer eyJhbGciOiJIUzI1NiJ9 and sk-1234567890abcdef\"}"
-    let b = std.bytes.of_str(line)
     let policy = chvein.model.default_redact_policy()
-    let log = parse_ndjson_line(b.view_of(), policy)?
+    let parsed = parse_line(line, policy)?
+    let log = parsed.log
 
-    assert log.Timestamp == 1767150000000
+    assert log.Timestamp == 1767150000000000000
     assert log.SeverityText == "ERROR"
     assert log.SeverityNumber == 17
     assert log.ServiceName == "api-gateway"
@@ -17,7 +75,10 @@ test "parse, redact, and map to ClickStackLog" {
     assert !log.Body.contains("eyJhbGciOiJIUzI1NiJ9")
     assert !log.Body.contains("sk-1234567890abcdef")
     assert log.Body.contains("Bearer [REDACTED]")
-    assert log.LogAttributes == "{\"user_email\":\"[REDACTED]\"}"
+    assert parsed.attrs.len() == 1
+    assert attr(parsed, "user_email") == "[REDACTED]"
+    assert run_lines(line, 4096, test_options(chvein.model.SchemaMode.Compact, false))?.out
+        .contains("\"LogAttributes\":\"{\\\"user_email\\\":\\\"[REDACTED]\\\"}\"")
     }
 }
 
@@ -93,16 +154,19 @@ test "process_line counts malformed and dropped accurately" {
         include_pattern: "", exclude_pattern: "", match_any: true,
     }
     let f = compile_filter(cfg)?
-    let policy = chvein.model.default_redact_policy()
+    let opts = test_options(chvein.model.SchemaMode.Compact, false)
+    let state = LineState.at(0)
     let out = std.bytes.Bytes.new()
+    let rejected = std.bytes.Bytes.new()
     let stats = chvein.model.empty_stats()
 
-    let bad = std.bytes.of_str("not json")
-    assert !process_line(bad.view_of(), f, policy, chvein.model.WireFormat.JsonEachRow, mut out, mut stats)
+    process_line("not json", f, opts, mut state, mut out, mut rejected, mut stats)
+    assert out.len() == 0
     assert stats.lines_malformed == 1
+    assert rejected.to_str()? == "not json\n"
 
     let good = std.bytes.of_str("{\"ts\":1,\"level\":\"error\",\"service\":\"s\",\"trace_id\":\"t\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.co\",\"path\":\"/\",\"msg\":\"boom\"}")
-    assert process_line(good.view_of(), f, policy, chvein.model.WireFormat.JsonEachRow, mut out, mut stats)
+    process_line(good.view_of(), f, opts, mut state, mut out, mut rejected, mut stats)
     assert stats.lines_matched == 1
     assert out.len() > 0
     }
@@ -111,9 +175,9 @@ test "process_line counts malformed and dropped accurately" {
 test "redacts key=value secrets and escapes user_email in JSON" {
     provide { std.sys.Clock.Fixed } {
     let line = "{\"ts\":1767150000000,\"level\":\"warn\",\"service\":\"auth\",\"trace_id\":\"t1\",\"status\":429,\"latency_ms\":10,\"user_email\":\"a\\\"},\\\"injected\\\":\\\"yes\",\"path\":\"/v1/auth\",\"msg\":\"rate limited api_key=sk_live_999999 token=tok_abc12345 password=s3cr3t secret=my_secret_val\"}"
-    let b = std.bytes.of_str(line)
     let policy = chvein.model.default_redact_policy()
-    let log = parse_ndjson_line(b.view_of(), policy)?
+    let parsed = parse_line(line, policy)?
+    let log = parsed.log
     assert !log.Body.contains("sk_live_999999")
     assert !log.Body.contains("tok_abc12345")
     assert !log.Body.contains("s3cr3t")
@@ -129,16 +193,18 @@ test "redacts key=value secrets and escapes user_email in JSON" {
         redact_api_keys: false,
         replacement: "[REDACTED]",
     }
-    let raw_log = parse_ndjson_line(b.view_of(), no_redact)?
-    assert raw_log.LogAttributes.contains("\\\"injected\\\"")
+    let raw = parse_line(line, no_redact)?
+    assert attr(raw, "user_email") == "a\"},\"injected\":\"yes"
+    let compact = test_options(chvein.model.SchemaMode.Compact, false)
+    compact.policy = no_redact
+    assert run_lines(line, 4096, compact)?.out.contains("\\\\\\\"injected\\\\\\\"")
     }
 }
 
-test "NDJSON optional fields use defaults and malformed records are rejected" {
+test "NDJSON optional fields use defaults and records without content are rejected" {
     provide { std.sys.Clock.Fixed } {
         let policy = chvein.model.default_redact_policy()
-        let minimal = std.bytes.of_str("{\"msg\":\"hello\"}")
-        let log = parse_ndjson_line(minimal.view_of(), policy)?
+        let log = parse_line("{\"msg\":\"hello\"}", policy)?.log
         assert log.Timestamp == std.sys.Clock.wall().ns
         assert log.SeverityText == "INFO"
         assert log.ServiceName == ""
@@ -148,23 +214,209 @@ test "NDJSON optional fields use defaults and malformed records are rejected" {
         assert log.Path == ""
         assert log.Body == "hello"
 
-        let partial = std.bytes.of_str("{\"ts\":1767150000000,\"level\":\"error\",\"msg\":\"partial\",\"extra\":true}")
-        let other = parse_ndjson_line(partial.view_of(), policy)?
-        assert other.Timestamp == 1767150000000
-        assert other.SeverityText == "ERROR"
+        let other = parse_line("{\"ts\":1767150000000,\"level\":\"error\",\"msg\":\"partial\",\"extra\":true}", policy)?
+        assert other.log.Timestamp == 1767150000000000000
+        assert other.log.SeverityText == "ERROR"
+        assert attr(other, "extra") == "true"
 
         let bad = [
             "not json",
             "[]",
             "{}",
+            "42",
+            "\"text\"",
             "{\"level\":\"error\"}",
-            "{\"msg\":42}",
-            "{\"msg\":\"x\",\"status\":\"500\"}",
-            "{\"msg\":\"x\",\"path\":null}",
+            "{\"status\":500}",
+            "{\"ts\":1767150000000,\"level\":\"error\",\"service\":\"s\",\"trace_id\":\"t\",\"status\":1,\"latency_ms\":2,\"user_email\":\"e\",\"path\":\"/\"}",
+            "{\"msg\":\"cut",
+            "{\"msg\":\"x\"} trailing",
         ]
         for line in bad {
-            assert !is_valid_ndjson_line(std.bytes.of_str(line).view_of())
+            assert (try parse_line(line, policy)).is_err()
         }
+    }
+}
+
+test "a field its column cannot hold is kept as an attribute" {
+    provide { std.sys.Clock.Fixed } {
+        let policy = chvein.model.default_redact_policy()
+        let p = parse_line("{\"msg\":\"x\",\"ts\":\"yesterday\",\"level\":\"loud\",\"status\":\"ok\",\"latency_ms\":12.6,\"path\":null,\"service\":{\"name\":\"a\"}}", policy)?
+        assert p.log.Body == "x"
+        assert p.ts_ns == std.sys.Clock.wall().ns
+        assert p.log.SeverityText == "INFO"
+        assert p.log.LatencyMs == 13
+        assert attr(p, "ts") == "yesterday"
+        assert attr(p, "level") == "loud"
+        assert attr(p, "status") == "ok"
+        assert attr(p, "latency_ms") == "12.6"
+        assert attr(p, "path") == "null"
+        assert attr(p, "service") == "{\"name\":\"a\"}"
+
+        assert parse_line("{\"msg\":42}", policy)?.log.Body == "42"
+        assert parse_line("{\"msg\":\"x\",\"status\":\"500\"}", policy)?.log.StatusCode == 500
+    }
+}
+
+test "pino, zap, structlog, logback and nginx records map onto the log columns" {
+    provide { std.sys.Clock.Fixed } {
+        let policy = chvein.model.default_redact_policy()
+        let pino = parse_line("{\"level\":50,\"time\":1767170400123,\"pid\":7,\"hostname\":\"h1\",\"req\":{ \"method\": \"GET\", \"url\": \"/a b\" },\"msg\":\"boom\"}", policy)?
+        assert pino.log.Body == "boom"
+        assert pino.log.SeverityText == "ERROR"
+        assert pino.ts_ns == 1767170400123000000
+        assert attr(pino, "pid") == "7"
+        assert attr(pino, "req") == "{\"method\":\"GET\",\"url\":\"/a b\"}"
+        assert attr(pino, "level") == "<absent>"
+
+        let zap = parse_line("{\"level\":\"warn\",\"ts\":1767170400.123456,\"logger\":\"payments\",\"caller\":\"a/b.go:12\",\"msg\":\"slow\",\"traceId\":\"abc\",\"spanId\":\"def\"}", policy)?
+        assert zap.log.SeverityText == "WARN"
+        assert zap.ts_ns == 1767170400123456000
+        assert zap.log.ServiceName == "payments"
+        assert attr(zap, "logger") == "payments"
+        assert zap.log.TraceId == "abc"
+        assert zap.log.SpanId == "def"
+
+        let structlog = parse_line("{\"user_id\": 42, \"event\": \"login for bob@corp.io\", \"level\": \"error\", \"timestamp\": \"2025-12-31T08:40:00.5Z\"}", policy)?
+        assert structlog.log.Body == "login for [REDACTED]"
+        assert structlog.ts_ns == 1767170400500000000
+        assert attr(structlog, "user_id") == "42"
+
+        let logback = parse_line("{\"@timestamp\":\"2025-12-31T09:40:00.123+01:00\",\"message\":\"started\",\"logger_name\":\"com.x.App\",\"logger\":\"com.x.App\",\"level\":\"INFO\",\"level_value\":20000,\"service.name\":\"shop\",\"trace.id\":\"t9\"}", policy)?
+        assert logback.log.Body == "started"
+        assert logback.ts_ns == 1767170400123000000
+        assert logback.log.ServiceName == "shop"
+        assert logback.log.TraceId == "t9"
+        assert attr(logback, "level_value") == "20000"
+        assert attr(logback, "logger") == "com.x.App"
+
+        let nginx = parse_line("{\"time_local\":\"31/Dec/2025:08:40:00 +0000\",\"remote_addr\":\"10.0.0.1\",\"request\":\"GET / HTTP/1.1\",\"status\":\"502\",\"password\":\"hunter2\"}", policy)?
+        assert nginx.ts_ns == 1767170400000000000
+        assert nginx.log.StatusCode == 502
+        assert attr(nginx, "remote_addr") == "10.0.0.1"
+        // No message: the body is the whole line, redacted like the attributes.
+        assert nginx.log.Body == "{\"time_local\":\"31/Dec/2025:08:40:00 +0000\",\"remote_addr\":\"10.0.0.1\",\"request\":\"GET / HTTP/1.1\",\"status\":\"502\",\"password\":\"[REDACTED]\"}"
+        assert attr(nginx, "password") == "[REDACTED]"
+    }
+}
+
+test "timestamps in every unit and notation reach the same instant" {
+    provide { std.sys.Clock.Fixed } {
+        let policy = chvein.model.default_redact_policy()
+        let same = [
+            "1767170400", "1767170400000", "1767170400000000", "1767170400000000000",
+            "1767170400.0", "1.7671704e9", "\"1767170400\"", "\"1767170400.000\"",
+            "\"2025-12-31T08:40:00Z\"", "\"2025-12-31T08:40:00z\"", "\"2025-12-31 08:40:00\"", "\"2025-12-31 08:40:00,000\"",
+            "\"2025-12-31T14:10:00.000+0530\"", "\"2025-12-31T08:40:00.000000+00:00\"", "\"2025-12-31 08:40:00.000 UTC\"",
+        ]
+        for ts in same {
+            assert parse_line("{\"msg\":\"x\",\"ts\":$ts}", policy)?.ts_ns == 1767170400000000000
+        }
+        // Nothing a producer writes may trap; what is out of range becomes the ingest time.
+        let odd = [
+            "0", "-5", "99999999999", "99999999999999", "99999999999999999", "9223372036854775807",
+            "18446744073709551615", "1e400", "-1.5", ".5", "9223372036.9", "9223372036854775807.5", "\"\"", "\".\"", "\"-\"", "\"12345678901234567890123\"",
+            "\"2025-13-45T99:99:99Z\"", "\"31/Foo/2025:08:40:00 +0000\"", "\"\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\"", "null", "{}",
+        ]
+        for ts in odd {
+            let _ = try parse_line("{\"msg\":\"x\",\"ts\":$ts}", policy)
+        }
+        assert parse_line("{\"msg\":\"x\",\"ts\":99999999999}", policy)?.ts_ns == std.sys.Clock.wall().ns
+        let full = "{\"ts\":99999999999,\"level\":\"info\",\"service\":\"s\",\"trace_id\":\"t\",\"status\":1,\"latency_ms\":2,\"user_email\":\"e\",\"path\":\"/\",\"msg\":\"x\"}"
+        assert parse_line(full, policy)?.ts_ns == std.sys.Clock.wall().ns
+    }
+}
+
+test "Docker and CRI wrappers are removed and their time is the fallback" {
+    provide { std.sys.Clock.Fixed } {
+        let policy = chvein.model.default_redact_policy()
+        let text = parse_line("{\"log\":\"plain text\\n\",\"stream\":\"stderr\",\"time\":\"2025-12-31T08:40:00.000000001Z\"}", policy)?
+        assert text.log.Body == "plain text"
+        assert text.ts_ns == 1767170400000000001
+        assert attr(text, "log.iostream") == "stderr"
+
+        let json = parse_line("{\"log\":\"{\\\"level\\\":30,\\\"time\\\":1767170400123,\\\"msg\\\":\\\"hi\\\",\\\"a\\\":1}\\n\",\"stream\":\"stdout\",\"time\":\"2020-01-01T00:00:00Z\"}", policy)?
+        assert json.log.Body == "hi"
+        assert json.ts_ns == 1767170400123000000
+        assert attr(json, "a") == "1"
+
+        let cri = parse_line("2025-12-31T08:40:00.5Z stdout F {\"msg\":\"in cri\",\"k\":\"v\"}", policy)?
+        assert cri.log.Body == "in cri"
+        assert cri.ts_ns == 1767170400500000000
+        assert attr(cri, "k") == "v"
+        assert parse_line("2025-12-31T09:40:00+01:00 stderr F {broken json", policy)?.log.Body == "{broken json"
+        assert parse_line("2025-12-31T08:40:00Z stdout F {\"status\":500}", policy)?.log.Body == "{\"status\":500}"
+
+        // `log` is an ordinary message key without the wrapper's stream.
+        assert parse_line("{\"log\":\"hello\",\"stream\":\"orders\"}", policy)?.log.Body == "hello"
+        for line in ["2025-12-31T08:40:00Z stdout X hi", "2025-12-31T08:40:00Z hello world", "2025-12-31T08:40:00Z stdout"] {
+            assert (try parse_line(line, policy)).is_err()
+        }
+    }
+}
+
+test "split container output is joined per stream and holds the checkpoint back" {
+    provide { std.sys.Clock.Fixed } {
+        let opts = test_options(chvein.model.SchemaMode.ClickStack, false)
+        let head = "2025-12-31T08:40:00Z stdout F first\n"
+        let open = "2025-12-31T08:40:01Z stdout P {\"msg\":\"jo\n2025-12-31T08:40:01Z stderr F other\n2025-12-31T08:40:01Z stdout P in\n"
+        for step in [1u64, 7, 4096] {
+            let r = run_lines("$head${open}2025-12-31T08:40:01Z stdout F ed\"}\n", step, opts)?
+            assert r.stats.lines_read == 3
+            assert r.stats.lines_malformed == 0
+            assert r.out.contains("\"Body\":\"joined\"")
+            assert r.out.contains("\"Body\":\"other\"")
+        }
+        let f = compile_filter(chvein.model.default_filter_config())?
+        let out = std.bytes.Bytes.new()
+        let rejected = std.bytes.Bytes.new()
+        let stats = chvein.model.empty_stats()
+        let state = LineState.at(0)
+        let _ = process_lines("$head$open", LineLimit {}, f, opts, mut state, mut out, mut rejected, mut stats)
+        assert state.offset == head.len() + open.len()
+        assert state.safe_offset() == head.len()
+        assert ends_in_open_record("$head$open", opts.policy)
+        assert !ends_in_open_record(head, opts.policy)
+
+        // Docker cuts at 16 KiB. A shorter record without a newline is complete.
+        let part = std.text.from_utf8(Vec.filled(16384, 97u8))?
+        let docker = "{\"log\":\"$part\",\"stream\":\"stdout\",\"time\":\"2025-12-31T08:40:00Z\"}\n{\"log\":\"end\\n\",\"stream\":\"stdout\",\"time\":\"2025-12-31T08:40:00Z\"}\n"
+        assert run_lines(docker, 5000, opts)?.stats.lines_read == 1
+        let short = "{\"log\":\"a\",\"stream\":\"stdout\",\"time\":\"2025-12-31T08:40:00Z\"}\n"
+        assert run_lines("$short$short", 4096, opts)?.stats.lines_read == 2
+    }
+}
+
+test "blank, CRLF and over-long lines count the same however the input is cut" {
+    provide { std.sys.Clock.Fixed } {
+        let opts = test_options(chvein.model.SchemaMode.ClickStack, false)
+        let exact = "{\"msg\":\"${std.text.from_utf8(Vec.filled(MAX_LINE_BYTES - 10, 98u8))?}\"}"
+        assert exact.len() == MAX_LINE_BYTES
+        let long = "word ${std.text.from_utf8(Vec.filled(3000000, 97u8))?}"
+        let input = "\r\n\n{\"msg\":\"a\"}\r\n$exact\r\n$long\n{\"msg\":\"b\"}\n\r\nbad\n$long"
+        let whole = run_lines(input, input.len(), opts)?
+        assert whole.stats.lines_read == 6
+        assert whole.stats.lines_matched == 3
+        assert whole.stats.lines_malformed == 3
+        assert whole.offset == input.len()
+        assert whole.rejected.len() < 2 * MAX_LINE_BYTES + 100
+        for step in [65536u64, 1048576, 1500000] {
+            let cut = run_lines(input, step, opts)?
+            assert cut.stats == whole.stats
+            assert cut.out == whole.out
+            assert cut.rejected == whole.rejected
+        }
+    }
+}
+
+test "--raw-text keeps lines that are not JSON" {
+    provide { std.sys.Clock.Fixed } {
+        let r = run_lines("plain a@b.io\n{\"status\":500}\n{\"msg\":\"json\"}\n", 4096, test_options(chvein.model.SchemaMode.ClickStack, true))?
+        assert r.stats.lines_malformed == 0
+        assert r.stats.lines_matched == 3
+        assert r.out.contains("\"Body\":\"plain [REDACTED]\"")
+        assert r.out.contains("\"Body\":\"{\\\"status\\\":500}\"")
+        assert r.out.contains("\"Body\":\"json\"")
+        assert !r.out.contains("raw.attributes")
     }
 }
 
@@ -186,9 +438,9 @@ test "JSON timestamps always have ten second digits and stay in DateTime64(9) ra
 test "NDJSON records with an unusable timestamp get the ingest time" {
     provide { std.sys.Clock.Fixed } {
         for ts in ["0", "-5", "9300000000", "20261231131500", "9223372036854775807"] {
-            let log = parse_ndjson_line(std.bytes.of_str("{\"ts\":$ts,\"msg\":\"m\"}").view_of(), chvein.model.default_redact_policy())?
+            let p = parse_line("{\"ts\":$ts,\"msg\":\"m\"}", chvein.model.default_redact_policy())?
             let want = if ts == "9223372036854775807" { std.i64.MAX } else { std.sys.Clock.wall().ns }
-            assert log.Timestamp == want
+            assert p.ts_ns == want
         }
     }
 }

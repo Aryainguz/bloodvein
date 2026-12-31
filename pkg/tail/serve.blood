@@ -13,14 +13,14 @@ pub fn run_serve(
     move filter: chvein.pipe.CompiledFilter,
 ) -> bool needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let sw = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-    run_serve_with_signals(move cfg, move filter, move sw)?
+    run_serve_with_signals(move cfg, move filter, move sw)
 }
 
 pub fn run_serve_with_signals(
     move cfg: chvein.model.ServeConfig,
     move filter: chvein.pipe.CompiledFilter,
     move sig_watcher: std.sys.SignalWatcher,
-) -> bool needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> bool needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     let sig_ch = std.sync.Channel.new<std.sys.SignalWatcher>(1)
     defer std.sync.Channel.close_drain(move sig_ch, |move w: std.sys.SignalWatcher| { std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => log_event("warn", "signal_close_error", "failed to close signal watcher") } })
     match std.sync.Channel.send(sig_ch, move sig_watcher) {
@@ -72,7 +72,8 @@ pub fn run_serve_with_signals(
 
     let checkpointed = cfg.checkpoint_path.len() > 0 && cfg.tail_files.len() > 0
     let http_side = cfg.clone()
-    let state = ServiceState.new(move cfg, move filter)?
+    let tail_cfg = cfg.clone()
+    let state = ServiceState.new(move cfg, move filter)
     state.now_ns = std.sys.Clock.now()
     state.wall_ns = std.sys.Clock.wall().ns
     let shared = std.sync.Shared.new_mutex(move state)
@@ -109,6 +110,7 @@ pub fn run_serve_with_signals(
                     .Err(_) => .None,
                 }
                 let last_flush = std.sys.Clock.now()
+                let tailer = Tailer.new(tail_cfg)
                 while !stop.load(std.sync.Ordering.Acquire) {
                     let sig: Option<std.sys.Signal> = if maybe_sw is .Some(sw) {
                         std.sys.Signals.try_recv(sw) catch {
@@ -121,17 +123,12 @@ pub fn run_serve_with_signals(
                         break
                     }
                     let now = std.sys.Clock.now()
-                    let full = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+                    std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
                         st.now_ns = now
                         st.wall_ns = std.sys.Clock.wall().ns
-                        is_backpressured(st)
                     })
                     // Files keep; what does not fit in the queue is read later.
-                    if !full {
-                        poll_tail_files_shared(shared) catch {
-                            std.sys.IoError { .. } => log_event("warn", "tail_poll_io_error", "retrying on next tick")
-                        }
-                    }
+                    tailer.poll(shared)
                     let maybe_b: Option<ServeBatch> = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
                         let interval_ns = st.cfg.batch.flush_interval_ms * 1000000
                         let interval_hit = interval_ns > 0 && now >= last_flush + interval_ns
@@ -143,6 +140,7 @@ pub fn run_serve_with_signals(
                     }
                     std.sys.Clock.sleep(std.time.millis(25))
                 }
+                tailer.close()
                 spill_at.store(std.sys.Clock.now() + spill_after_ns, std.sync.Ordering.Release)
                 stop.store(true, std.sync.Ordering.Release)
                 match move maybe_sw {

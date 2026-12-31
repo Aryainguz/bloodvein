@@ -1,0 +1,655 @@
+namespace chvein.pipe
+
+// One record ready to filter and encode. `log.LogAttributes` stays empty: `attrs` holds the attributes.
+pub struct ParsedLog {
+    pub log: chvein.model.ClickStackLog,
+    pub ts_ns: i64,
+    pub attrs: Vec<chvein.model.KvPair>,
+}
+
+// Records with exactly these fields use this decoder on the hot path.
+// Anything else fails here and goes through the field mapping below.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RawLog {
+    pub ts: i64,
+    pub level: str,
+    pub service: str,
+    pub trace_id: str,
+    pub status: i64,
+    pub latency_ms: i64,
+    pub user_email: str,
+    pub path: str,
+    pub msg: str,
+}
+
+// A line a container runtime wrapped around the application's own output.
+priv struct Frame {
+    pub stderr: bool,
+    pub text: str,
+    pub ts_ns: Option<i64>,
+    pub partial: bool,
+    pub attrs: Vec<chvein.model.KvPair>,
+}
+
+priv enum LineKind {
+    Record { log: ParsedLog },
+    Wrapped { frame: Frame },
+    Unknown,
+}
+
+priv struct JsonField {
+    pub key: str,
+    pub kind: std.json.Kind,
+    pub raw: [u8],
+}
+
+// Docker splits longer output into json-file records of this many bytes, all but the last without a newline.
+const DOCKER_SPLIT_BYTES: u64 = 16384
+
+priv fn classify_line(line: [u8], policy: chvein.model.RedactPolicy) -> LineKind needs { std.sys.Clock } {
+    let start: u64 = 0
+    while start < line.len() && (line[start] == 32 || line[start] == 9) {
+        start += 1
+    }
+    if start == line.len() {
+        return .Unknown
+    }
+    let v = line[start..line.len()]
+    if v[0] == 123 {
+        return match parse_json_object(v, policy, .None, true) {
+            .Some(k) => k,
+            .None => LineKind.Unknown,
+        }
+    }
+    if v[0] >= 48 && v[0] <= 57 {
+        if cri_frame(v) is .Some(f) {
+            return .Wrapped { frame: f }
+        }
+    }
+    .Unknown
+}
+
+priv fn parse_json_object(
+    v: [u8],
+    policy: chvein.model.RedactPolicy,
+    outer_ts: Option<i64>,
+    allow_wrapper: bool,
+) -> Option<LineKind> needs { std.sys.Clock } {
+    let complete = try std.json.decode_bytes<RawLog>(v)
+    if complete is .Ok(raw) {
+        if epoch_time(raw.ts) is .Some(t) {
+            return .Some(LineKind.Record { log: complete_record(move raw, t, policy) })
+        }
+    }
+    let fields = scan_fields(v) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if allow_wrapper {
+        let frame = docker_frame(fields, policy) catch {
+            std.json.Bad { .. } => return .None,
+        }
+        if frame is .Some(f) {
+            return .Some(LineKind.Wrapped { frame: f })
+        }
+    }
+    let record = object_record(fields, policy, outer_ts) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match record {
+        .Some(p) => .Some(LineKind.Record { log: p }),
+        .None => .None,
+    }
+}
+
+priv fn complete_record(move raw: RawLog, ts_ns: i64, policy: chvein.model.RedactPolicy) -> ParsedLog {
+    let sev = chvein.model.parse_severity(raw.level)
+    let attrs: Vec<chvein.model.KvPair> = [chvein.model.KvPair {
+        key: "user_email",
+        value: redact_attr_value("user_email", raw.user_email, policy),
+    }]
+    ParsedLog {
+        log: chvein.model.ClickStackLog {
+            Timestamp: ts_ns,
+            SeverityText: chvein.model.severity_text(sev),
+            SeverityNumber: chvein.model.severity_number(sev),
+            ServiceName: raw.service,
+            TraceId: raw.trace_id,
+            SpanId: "",
+            StatusCode: raw.status,
+            LatencyMs: raw.latency_ms,
+            Path: redact_text(raw.path, policy),
+            Body: redact_text(raw.msg, policy),
+            LogAttributes: "",
+        },
+        ts_ns: ts_ns,
+        attrs: attrs,
+    }
+}
+
+// Plain text becomes the body of an INFO record.
+priv fn text_record(text: str, ts_ns: Option<i64>, policy: chvein.model.RedactPolicy) -> ParsedLog needs { std.sys.Clock } {
+    let ns = ts_ns ?? std.sys.Clock.wall().ns
+    ParsedLog {
+        log: chvein.model.ClickStackLog {
+            Timestamp: ns,
+            SeverityText: chvein.model.severity_text(chvein.model.Severity.Info),
+            SeverityNumber: chvein.model.severity_number(chvein.model.Severity.Info),
+            ServiceName: "",
+            TraceId: "",
+            SpanId: "",
+            StatusCode: 0,
+            LatencyMs: 0,
+            Path: "",
+            Body: redact_text(text, policy),
+            LogAttributes: "",
+        },
+        ts_ns: ns,
+        attrs: [],
+    }
+}
+
+// What the application printed is parsed as JSON when it is JSON, else kept as text.
+priv fn frame_record(frame: Frame, policy: chvein.model.RedactPolicy) -> ParsedLog needs { std.sys.Clock } {
+    let inner: Option<LineKind> = if frame.text.starts_with("{") {
+        parse_json_object(frame.text, policy, frame.ts_ns, false)
+    } else {
+        .None
+    }
+    let p = match inner {
+        .Some(LineKind.Record { log: r }) => r,
+        _ => text_record(frame.text, frame.ts_ns, policy),
+    }
+    p.attrs.push(chvein.model.KvPair {
+        key: "log.iostream",
+        value: if frame.stderr { "stderr" } else { "stdout" },
+    })
+    for kv in frame.attrs {
+        p.attrs.push(chvein.model.KvPair { key: kv.key.clone(), value: kv.value.clone() })
+    }
+    p
+}
+
+// CRI (containerd, CRI-O): `<RFC 3339 time> stdout|stderr P|F[:tags] <text>`.
+priv fn cri_frame(v: [u8]) -> Option<Frame> {
+    let n = v.len()
+    let head_end = if n < 48 { n } else { 48 }
+    let sp = std.bytes.find_byte(v, 0, head_end, 32)
+    if sp == head_end || sp + 9 > n {
+        return .None
+    }
+    let ts_text = std.text.from_utf8_slice(v[0..sp]) catch { std.Malformed { .. } => return .None }
+    let ts = std.time.parse_rfc3339(ts_text) catch { std.Malformed { .. } => return .None }
+    let stream = v[sp + 1..sp + 8]
+    let stderr = std.bytes.eq(stream, b"stderr ")
+    if !stderr && !std.bytes.eq(stream, b"stdout ") {
+        return .None
+    }
+    let tag = sp + 8
+    let partial = v[tag] == 80
+    if !partial && v[tag] != 70 {
+        return .None
+    }
+    let tag_end = std.bytes.find_byte(v, tag, n, 32)
+    if tag_end > tag + 1 && v[tag + 1] != 58 {
+        return .None
+    }
+    let from = if tag_end < n { tag_end + 1 } else { n }
+    .Some(Frame {
+        stderr: stderr,
+        text: std.text.from_utf8_lossy(v[from..n]),
+        ts_ns: .Some(ts.ns),
+        partial: partial,
+        attrs: [],
+    })
+}
+
+// Docker json-file: {"log":"text\n","stream":"stdout","time":"..."}. Shippers such as Fluent Bit
+// add fields to it; those are kept as attributes.
+priv fn docker_frame(fields: Vec<JsonField>, policy: chvein.model.RedactPolicy) -> Option<Frame> fails { std.json.Bad } {
+    let log_at: Option<u64> = .None
+    let stream = ""
+    for i in 0..fields.len() {
+        if fields[i].kind == std.json.Kind.Str {
+            if fields[i].key == "log" {
+                log_at = .Some(i)
+            } else if fields[i].key == "stream" {
+                stream = field_text(fields[i])?
+            }
+        }
+    }
+    let .Some(at) = log_at else { return .None }
+    if stream != "stdout" && stream != "stderr" {
+        return .None
+    }
+    let attrs: Vec<chvein.model.KvPair> = []
+    let ts_ns: Option<i64> = .None
+    let native = true
+    for f in fields {
+        if f.key == "log" || f.key == "stream" {
+            continue
+        }
+        if f.key == "time" {
+            if parse_time(f)? is .Some(t) {
+                ts_ns = .Some(t)
+                continue
+            }
+        } else if f.key != "attrs" {
+            native = false
+        }
+        attrs.push(attribute(f, policy)?)
+    }
+    let text = field_text(fields[at])?
+    let end = text.len()
+    let ended = end > 0 && text.byte(end - 1) == 10
+    if ended {
+        end -= 1
+        if end > 0 && text.byte(end - 1) == 13 {
+            end -= 1
+        }
+    }
+    .Some(Frame {
+        stderr: stream == "stderr",
+        partial: native && !ended && text.len() >= DOCKER_SPLIT_BYTES,
+        text: text[0..end].clone(),
+        ts_ns: ts_ns,
+        attrs: attrs,
+    })
+}
+
+priv fn scan_fields(v: [u8]) -> Vec<JsonField> fails { std.json.Bad } {
+    let fields: Vec<JsonField> = []
+    let c = std.json.Cursor.new(v)
+    while true {
+        let .Some(f) = c.next_field()? else { break }
+        // The cursor now stands right behind the value.
+        let end = c.offset()
+        fields.push(JsonField { key: f.key_str()?, kind: f.value.kind()?, raw: v[end - f.value.raw()?.len()..end] })
+    }
+    if !c.at_end() {
+        fail std.json.Bad { at: c.offset(), expected: "end of line", found: std.json.Token.Other }
+    }
+    fields
+}
+
+// Strings as they are, other scalars as written, objects and arrays as compact JSON.
+priv fn field_text(f: JsonField) -> str fails { std.json.Bad } {
+    if f.kind == std.json.Kind.Str {
+        return std.json.Cursor.new(f.raw).as_str()?
+    }
+    let out = std.bytes.Bytes.with_capacity(f.raw.len())
+    let quoted = false
+    let i: u64 = 0
+    while i < f.raw.len() {
+        let c = f.raw[i]
+        if quoted && c == 92 && i + 1 < f.raw.len() {
+            out.push_byte(c)
+            i += 1
+            out.push_byte(f.raw[i])
+        } else {
+            if c == 34 {
+                quoted = !quoted
+            }
+            if quoted || c > 32 {
+                out.push_byte(c)
+            }
+        }
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail std.json.Bad { at: 0, expected: "UTF-8", found: std.json.Token.Other },
+    }
+}
+
+priv fn attribute(f: JsonField, policy: chvein.model.RedactPolicy) -> chvein.model.KvPair fails { std.json.Bad } {
+    chvein.model.KvPair { key: f.key.clone(), value: redact_attr_value(f.key, field_text(f)?, policy) }
+}
+
+// The best-ranked field seen for one column.
+@derive(Copy)
+priv struct Pick {
+    pub rank: u64,
+    pub at: u64,
+}
+
+const NO_PICK: Pick = Pick { rank: 99, at: 0 }
+
+priv fn Pick.offer(mut p: Pick, rank: u64, at: u64) -> bool {
+    if rank >= p.rank {
+        return false
+    }
+    p.rank = rank
+    p.at = at
+    true
+}
+
+// Map any JSON object onto a log record. A field that names a column but holds a value the
+// column cannot take is kept as an attribute, so nothing in the line is dropped.
+// Answers None for an object that says nothing beyond chvein's own optional fields.
+priv fn object_record(
+    fields: Vec<JsonField>,
+    policy: chvein.model.RedactPolicy,
+    outer_ts: Option<i64>,
+) -> Option<ParsedLog> needs { std.sys.Clock } fails { std.json.Bad } {
+    let used: Vec<bool> = Vec.filled(fields.len(), false)
+    let has_content = false
+    let msg = NO_PICK
+    let time = NO_PICK
+    let level = NO_PICK
+    let service = NO_PICK
+    let when: Option<i64> = .None
+    let sev = chvein.model.Severity.Info
+    let service_name = ""
+    let trace_id = ""
+    let span_id = ""
+    let status: i64 = 0
+    let latency_ms: i64 = 0
+    let path = ""
+
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let is_text = f.kind == std.json.Kind.Str
+        match f.key {
+            "ts" | "level" | "service" | "trace_id" | "status" | "latency_ms" | "user_email" | "path" => {},
+            _ => has_content = true,
+        }
+        match f.key {
+            "msg" | "message" | "event" | "log" | "body" => {
+                if is_text || f.kind == std.json.Kind.Number || f.kind == std.json.Kind.Bool {
+                    let _ = msg.offer(message_rank(f.key), i)
+                }
+            },
+            "ts" | "time" | "timestamp" | "@timestamp" | "t" | "time_iso8601" | "time_local" => {
+                if parse_time(f)? is .Some(t) && time.offer(time_rank(f.key), i) {
+                    when = .Some(t)
+                }
+            },
+            "level" | "severity" | "lvl" | "log.level" => {
+                if parse_level(f)? is .Some(s) && level.offer(level_rank(f.key), i) {
+                    sev = s
+                }
+            },
+            "service" | "service.name" | "service_name" | "app" => {
+                if is_text && service.offer(service_rank(f.key), i) {
+                    service_name = field_text(f)?
+                }
+            },
+            // Loggers are usually class or module paths, which would flood ServiceName.
+            // A plain name is taken when nothing better exists, and always stays an attribute.
+            "logger" => {
+                if is_text && service.rank == NO_PICK.rank {
+                    let name = field_text(f)?
+                    if is_plain_name(name) {
+                        service_name = name
+                    }
+                }
+            },
+            "trace_id" | "traceId" | "trace.id" => {
+                if is_text && trace_id.len() == 0 {
+                    trace_id = field_text(f)?
+                    used[i] = true
+                }
+            },
+            "span_id" | "spanId" | "span.id" => {
+                if is_text && span_id.len() == 0 {
+                    span_id = field_text(f)?
+                    used[i] = true
+                }
+            },
+            "status" => {
+                if parse_whole(f)? is .Some((n, exact)) {
+                    status = n
+                    used[i] = exact
+                }
+            },
+            "latency_ms" => {
+                if parse_whole(f)? is .Some((n, exact)) {
+                    latency_ms = n
+                    used[i] = exact
+                }
+            },
+            "path" => {
+                if is_text {
+                    path = field_text(f)?
+                    used[i] = true
+                }
+            },
+            _ => {},
+        }
+    }
+    if !has_content {
+        return .None
+    }
+
+    for p in [msg, time, level, service] {
+        if p.rank != NO_PICK.rank {
+            used[p.at] = true
+        }
+    }
+    let body = if msg.rank != NO_PICK.rank {
+        redact_text(field_text(fields[msg.at])?, policy)
+    } else {
+        object_body(fields, policy)?
+    }
+    let attrs: Vec<chvein.model.KvPair> = []
+    for i in 0..fields.len() {
+        if !used[i] {
+            attrs.push(attribute(fields[i], policy)?)
+        }
+    }
+    let ts_ns = when ?? outer_ts ?? std.sys.Clock.wall().ns
+    .Some(ParsedLog {
+        log: chvein.model.ClickStackLog {
+            Timestamp: ts_ns,
+            SeverityText: chvein.model.severity_text(sev),
+            SeverityNumber: chvein.model.severity_number(sev),
+            ServiceName: service_name,
+            TraceId: trace_id,
+            SpanId: span_id,
+            StatusCode: status,
+            LatencyMs: latency_ms,
+            Path: redact_text(path, policy),
+            Body: body,
+            LogAttributes: "",
+        },
+        ts_ns: ts_ns,
+        attrs: attrs,
+    })
+}
+
+priv fn message_rank(key: str) -> u64 {
+    match key { "msg" => 0, "message" => 1, "event" => 2, "log" => 3, _ => 4 }
+}
+
+priv fn time_rank(key: str) -> u64 {
+    match key { "ts" => 0, "time" => 1, "timestamp" => 2, "@timestamp" => 3, "t" => 4, "time_iso8601" => 5, _ => 6 }
+}
+
+priv fn level_rank(key: str) -> u64 {
+    match key { "level" => 0, "severity" => 1, "lvl" => 2, _ => 3 }
+}
+
+priv fn service_rank(key: str) -> u64 {
+    match key { "service" => 0, "service.name" => 1, "service_name" => 2, _ => 3 }
+}
+
+priv fn is_plain_name(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c <= 32 || c == 46 || c == 47 || c == 58 || c == 92 {
+            return false
+        }
+    }
+    b.len() > 0
+}
+
+// The whole object as compact JSON, with every value redacted as its attribute would be.
+priv fn object_body(fields: Vec<JsonField>, policy: chvein.model.RedactPolicy) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123)
+    for i in 0..fields.len() {
+        if i > 0 {
+            out.push_byte(44)
+        }
+        out.push_str(std.json.encode<str>(fields[i].key))
+        out.push_byte(58)
+        let text = field_text(fields[i])?
+        let safe = redact_attr_value(fields[i].key, text, policy)
+        if fields[i].kind == std.json.Kind.Str || (safe != text && safe == policy.replacement) {
+            out.push_str(std.json.encode<str>(safe))
+        } else {
+            out.push_str(safe)
+        }
+    }
+    out.push_byte(125)
+    out.to_str() catch {
+        std.Malformed { .. } => fail std.json.Bad { at: 0, expected: "UTF-8", found: std.json.Token.Other },
+    }
+}
+
+// Names as chvein knows them, or pino/bunyan numbers (10 trace .. 60 fatal).
+priv fn parse_level(f: JsonField) -> Option<chvein.model.Severity> fails { std.json.Bad } {
+    let text = field_text(f)?
+    if f.kind == std.json.Kind.Number {
+        let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if n < 10 || n >= 70 {
+            return .None
+        }
+        return .Some(match n / 10 {
+            1 => chvein.model.Severity.Trace,
+            2 => chvein.model.Severity.Debug,
+            3 => chvein.model.Severity.Info,
+            4 => chvein.model.Severity.Warn,
+            5 => chvein.model.Severity.Error,
+            _ => chvein.model.Severity.Fatal,
+        })
+    }
+    if f.kind != std.json.Kind.Str {
+        return .None
+    }
+    let sev = chvein.model.parse_severity(text)
+    if sev == chvein.model.Severity.Info {
+        // parse_severity answers Info for names it does not know; keep those visible.
+        return match std.text.ascii_lower_str(text) {
+            "info" | "inf" | "information" => .Some(sev),
+            _ => .None,
+        }
+    }
+    .Some(sev)
+}
+
+// A whole number, also from a string or a fraction. The flag is false when digits were lost.
+priv fn parse_whole(f: JsonField) -> Option<(i64, bool)> fails { std.json.Bad } {
+    if f.kind != std.json.Kind.Str && f.kind != std.json.Kind.Number {
+        return .None
+    }
+    let text = field_text(f)?
+    let whole: Option<i64> = try std.num.parse_i64(text)
+    if whole is .Some(n) {
+        return .Some((n, true))
+    }
+    if f.kind == std.json.Kind.Str {
+        return .None
+    }
+    let x = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    .Some(((if x < 0.0 { x - 0.5 } else { x + 0.5 }).to_i64(), false))
+}
+
+priv fn parse_time(f: JsonField) -> Option<i64> fails { std.json.Bad } {
+    if f.kind != std.json.Kind.Str && f.kind != std.json.Kind.Number {
+        return .None
+    }
+    let text = field_text(f)?.trim()
+    if decimal_time(text) is .Some(t) {
+        return .Some(t)
+    }
+    if f.kind == std.json.Kind.Str { date_time(text) } else { .None }
+}
+
+priv fn epoch_time(ts: i64) -> Option<i64> {
+    // The model answers 0 for a time it cannot represent.
+    let ns = chvein.model.normalize_timestamp_ns(ts)
+    if ns > 0 { .Some(ns) } else { .None }
+}
+
+// A Unix time in any unit, with an optional fraction read digit by digit (an f64 loses microseconds).
+priv fn decimal_time(text: str) -> Option<i64> {
+    let b: [u8] = text
+    let n = b.len()
+    let dot = std.bytes.find_byte(b, 0, n, 46)
+    let whole: i64 = 0
+    for i in 0..n {
+        if i != dot && (b[i] < 48 || b[i] > 57) {
+            return exponent_time(text)
+        }
+    }
+    if dot == 0 || dot > 19 {
+        return .None
+    }
+    whole = std.num.parse_i64(text[0..dot]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let .Some(t) = epoch_time(whole) else { return .None }
+    if dot >= n {
+        return .Some(t)
+    }
+    let frac: i64 = 0
+    for k in 1..=9 {
+        let at = dot + k
+        frac = frac * 10 + (if at < n { (b[at] - 48).to_i64() } else { 0 })
+    }
+    let part = (frac * (t / whole)) / 1000000000
+    if part > std.i64.MAX - t {
+        return .None
+    }
+    .Some(t + part)
+}
+
+// Seconds written like 1.7671704e9.
+priv fn exponent_time(text: str) -> Option<i64> {
+    if text.len() == 0 || text.byte(0) < 48 || text.byte(0) > 57 {
+        return .None
+    }
+    let x = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if !(x > 0.0 && x < 9223372036.0) {
+        return .None
+    }
+    .Some((x * 1000000000.0).to_i64())
+}
+
+// RFC 3339, and the close relatives loggers write: a space for the T, a comma before the
+// fraction (logback), +0000 or no offset at all (read as UTC), and nginx's $time_local.
+priv fn date_time(text: str) -> Option<i64> {
+    let b: [u8] = text
+    let n = b.len()
+    // Slicing below must not cut a multi-byte character.
+    if n < 19 || std.bytes.find_non_ascii(b, 0, n) != n {
+        return .None
+    }
+    if b[2] == 47 && b[6] == 47 && b[11] == 58 && n >= 20 {
+        let month = "JanFebMarAprMayJunJulAugSepOctNovDec".find(text[3..6]) catch { std.NotFound { .. } => return .None }
+        let mm = month / 3 + 1
+        let pad = if mm < 10 { "0" } else { "" }
+        return date_time("${text[7..11]}-$pad$mm-${text[0..2]}T${text[12..n]}")
+    }
+    let end: u64 = 19
+    if end < n && (b[end] == 46 || b[end] == 44) {
+        end += 1
+        while end < n && b[end] >= 48 && b[end] <= 57 {
+            end += 1
+        }
+    }
+    let zone = text[end..n].trim()
+    let offset = if zone.len() == 0 || zone == "UTC" || zone == "z" {
+        "Z"
+    } else if zone.len() == 5 && zone.byte(0) != 90 {
+        "${zone[0..3]}:${zone[3..5]}"
+    } else if zone.len() == 3 {
+        "$zone:00"
+    } else {
+        zone.clone()
+    }
+    let fraction = if end > 20 { ".${text[20..end]}" } else { "" }
+    let t = std.time.parse_rfc3339("${text[0..10]}T${text[11..19]}$fraction$offset") catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(t.ns)
+}

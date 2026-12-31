@@ -114,6 +114,11 @@ test "precedence: defaults, TOML, environment, flags" {
         assert ship.workers == 1
         assert ship.checkpoint_path == ""
         assert !ship.create_table
+        assert !ship.batch.raw_text
+        assert resolved(["ship", "--config=/c.toml", "--raw-text"])?.batch.raw_text
+        std.sys.write_text("/raw.toml", "[batch]\nraw_text = true\n")?
+        assert resolved(["ship", "--config=/raw.toml"])?.batch.raw_text
+        assert resolved(["serve", "--config=/raw.toml"])?.batch.raw_text
 
         // --listen HOST keeps the port of the layer below.
         assert resolved(["serve", "--listen", "localhost"])?.port == 2000

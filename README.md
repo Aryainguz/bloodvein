@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/Aryainguz/chvein?include_prereleases)](https://github.com/Aryainguz/chvein/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**What can a pre-alpha language do against the OpenTelemetry Collector?** chvein is a log gateway for ClickHouse written in [Blood](https://blood-lang.org): it receives OpenTelemetry logs or reads log files, masks secrets, filters, and inserts into ClickHouse. One binary of about 3 MiB, and benchmarks you can rerun with one command.
+**What can a pre-alpha language do against the OpenTelemetry Collector?** chvein is a log gateway for ClickHouse written in [Blood](https://blood-lang.org): it receives OpenTelemetry logs or reads log files, masks secrets, filters, and inserts into ClickHouse. One binary of about 3.4 MiB, and benchmarks you can rerun with one command.
 
 [Website](https://aryainguz.github.io/chvein/) · [Documentation](https://aryainguz.github.io/chvein/docs/getting-started/) · [Benchmark method and caveats](docs/benchmarks.md)
 

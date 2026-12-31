@@ -1,6 +1,6 @@
 # Getting started
 
-chvein receives logs (OpenTelemetry over HTTP, or files and pipes), masks secrets, filters, and inserts them into ClickHouse in batches. It is a single binary of about 3 MiB that needs nothing but glibc.
+chvein receives logs (OpenTelemetry over HTTP, or files and pipes), masks secrets, filters, and inserts them into ClickHouse in batches. It is a single binary of about 3.4 MiB that needs nothing but glibc.
 
 ## Try it in one command
 

@@ -84,7 +84,7 @@ export function App() {
           <div>
             <p className="eyebrow">A log gateway for ClickHouse, written in Blood</p>
             <h1>What can a pre-alpha language do against the <em>OpenTelemetry Collector?</em></h1>
-            <p className="lead">chvein receives OpenTelemetry logs or reads log files, masks secrets, filters, and inserts into ClickHouse. One binary of about 3 MiB, and benchmarks you can rerun with one command.</p>
+            <p className="lead">chvein receives OpenTelemetry logs or reads log files, masks secrets, filters, and inserts into ClickHouse. One binary of about 3.4 MiB, and benchmarks you can rerun with one command.</p>
             <p className="actions"><a className="button" href="#quickstart">Try the demo</a><a className="button plain" href={doc('getting-started')}>Read the docs</a></p>
           </div>
           <figure className="example">

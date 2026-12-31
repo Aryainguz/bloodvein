@@ -29,6 +29,7 @@ All notable changes to chvein are documented here.
 - The systemd unit could not write its dead-letter directory, and the Kubernetes manifest could not follow container logs.
 
 ### Changed
+- The portable x86_64 binary grew from 2.8 to 3.4 MiB with the added features.
 - The published benchmark numbers are labelled with the builds they came from. Go and Rust are described as what they are: two small shippers written for the comparison.
 
 ## [v0.1.1-alpha] - 2026-12-31

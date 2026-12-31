@@ -1,5 +1,7 @@
 # vein
 
+[![CI](https://github.com/Aryainguz/bloodvein/actions/workflows/ci.yml/badge.svg)](https://github.com/Aryainguz/bloodvein/actions/workflows/ci.yml) [![Deploy Pages](https://github.com/Aryainguz/bloodvein/actions/workflows/pages.yml/badge.svg)](https://aryainguz.github.io/bloodvein/) [![Website](https://img.shields.io/badge/site-aryainguz.github.io%2Fbloodvein-FAFF69?style=flat&labelColor=0b0d10)](https://aryainguz.github.io/bloodvein/)
+
 **A ~2.6 MiB, zero-GC, ClickStack-native OTLP & NDJSON log gateway for ClickHouse — written in [Blood](https://blood-lang.org).**
 
 `vein` runs either as a **long-lived service daemon (`vein serve`)** or a **high-speed batch CLI (`vein ship`)**. It ingests **OTLP/HTTP Protobuf (`application/x-protobuf`)** and **OTLP/HTTP JSON** on `/v1/logs` (with bounded `gzip` decompression), live-tails NDJSON files across rotation/truncation, filters noisy traffic, redacts PII on the fly, exposes `/healthz`, `/readyz`, and **Prometheus `/metrics`**, and streams directly into **ClickStack / HyperDX `otel_logs`** using native **`RowBinary + LZ4`** or **`JSONEachRow + Gzip`**.

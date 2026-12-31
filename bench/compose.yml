@@ -23,7 +23,7 @@ services:
     image: chvein:bench
     build:
       context: ..
-    profiles: [build]
+    profiles: [bench]
 
   quick: &bench
     build: &build

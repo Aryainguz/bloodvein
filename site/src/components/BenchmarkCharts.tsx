@@ -23,11 +23,11 @@ export const OtlpComparisonCharts: React.FC<{ scale: '100k' | '1M' }> = ({ scale
         return (
           <div className="ch-bar-row" key={r.collector}>
             <div className="ch-bar-meta">
-              <span style={{ color: r.isVein ? '#ffffff' : '#9a9a9a', fontWeight: r.isVein ? 500 : 400 }}>
+              <span style={{ color: r.isChvein ? '#ffffff' : '#9a9a9a', fontWeight: r.isChvein ? 500 : 400 }}>
                 {r.shortName}
                 {r.footnote ? '†' : ''}
               </span>
-              <span className="ch-bar-val" style={{ color: r.isVein && i === 0 ? '#FAFF69' : r.isVein ? '#ffffff' : '#9a9a9a' }}>
+              <span className="ch-bar-val" style={{ color: r.isChvein && i === 0 ? '#FAFF69' : r.isChvein ? '#ffffff' : '#9a9a9a' }}>
                 {fmt(val)}
               </span>
             </div>
@@ -36,7 +36,7 @@ export const OtlpComparisonCharts: React.FC<{ scale: '100k' | '1M' }> = ({ scale
                 className="ch-bar-fill"
                 style={{
                   width: `${pct.toFixed(1)}%`,
-                  background: r.isVein ? (i === 0 ? '#FAFF69' : '#c4c952') : '#454545',
+                  background: r.isChvein ? (i === 0 ? '#FAFF69' : '#c4c952') : '#454545',
                 }}
               />
             </div>
@@ -147,15 +147,15 @@ export const BinarySizeChart: React.FC = () => {
         return (
           <div className="ch-bar-row" key={b.name} style={{ marginBottom: 11 }}>
             <div className="ch-bar-meta">
-              <span style={{ color: b.isVein ? '#ffffff' : '#9a9a9a', fontWeight: b.isVein ? 500 : 400 }}>{b.name}</span>
-              <span className="ch-bar-val" style={{ color: b.isVein ? '#FAFF69' : '#9a9a9a' }}>
+              <span style={{ color: b.isChvein ? '#ffffff' : '#9a9a9a', fontWeight: b.isChvein ? 500 : 400 }}>{b.name}</span>
+              <span className="ch-bar-val" style={{ color: b.isChvein ? '#FAFF69' : '#9a9a9a' }}>
                 {b.sizeMib.toFixed(2)} MiB
               </span>
             </div>
             <div className="ch-bar-track" style={{ height: 6 }}>
               <div
                 className="ch-bar-fill"
-                style={{ width: `${pct.toFixed(1)}%`, background: b.isVein ? '#FAFF69' : '#454545' }}
+                style={{ width: `${pct.toFixed(1)}%`, background: b.isChvein ? '#FAFF69' : '#454545' }}
               />
             </div>
           </div>

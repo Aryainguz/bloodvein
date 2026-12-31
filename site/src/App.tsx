@@ -38,7 +38,7 @@ curl -sS http://127.0.0.1:4318/metrics`,
     label: 'chvein serve',
     lang: 'bash',
     code: `./bin/chvein-native serve \\
-  --listen 0.0.0.0:4318 \\
+  --listen 127.0.0.1:4318 \\
   --endpoint http://127.0.0.1:8123 \\
   --table otel_logs \\
   --schema clickstack \\
@@ -51,14 +51,14 @@ curl -sS http://127.0.0.1:4318/metrics`,
   ship: {
     label: 'chvein ship',
     lang: 'bash',
-    code: `./bin/chvein-native ship /var/log/app/events.ndjson \\
+    code: `./bin/chvein-native ship test/fixtures/smoke.ndjson \\
   --endpoint http://127.0.0.1:8123 \\
   --table otel_logs \\
+  --schema clickstack \\
   --format rowbinary --compression lz4 \\
-  --batch-rows 100000 --workers 4 \\
   --min-status 400 --min-latency 500 --min-severity error --match-any \\
-  --checkpoint /var/lib/chvein/app.ckpt \\
-  --dlq /var/spool/chvein/dlq`,
+  --checkpoint /tmp/chvein.ckpt \\
+  --dlq /tmp/chvein-dlq`,
   },
   otel: {
     label: 'OTel SDK',
@@ -73,7 +73,7 @@ export OTEL_LOGS_EXPORTER="otlp"`,
     code: `[server]
 host = "0.0.0.0"
 port = 4318
-max_queue_rows = 200000
+max_queue_rows = 1000000
 max_body_bytes = 16777216
 workers = 0               # 0 = auto-detect CPU shards (up to 8)
 create_table = true       # auto-create ClickStack 16-col otel_logs
@@ -103,6 +103,7 @@ export default function App() {
   const [otlpScale, setOtlpScale] = useState<'1M' | '100k'>('1M');
   const [ndjsonDataset, setNdjsonDataset] = useState<DatasetKey>('1M');
   const [qsTab, setQsTab] = useState<QuickstartTab>('compose');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const otlpRows = OTLP_BENCHMARKS.filter((r) => r.scale === otlpScale);
   const ndjsonRows = NDJSON_MATRIX.filter((r) => r.dataset === ndjsonDataset);
@@ -127,6 +128,15 @@ export default function App() {
           </nav>
 
           <div className="ch-nav-actions">
+            <button
+              type="button"
+              className="ch-nav-menu-btn"
+              aria-label="Toggle navigation menu"
+              aria-expanded={mobileMenuOpen}
+              onClick={() => setMobileMenuOpen((v) => !v)}
+            >
+              {mobileMenuOpen ? '✕' : '☰'}
+            </button>
             <a href={REPO_URL} target="_blank" rel="noreferrer" className="ch-nav-gh">
               <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
                 <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z" />
@@ -138,6 +148,15 @@ export default function App() {
             </a>
           </div>
         </div>
+        {mobileMenuOpen && (
+          <nav className="ch-mobile-nav" aria-label="Mobile navigation">
+            <a href="#benchmarks" onClick={() => setMobileMenuOpen(false)}>Benchmarks</a>
+            <a href="#architecture" onClick={() => setMobileMenuOpen(false)}>Architecture</a>
+            <a href="#quickstart" onClick={() => setMobileMenuOpen(false)}>Quickstart</a>
+            <a href="#reference" onClick={() => setMobileMenuOpen(false)}>Reference</a>
+            <a href="#caveats" onClick={() => setMobileMenuOpen(false)}>Caveats</a>
+          </nav>
+        )}
       </header>
 
       <main id="top">
@@ -150,7 +169,7 @@ export default function App() {
                 <h1 className="ch-h1">
                   Ingest <span className="yellow">1.43M logs/s</span>.
                   <br />
-                  In 2.6 MiB.
+                  With a 2.65 MiB binary.
                 </h1>
                 <p className="ch-hero-lead">
                   chvein is a zero-GC OTLP/HTTP protobuf and NDJSON log gateway written in Blood. It filters noise, redacts PII in-flight, and streams native RowBinary + LZ4 directly into ClickStack&apos;s 16-column otel_logs table.
@@ -206,12 +225,12 @@ export default function App() {
                 <div className="ch-strip-item">
                   <div className="ch-strip-num">1.23 s</div>
                   <div className="ch-strip-label">Total CPU for 1M OTLP</div>
-                  <div className="ch-strip-sub">3.87× less than OTelCol (4.76 s)</div>
+                  <div className="ch-strip-sub">3.87× less (3.03× with PII redact)</div>
                 </div>
                 <div className="ch-strip-item">
-                  <div className="ch-strip-num">2.60 MiB</div>
+                  <div className="ch-strip-num">2.65 MiB</div>
                   <div className="ch-strip-label">Stripped release binary</div>
-                  <div className="ch-strip-sub">1.93 MiB (--opt=s) · 150× smaller</div>
+                  <div className="ch-strip-sub">1.97 MiB (--opt=s) · ~147× smaller</div>
                 </div>
               </div>
             </div>
@@ -225,7 +244,7 @@ export default function App() {
               <div>
                 <h2 className="ch-h2">Live ClickHouse 27.1.1 benchmarks</h2>
                 <p className="ch-lead">
-                  Every number below is a 3-run median measured end-to-end against live ClickHouse 27.1.1.2884 (MergeTree, 8 vCPU Intel Xeon, 15 GiB RAM, Debian 13), with 100% <code>SELECT count()</code> verification after every run. Raw CSVs are committed in <code>bench/</code>.
+                  All live ClickHouse numbers below are 3-run medians measured end-to-end against ClickHouse 27.1.1.2884 (worker scaling also includes dry-run rows labeled explicitly) (MergeTree, 8 vCPU Intel Xeon, 15 GiB RAM, Debian 13), with 100% <code>SELECT count()</code> verification after every run. Raw CSVs are committed in <code>bench/</code>.
                 </p>
               </div>
             </div>
@@ -278,7 +297,7 @@ export default function App() {
                 </thead>
                 <tbody>
                   {otlpRows.map((r, i) => (
-                    <tr key={r.collector} className={r.isVein ? 'is-vein' : ''}>
+                    <tr key={r.collector} className={r.isChvein ? 'is-chvein' : ''}>
                       <td>
                         {r.collector}
                         {r.footnote ? '†' : ''}
@@ -291,8 +310,8 @@ export default function App() {
                       </td>
                       <td className="num">{r.sendMs.toFixed(1)} ms</td>
                       <td className={`num ${i === 0 ? 'hi' : ''}`}>{r.rowsPerSec.toLocaleString()} / s</td>
-                      <td className={`num ${r.isVein ? 'hi' : ''}`}>{r.cpuSec.toFixed(2)} s</td>
-                      <td className={`num ${r.isVein ? 'hi' : ''}`}>{r.peakRssMib.toFixed(1)} MiB</td>
+                      <td className={`num ${r.isChvein ? 'hi' : ''}`}>{r.cpuSec.toFixed(2)} s</td>
+                      <td className={`num ${r.isChvein ? 'hi' : ''}`}>{r.peakRssMib.toFixed(1)} MiB</td>
                       <td className="num">{r.binMib.toFixed(2)} MiB</td>
                       <td className="num">{r.chVerified.toLocaleString()}</td>
                     </tr>
@@ -344,7 +363,7 @@ export default function App() {
                 </thead>
                 <tbody>
                   {ndjsonRows.map((r, i) => (
-                    <tr key={r.impl} className={r.isVein ? 'is-vein' : ''}>
+                    <tr key={r.impl} className={r.isChvein ? 'is-chvein' : ''}>
                       <td>
                         {r.impl}
                         {r.footnote ? '†' : ''}
@@ -367,7 +386,7 @@ export default function App() {
               </table>
             </div>
             <div className="ch-footnote">
-              <strong>† Parity note:</strong> OTel Collector Contrib ran <code>filelog → batch → clickhouse</code> without filter or redaction (inserting all 1,000,000 rows vs 567,405 filtered + redacted rows for chvein and Vector). Go 1.27 and Rust 1.85 baselines are idiomatic stdlib / <code>serde_json</code> + <code>flate2</code> shippers, not tuned SIMD builds. On the like-for-like <code>JSON + Gzip6</code> 50k-batch path, chvein is <strong>1.56× faster</strong> than both baselines and <strong>2.29× faster</strong> than Vector 0.64 with <strong>11× less RAM</strong>.
+              <strong>† Parity note:</strong> OTel Collector Contrib ran <code>filelog → batch → clickhouse</code> without filter or redaction (inserting 100% of rows vs ~56.7% filtered + redacted rows for chvein and Vector; for the selected <code>{ndjsonDataset}</code> dataset, verified ClickHouse row counts are shown in the rightmost column). Go 1.27 and Rust 1.85 baselines are idiomatic stdlib / <code>serde_json</code> + <code>flate2</code> shippers, not tuned SIMD builds. On the like-for-like <code>JSON + Gzip6</code> 50k-batch path, chvein is <strong>1.56× faster</strong> than both baselines and <strong>2.29× faster</strong> than Vector 0.64 with <strong>11× less RAM</strong>.
             </div>
 
             {/* 3. Worker scaling + Binary footprint */}
@@ -393,7 +412,7 @@ export default function App() {
                   </thead>
                   <tbody>
                     {WORKER_SCALING.map((r) => (
-                      <tr key={`${r.mode}-${r.workers}`} className={r.mode === 'live-ch' && r.workers === 8 ? 'is-vein' : ''}>
+                      <tr key={`${r.mode}-${r.workers}`} className={r.mode === 'live-ch' && r.workers === 8 ? 'is-chvein' : ''}>
                         <td>{r.mode === 'live-ch' ? 'Live ClickHouse' : 'Dry-run'}</td>
                         <td className="num">{r.workers}</td>
                         <td className="num">{r.medianMs.toFixed(1)} ms</td>

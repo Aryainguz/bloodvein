@@ -463,11 +463,11 @@ code {
   background: rgba(255, 255, 255, 0.025);
 }
 
-.ch-table tr.is-vein td {
+.ch-table tr.is-chvein td {
   color: var(--ch-text);
 }
 
-.ch-table tr.is-vein td:first-child {
+.ch-table tr.is-chvein td:first-child {
   font-weight: 600;
 }
 
@@ -761,5 +761,117 @@ code {
     gap: 16px;
     overflow-x: auto;
     max-width: 100%;
+  }
+}
+
+/* Mobile menu & stacked architecture diagram */
+.ch-nav-menu-btn {
+  display: none;
+  background: transparent;
+  border: 1px solid var(--ch-border);
+  color: var(--ch-text);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ch-mobile-nav {
+  display: none;
+  flex-direction: column;
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--ch-border);
+  background: var(--ch-bg);
+  gap: 10px;
+}
+
+.ch-mobile-nav a {
+  color: var(--ch-text);
+  text-decoration: none;
+  font-size: 14px;
+  padding: 4px 0;
+}
+
+.ch-arch-mobile {
+  display: none;
+}
+
+.ch-arch-card {
+  border: 1px solid var(--ch-border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  background: var(--ch-surface, #161616);
+}
+
+.ch-arch-card.accent {
+  border-color: rgba(250, 255, 105, 0.45);
+}
+
+.ch-arch-step {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--ch-yellow, #FAFF69);
+  text-transform: uppercase;
+  margin-bottom: 4px;
+}
+
+.ch-arch-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ch-text);
+  margin-bottom: 4px;
+}
+
+.ch-arch-desc {
+  font-size: 12px;
+  color: var(--ch-text-muted);
+  line-height: 1.45;
+}
+
+.ch-arch-arrow {
+  text-align: center;
+  color: var(--ch-yellow, #FAFF69);
+  font-size: 16px;
+  padding: 4px 0;
+}
+
+@media (max-width: 980px) {
+  .ch-nav-menu-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ch-mobile-nav {
+    display: flex;
+  }
+}
+
+@media (max-width: 768px) {
+  .ch-arch-desktop {
+    display: none;
+  }
+  .ch-arch-mobile {
+    display: flex;
+    flex-direction: column;
+  }
+}
+
+@media (max-width: 400px) {
+  .ch-nav-inner {
+    padding: 0 12px;
+    gap: 8px;
+  }
+  .ch-nav-actions {
+    gap: 6px;
+  }
+  .ch-nav-gh {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+  .ch-nav-actions .ch-btn-primary {
+    padding: 6px 10px;
+    font-size: 12px;
+    white-space: nowrap;
   }
 }

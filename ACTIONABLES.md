@@ -1,66 +1,37 @@
-# ACTIONABLES.md — Deployment & Configuration Checklist
+# Actionables & Deployment Checklist
 
-Everything you need to configure before running `vein` against your ClickHouse / ClickStack instance.
+Everything required to deploy `vein` into your own environment.
 
-## 1. ClickHouse Table Setup
+## 1. Environment Variables
 
-Run `bench/docker/init.sql` on your ClickHouse instance before using `--format rowbinary` (column order must match exactly):
-
-```sql
-CREATE TABLE IF NOT EXISTS default.otel_logs (
-    Timestamp      Int64,
-    SeverityText   LowCardinality(String),
-    SeverityNumber UInt8,
-    ServiceName    LowCardinality(String),
-    TraceId        String,
-    SpanId         String,
-    StatusCode     Int64,
-    LatencyMs      Int64,
-    Path           String,
-    Body           String,
-    LogAttributes  String
-) ENGINE = MergeTree()
-ORDER BY (ServiceName, SeverityNumber, Timestamp);
-```
-
-## 2. Required & Optional Environment Variables
-
-| Variable | Default | Required? | Purpose |
+| Variable | Required | Example | Notes |
 |---|---|---|---|
-| `VEIN_CLICKHOUSE_ENDPOINT` | `http://127.0.0.1:8123` | Yes (prod) | ClickHouse HTTP endpoint (or local TLS proxy URL) |
-| `VEIN_CLICKHOUSE_DATABASE` | `default` | Optional | Target ClickHouse database |
-| `VEIN_CLICKHOUSE_TABLE` | `otel_logs` | Optional | Target ClickHouse table |
-| `VEIN_CLICKHOUSE_USER` | `default` | Yes (prod) | ClickHouse `X-ClickHouse-User` header |
-| `VEIN_CLICKHOUSE_PASSWORD` | `""` (empty) | Yes (prod) | ClickHouse `X-ClickHouse-Key` header (never commit!) |
-| `VEIN_FORMAT` | `json` | Optional | `json` (`JSONEachRow`) or `rowbinary` (`RowBinary`, fastest) |
-| `VEIN_COMPRESSION` | `gzip` | Optional | `none`, `gzip`, or `lz4` (recommended with `rowbinary`) |
-| `VEIN_CHECKPOINT_PATH` | `""` (disabled) | Recommended | Path to durable file-offset checkpoint JSON |
-| `VEIN_DLQ_PATH` | `""` (disabled) | Recommended | Path prefix for dead-letter batch files on exhausted retries |
+| `VEIN_CLICKHOUSE_ENDPOINT` | Yes | `http://127.0.0.1:8123` | Plain `http://` only (use local TLS proxy/Envoy/WireGuard if crossing untrusted networks) |
+| `VEIN_CLICKHOUSE_DATABASE` | No (default `default`) | `observability` | Alphanumeric + `_` only |
+| `VEIN_CLICKHOUSE_TABLE` | No (default `otel_logs`) | `otel_logs` | Must match `schema/clickhouse.sql` |
+| `VEIN_CLICKHOUSE_USER` | If CH auth enabled | `vein_writer` | Grant `INSERT` on target table |
+| `VEIN_CLICKHOUSE_PASSWORD` | If CH auth enabled | `<secret>` | Keep in `/etc/vein/secrets.env` (`chmod 600`) |
 
-Verify your resolved configuration without sending traffic:
-```sh
-./bin/vein-native check-config
-```
+## 2. ClickHouse Setup
 
-## 3. Production Networking (TLS)
+1. Apply `schema/clickhouse.sql` to create `otel_logs` (or your chosen table).
+2. Create a least-privilege writer user:
+   ```sql
+   CREATE USER IF NOT EXISTS vein_writer IDENTIFIED BY '<strong-password>';
+   GRANT INSERT ON default.otel_logs TO vein_writer;
+   ```
+3. For optimal throughput, use `--format rowbinary --compression lz4 --batch-rows 50000 --batch-bytes 33554432`.
 
-`vein` v1 intentionally compiles with `tls.Disabled` because Blood's `pkg/tls` is unaudited.
-- **Same-host / VPC:** Point `VEIN_CLICKHOUSE_ENDPOINT` at `http://<private-ip>:8123`.
-- **ClickHouse Cloud / Public HTTPS:** Run a local TLS-terminating proxy (e.g. Caddy, Nginx, or Envoy listening on `http://127.0.0.1:8123` forwarding to `https://<your-service>.clickhouse.cloud:8443`).
+## 3. Operational Hygiene
 
-## 4. Push to Private GitHub Repo
+- **Checkpoints:** Point `--checkpoint` to a persistent local disk path (`/var/lib/vein/*.ckpt`) owned by the `vein` user.
+- **DLQ Replay:** Monitor `/var/spool/vein/dlq` for `.dlq` files; run `vein dlq-replay /var/spool/vein/dlq` via cron/timer or after ClickHouse maintenance.
+- **TLS:** If ClickHouse is remote (e.g. ClickHouse Cloud on port 8443), run a local `stunnel` / `envoy` / `caddy` reverse proxy listening on `127.0.0.1:18123` forwarding to `https://<host>:8443`.
 
-This repository was built and committed locally at `/workspace/vein` (`gh` was not authenticated on this machine). Once authenticated locally, create and push the private repo:
+## 4. Publishing to GitHub (Local Repo)
 
-```sh
-cd /workspace/vein
-gh auth login
-gh repo create Aryainguz/vein --private --source=. --push
-```
-
-## 5. Run Live Docker ClickHouse Benchmark (Optional)
-
-On your Mac or any Docker host, run:
-```sh
-./bench/docker/run-docker-bench.sh
+All commits are currently local on `main` (not pushed). To push:
+```bash
+git remote -v
+git push -u origin main
 ```

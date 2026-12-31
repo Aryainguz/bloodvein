@@ -1,127 +1,281 @@
 # vein
 
-**A high-throughput OTLP/NDJSON log gateway and pre-processor for ClickHouse, written in [Blood](https://github.com/anomalyco/blood).**
+**A 2 MiB, zero-GC, high-throughput OTLP & NDJSON log gateway for ClickHouse — written in [Blood](https://blood-lang.org).**
 
-`vein` ingests structured NDJSON files, stdin streams, or OTLP/HTTP JSON `/v1/logs` payloads, filters and redacts PII on the hot path, encodes ClickStack-compatible rows in `JSONEachRow` or ClickHouse `RowBinary`, compresses batches with Gzip or LZ4, and ships them over keep-alive HTTP into ClickHouse with exponential backoff, durable offset checkpointing, and dead-letter queue (DLQ) spillover.
+`vein` tails NDJSON log files (or stdin / OTLP JSON `/v1/logs`), filters noisy traffic, redacts PII fields on the fly, compresses batches with **LZ4** or **Gzip**, and streams directly into ClickHouse `MergeTree` using native **`RowBinary`** or **`JSONEachRow`** over HTTP.
 
-- **1.45M rows/sec (301.6 MiB/s) on 1 core** in `RowBinary + LZ4` mode (14.6 MiB peak RSS, 2.1 MiB binary)
-- **1.86x faster than Go** and **1.87x faster than Rust (`serde_json` + `flate2` default)** on identical `JSONEachRow + Gzip-6` end-to-end HTTP ingestion — and still **1.69x faster** with `BLOOD_CPU=generic`
-- **Pluggable `Sink` service:** ClickHouse HTTP is implemented today; Postgres, S3, Kafka, or test doubles plug in as new Blood `layer`s without rewriting the pipeline
-- **Capability-isolated & deterministic:** `vein.model` and `vein.pipe` hold zero host capabilities; failure-mode tests simulate ClickHouse 503s, retries, DLQ spillover, and crash recovery in milliseconds via `provide`
+On **1,000,000 NDJSON logs (208 MiB)** into a live **ClickHouse `27.1.1`** server:
+
+| Collector | Throughput (1M logs) | Total CPU | Peak RAM (RSS) | Binary Size |
+|---|---:|---:|---:|---:|
+| **`vein` (`RowBinary + LZ4`, 100k batch)** | **800,845 rows/s** (166.8 MiB/s) | **0.72 s** | **36.2 MiB** | **2.07 MiB** |
+| **`vein` (`RowBinary + LZ4`, 50k batch)** | **539,465 rows/s** (112.3 MiB/s) | **0.71 s** | **22.9 MiB** | **2.07 MiB** |
+| **`vein` (`JSONEachRow + Gzip6`, 50k batch)** | **422,353 rows/s** (87.9 MiB/s) | **1.39 s** | **24.3 MiB** | **2.07 MiB** |
+| Go `1.27` baseline (`JSON + Gzip6`) | 270,342 rows/s (56.3 MiB/s) | 2.70 s | 59.6 MiB | 9.59 MiB |
+| Rust `1.85` native baseline (`JSON + Gzip6`) | 269,876 rows/s (56.2 MiB/s) | 2.65 s | 19.1 MiB | 0.68 MiB |
+| **OpenTelemetry Collector Contrib `0.167.0`**† | 201,514 rows/s (42.0 MiB/s) | 12.51 s | 1,159.3 MiB | 390.8 MiB |
+| **Vector `0.64.0`** (Rust, VRL filter+redact) | 184,647 rows/s (38.4 MiB/s) | 10.37 s | 265.0 MiB | 161.7 MiB |
+
+> **50× less RAM, 17× less CPU, 2.7–4× faster wall-time, and 189× smaller binary than OpenTelemetry Collector Contrib** — while filtering and redacting PII that OTelCol skipped. Full 3-run median tables (10k → 5M logs), batch sweeps, and raw CSVs are in [`bench/RESULTS.md`](bench/RESULTS.md).
+
+![vein Live ClickHouse Benchmark](docs/benchmarks.svg)
+
+---
+
+## Why `vein` Exists
+
+Running a 390 MiB Go-based OpenTelemetry Collector sidecar that spikes to **1.1 GiB RSS** just to ship structured logs into ClickHouse is overkill for focused log pipelines. `vein` does one job — **parse, filter, redact, batch, compress, and ship to ClickHouse** — in a single **2.07 MiB** native binary with **~23 MiB steady RSS** even across 5,000,000-row (1.02 GiB) streams.
 
 ---
 
 ## Architecture
 
+```text
+  NDJSON file / stdin / OTLP /v1/logs JSON
+                    │
+                    ▼
+        ┌───────────────────────┐
+        │   vein.tail / parse   │  Bounded 1 MiB line & 16 MiB OTLP guards
+        │   + offset checkpoint │  Atomic .tmp -> rename, rotation detection
+        └───────────┬───────────┘
+                    │
+                    ▼
+        ┌───────────────────────┐
+        │  vein.filter + redact │  Status / latency / severity / regex predicates
+        │                       │  In-place PII scrubbing (email, card, ssn, keys)
+        └───────────┬───────────┘
+                    │
+                    ▼
+        ┌───────────────────────┐
+        │  vein.sink (batcher)  │  RowBinary or JSONEachRow · LZ4 / Gzip / None
+        │  + retry + DLQ + p99  │  Exponential backoff, durable .dlq replay,
+        └───────────┬───────────┘  per-batch p50/p99/p999 flush latency
+                    │
+                    ▼  HTTP POST (keep-alive)
+             ClickHouse MergeTree
 ```
-pkg/
-  model/   vein.model   Pure schema (ClickStackLog), wire/compression enums, configs, stats (0 caps)
-  pipe/    vein.pipe    Streaming NDJSON parser, compiled regex/numeric filter, single-pass PII redactor,
-                        JSONEachRow & ClickHouse RowBinary encoders (0 caps)
-  sink/    vein.sink    Pluggable `service Sink`, ClickHouse HTTP batcher (Gzip/LZ4, keep-alive Reactor,
-                        exponential backoff, DLQ), deterministic FakeSink test layers
-  tail/    vein.tail    1 MiB chunked file tailer, stdin stream reader, durable offset checkpointing,
-                        OTLP/HTTP JSON /v1/logs ingester
-app/
-  vein/    vein         CLI (`ship`, `otlp`, `bench`, `check-config`)
-```
-
-### Pluggable Sink Design
-
-`vein.sink.Sink` is a Blood `shareable service`:
-
-```blood
-pub shareable service vein.sink.Sink {
-    fn write_batch(batch: vein.model.EncodedBatch) fails { vein.model.SinkError };
-    fn name() -> str;
-}
-```
-
-- Production wires `vein.sink.ClickHouse(move ch_cfg)` over `http.Client.Reactor`.
-- Dry-runs and benchmarks wire `DryRunSink`.
-- Tests wire `vein.sink.FakeSink(fail_count, fail_status)` + `std.sys.MemFs` + `std.sys.Clock.Fixed` to verify zero-data-loss behavior deterministically.
-- Future sinks (Postgres, S3, Kafka) only implement a new `layer ...: Sink`.
 
 ---
 
-## Quickstart
+## When to Use `vein` — and When NOT To
 
-### Prerequisites
-- [Blood `0.0.28`](https://github.com/anomalyco/blood) (`curl -fsSL https://blood-lang.org/install.sh | sh`)
-- Linux x86-64 (glibc 2.27+, Clang 16+) or macOS 15+ Apple Silicon
+### Use `vein` when:
+- You ship high-volume **NDJSON application logs** or **OTLP/HTTP JSON `/v1/logs`** into **ClickHouse**.
+- You run on memory-constrained nodes, edge boxes, or dense Kubernetes DaemonSets where **23 MiB RSS** vs **265–1,159 MiB RSS** directly cuts infrastructure cost.
+- You want **drop-noise + PII redaction before ClickHouse** so you don't pay storage or MergeTree CPU on 200 OK health checks or raw emails/API keys.
+- You want **native `RowBinary + LZ4`** ingestion (up to **800k rows/s** per core) without writing a custom shipper.
 
-### Build & Test
+### Do NOT use `vein` when:
+- You need **50+ inputs/outputs** (Kafka, S3, Datadog, Splunk, Elasticsearch, Prometheus remote-write, traces + metrics). Use **Vector** or **OpenTelemetry Collector**.
+- You need **native TLS / mTLS directly in the shipper** without a sidecar or reverse proxy. `vein` currently speaks plain HTTP only (see [Honest Caveats](#honest-caveats--limitations)).
+- You need **OTLP gRPC / Protobuf** ingestion today (`vein` currently supports OTLP/HTTP JSON `/v1/logs`).
+- You need **exactly-once** delivery semantics across crashes (ClickHouse + offset checkpoints give **at-least-once** delivery; deduplicate with `ReplacingMergeTree` or insert IDs if required).
 
-```sh
-blood check
-blood test
-blood lint
+---
 
-# Release builds (native CPU and portable generic x86-64)
-blood build vein.main --release --lto=thin -o bin/vein-native
-BLOOD_CPU=generic blood build vein.main --release --lto=thin -o bin/vein-generic
+## 5-Minute Quickstart (Local ClickHouse)
+
+### 1. Start ClickHouse & create the schema
+
+```bash
+docker run -d --name clickhouse-vein \
+  -p 18123:8123 -p 19000:9000 \
+  clickhouse/clickhouse-server:latest
+
+curl -sS "http://127.0.0.1:18123/" --data-binary @schema/clickhouse.sql
 ```
 
-### Usage
+### 2. Build `vein` (requires Blood `0.0.28+`)
 
-```sh
-# Validate resolved ClickHouse URL and pipeline config
-./bin/vein-native check-config --format rowbinary --compression lz4
+```bash
+blood build --release --lto=full -o bin/vein
+strip -s bin/vein
+./bin/vein --help
+```
 
-# Ship an NDJSON file into ClickHouse with checkpointing, PII redaction, and DLQ
-./bin/vein-native ship /var/log/app.ndjson \
-  --endpoint http://127.0.0.1:8123 \
-  --database default --table otel_logs \
-  --format rowbinary --compression lz4 \
-  --batch-rows 10000 \
+*(For a portable x86-64 binary across mixed CPUs, prefix with `BLOOD_CPU=generic`. For minimum binary size — 1.53 MiB — add `--opt=s`.)*
+
+### 3. Validate config & ship logs
+
+```bash
+# Fail-fast config validation (exits 2 on bad endpoint/table/batch bounds)
+./bin/vein check-config \
+  --endpoint http://127.0.0.1:18123 \
+  --database default \
+  --table otel_logs
+
+# Generate 100k realistic NDJSON logs and ship with RowBinary + LZ4
+python3 bench/gen_logs.py 100000 /tmp/sample.ndjson
+./bin/vein ship /tmp/sample.ndjson \
+  --endpoint http://127.0.0.1:18123 \
+  --format rowbinary \
+  --compression lz4 \
+  --batch-rows 50000 \
   --min-status 400 --min-latency 500 --min-severity error --match-any \
-  --checkpoint /var/lib/vein/offsets.json \
-  --dlq /var/lib/vein/dlq/app
+  --checkpoint /tmp/sample.ckpt \
+  --dlq /tmp/vein-dlq
 
+# Verify rows landed in ClickHouse
+curl -sS "http://127.0.0.1:18123/?query=SELECT+count()+FROM+default.otel_logs"
+```
+
+### 4. Ship from `stdin`, ingest OTLP JSON, or replay DLQ
+
+```bash
 # Stream from stdin
-tail -F /var/log/app.ndjson | ./bin/vein-native ship - --endpoint http://127.0.0.1:8123
+tail -F /var/log/app/app.ndjson | ./bin/vein ship - --endpoint http://127.0.0.1:18123
 
 # Ingest an OTLP/HTTP JSON /v1/logs payload
-./bin/vein-native otlp ./otlp_logs.json --endpoint http://127.0.0.1:8123
+./bin/vein otlp payload.json --endpoint http://127.0.0.1:18123
 
-# Run local pipeline throughput benchmark (DryRunSink)
-./bin/vein-native bench ./bench/logs_1m.ndjson --format rowbinary --compression lz4
+# Replay dead-lettered batches after ClickHouse recovers (deletes .dlq files only on HTTP 200)
+./bin/vein dlq-replay /var/spool/vein/dlq --endpoint http://127.0.0.1:18123
 ```
 
 ---
 
-## Benchmarks (Measured)
+## Deployment Snippets
 
-**Host:** Linux x86-64 (Intel Xeon 8 vCPU, 15 GiB RAM, Debian 13, glibc 2.41, Clang 19.1.7).  
-**Toolchains:** Blood `0.0.28 (#de7e0ab5)`, Rust `1.85.1` (`serde_json 1.0.158`, `flate2 1.2.0` / `miniz_oxide 0.9.1`), Go `1.27.3`.  
-**Dataset:** 1,000,000 synthetic NDJSON telemetry logs (**208.23 MiB**), generated via `node bench/gen_logs.mjs`.  
-**Workload:** Stream file → parse JSON → filter (`status >= 400 || latency_ms >= 500 || severity >= ERROR`, **567,405 matched rows**) → redact PII → encode ClickStack schema → batch (10,000 rows / 4 MiB, **57 batches**) → compress → HTTP/1.1 keep-alive POST to local ClickHouse-protocol HTTP receiver (`bench/baselines/ch_receiver.go`).  
-**Methodology:** 1 warmup + 3 timed runs (median reported). 100% row and batch parity verified (`matched=567,405`, `batches=57`, `retried=0`, `dlq=0`).
+### `systemd` Service
 
-| Implementation | Median (ms) | Throughput | Input Rows/s (1 core) | p99 Batch HTTP | Peak RSS | CPU% | Binary Size |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **`vein` (Blood native, `RowBinary + LZ4`)** | **690.4** | **301.6 MiB/s** | **1,448,467** | 0.08 ms | **14.6 MiB** | 99.2% | 2.1 MiB |
-| **`vein` (Blood native, `JSONEachRow + LZ4`)** | **960.3** | **216.8 MiB/s** | **1,041,325** | 0.09 ms | **14.7 MiB** | 99.4% | 2.1 MiB |
-| **`vein` (Blood native, `JSONEachRow + Gzip-6`)** | **1,404.7** | **148.2 MiB/s** | **711,914** | 0.06 ms | **14.7 MiB** | 99.6% | 2.1 MiB |
-| **`vein` (Blood `BLOOD_CPU=generic`, `JSONEachRow + Gzip-6`)** | **1,543.0** | **135.0 MiB/s** | **648,098** | 0.07 ms | **14.7 MiB** | 99.6% | 2.2 MiB |
-| **Go 1.27.3 (`JSONEachRow + Gzip-6`, `net/http`)** | 2,613.0 | 79.7 MiB/s | 382,708 | 0.09 ms | 22.8 MiB | 101.6% | 9.6 MiB |
-| **Rust 1.85.1 (`target-cpu=native`, `JSONEachRow + Gzip-6`)** | 2,633.4 | 79.1 MiB/s | 379,730 | 0.06 ms | 14.7 MiB | 99.8% | 700 KiB |
+```ini
+[Unit]
+Description=vein ClickHouse log gateway
+After=network-online.target
+Wants=network-online.target
 
-To reproduce locally:
-```sh
-python3 bench/run_1m_bench.py
+[Service]
+Type=simple
+User=vein
+Group=vein
+Environment=VEIN_CLICKHOUSE_ENDPOINT=http://127.0.0.1:8123
+Environment=VEIN_CLICKHOUSE_DATABASE=default
+Environment=VEIN_CLICKHOUSE_TABLE=otel_logs
+Environment=VEIN_CLICKHOUSE_USER=default
+EnvironmentFile=-/etc/vein/secrets.env
+ExecStart=/usr/local/bin/vein ship /var/log/app/events.ndjson \
+  --format rowbinary \
+  --compression lz4 \
+  --batch-rows 50000 \
+  --batch-bytes 33554432 \
+  --checkpoint /var/lib/vein/events.ckpt \
+  --dlq /var/spool/vein/dlq
+Restart=always
+RestartSec=3s
+KillSignal=SIGTERM
+TimeoutStopSec=15s
+MemoryMax=128M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
 ```
 
-To benchmark against a live ClickHouse server, Go OTel Collector, and Vector in Docker:
-```sh
-./bench/docker/run-docker-bench.sh
+### Docker Compose (with local ClickHouse or TLS proxy)
+
+```yaml
+services:
+  vein:
+    image: debian:bookworm-slim
+    command:
+      - /usr/local/bin/vein
+      - ship
+      - /logs/app.ndjson
+      - --endpoint=http://clickhouse:8123
+      - --format=rowbinary
+      - --compression=lz4
+      - --batch-rows=50000
+      - --checkpoint=/state/app.ckpt
+      - --dlq=/state/dlq
+    environment:
+      VEIN_CLICKHOUSE_USER: default
+      VEIN_CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD}"
+    volumes:
+      - ./bin/vein:/usr/local/bin/vein:ro
+      - /var/log/app:/logs:ro
+      - vein-state:/state
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    restart: unless-stopped
+
+volumes:
+  vein-state:
 ```
 
 ---
 
-## Honest Caveats & Methodology Notes
+## Configuration Reference
 
-1. **Blood is pre-alpha (`0.0.28`):** No backward compatibility before 1.0, and the compiler's ownership checker still has known gaps documented in `anomalyco/blood`.
-2. **Unaudited TLS → plain HTTP only in v1:** Blood's `pkg/tls` is unaudited. `vein` explicitly wires `tls.Disabled` at the root so unaudited crypto is never silently used. Run `vein` over localhost/private VPC networks or behind a TLS-terminating sidecar/proxy (Envoy, Nginx, Caddy, or Tailscale).
-3. **Rust baseline honesty:** The Rust baseline uses idiomatic `serde_json` + `flate2`'s default pure-Rust `miniz_oxide` backend (matching Blood's pure-stdlib `std.json` + `std.compress.gzip`). Switching Rust to `simd-json` + `zlib-rs` or C `libdeflate` narrows the gap significantly. The takeaway is that Blood's zero-dependency standard library beats idiomatic Go and Rust out of the box, even under `BLOOD_CPU=generic`.
-4. **Local HTTP receiver vs live ClickHouse:** The measured table above isolates the gateway hot path against a local Go HTTP/1.1 receiver (`ch_receiver.go`) because Docker is not installed on the build VM. Against a live ClickHouse MergeTree table, server-side insert latency will also appear in batch p99s — use `bench/docker/run-docker-bench.sh` on any Docker host to measure full ClickHouse server ingest.
+| Flag | Env Var | Default | Description |
+|---|---|---|---|
+| `--endpoint URL` | `VEIN_CLICKHOUSE_ENDPOINT` | `http://127.0.0.1:8123` | ClickHouse HTTP endpoint (`http://` only; validated fail-fast) |
+| `--database DB` | `VEIN_CLICKHOUSE_DATABASE` | `default` | Target database (strict SQL identifier validation) |
+| `--table TABLE` | `VEIN_CLICKHOUSE_TABLE` | `otel_logs` | Target table (strict SQL identifier validation) |
+| `--user USER` | `VEIN_CLICKHOUSE_USER` | `""` | ClickHouse HTTP Basic Auth user |
+| `--password PASS` | `VEIN_CLICKHOUSE_PASSWORD` | `""` | ClickHouse HTTP Basic Auth password |
+| `--format FMT` | — | `json` | `json` (`JSONEachRow`) or `rowbinary` (`RowBinary`) |
+| `--compression ALG` | — | `gzip` | `none`, `gzip` (level 6), or `lz4` |
+| `--batch-rows N` | — | `10000` | Max rows per flush (`50000`–`100000` recommended for ClickHouse) |
+| `--batch-bytes N` | — | `4194304` | Max uncompressed bytes per flush (use `33554432` for 50k+ rows) |
+| `--min-status N` | — | off | Keep rows with HTTP status ≥ `N` |
+| `--min-latency N` | — | off | Keep rows with `latency_ms` ≥ `N` |
+| `--min-severity LVL` | — | off | Keep rows with severity ≥ `info|warn|error|fatal` |
+| `--match-any` | — | off (AND) | Combine active filter predicates with OR |
+| `--include REGEX` | — | off | Keep rows matching regex on body/path/service |
+| `--exclude REGEX` | — | off | Drop rows matching regex on body/path |
+| `--checkpoint PATH` | — | off | Atomic byte-offset checkpoint file for restart safety |
+| `--dlq PATH` | — | off | Directory/prefix for dead-lettered batches on sink failure |
+| `--no-redact` | — | off | Disable built-in PII redaction |
+| `--dry-run` | — | off | Run full parse/filter/redact/compress pipeline without HTTP POST |
+
+---
+
+## Benchmarks Summary
+
+All benchmarks run **3 times** against a live **ClickHouse `27.1.1.2884`** server with 100% row-count verification. See [`bench/RESULTS.md`](bench/RESULTS.md) for the complete 10k / 100k / 1M / 5M tables, batch-size sweep, and raw CSVs.
+
+### Scaling to 5,000,000 Logs (1.02 GiB → 2,836,135 ClickHouse rows)
+
+| Implementation | Median Wall | Throughput | CPU-sec | Peak RSS | p50 / p99 Flush |
+|---|---:|---:|---:|---:|---:|
+| **`vein-native` (RowBinary+LZ4)** | **9,187.4 ms** | **544,225 rows/s** (113.3 MiB/s) | **3.50 s** | **23.6 MiB** | 99.5 / 106.6 ms |
+| **`vein-native` (JSON+Gzip6)** | **11,913.8 ms** | **419,681 rows/s** (87.4 MiB/s) | 6.86 s | 24.2 MiB | 88.8 / 110.3 ms |
+| Go `1.27` baseline (JSON+Gzip6) | 18,111.4 ms | 276,068 rows/s (57.5 MiB/s) | 13.15 s | 59.1 MiB | — |
+| Rust `1.85` native baseline (JSON+Gzip6) | 18,364.7 ms | 272,261 rows/s (56.7 MiB/s) | 13.13 s | 19.1 MiB | — |
+
+### Binary Size Optimization
+
+| Build Profile | Size | Delta | 1M Dry-Run |
+|---|---:|---:|---:|
+| `--release --lto=thin` (baseline) | 2.10 MiB (2,198,368 B) | — | 745 ms |
+| **`--release --lto=full` + `strip -s`** | **2.07 MiB (2,166,408 B)** | **-1.5%** | **681 ms (-8.6% faster)** |
+| `--release --opt=s --lto=full` + `strip -s` | **1.53 MiB (1,604,328 B)** | **-27.0%** | 748 ms |
+
+---
+
+## Testing
+
+```bash
+# Typecheck, unit/integration tests (22/22), and lint (0 findings)
+blood check && blood test && blood lint
+
+# Live ClickHouse E2E CLI suite (6/6: JSON+Gzip, RowBinary+LZ4, stdin, OTLP, checkpoint restart, DLQ replay)
+python3 bench/e2e_live_clickhouse.py
+```
+
+---
+
+## Honest Caveats & Limitations
+
+1. **Plain HTTP only (no native TLS yet):** Blood's `0.0.28` HTTP client does not yet expose native TLS/HTTPS. `vein` explicitly rejects `https://` endpoints at startup (exit code 2) rather than silently downgrading. In production over untrusted networks, run `vein` against a local TLS-terminating proxy (e.g. Caddy, Envoy, or nginx) or over a WireGuard/service-mesh tunnel.
+2. **At-least-once delivery:** Checkpoints advance atomically after each committed batch. If `vein` is killed with `SIGKILL` after ClickHouse commits a batch but before the checkpoint rename finishes, the last batch may be re-sent on restart. Use `SIGTERM`/`SIGINT` for graceful drain.
+3. **File rotation detection:** Rotation is detected when the file shrinks below the saved byte offset (`size < offset`). If a rotated file grows larger than the old offset before `vein` checks it, inode tracking would be needed (planned for a future release once Blood exposes `stat.ino`).
+4. **Toolchain maturity:** `vein` is built with **Blood `0.0.28`** (an early-stage systems language). Pin the exact compiler version in CI when building from source.
+
+---
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

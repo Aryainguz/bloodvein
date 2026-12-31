@@ -1,0 +1,76 @@
+namespace vein.model
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    InvalidEndpoint { detail: str },
+    TlsNotSupported { detail: str },
+    InvalidIdentifier { field: str, value: str },
+    InvalidBatchLimit { detail: str },
+    InvalidRetryLimit { detail: str },
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+pub fn validate_identifier(field: str, value: str) fails { ConfigError } {
+    if value.len() == 0 || value.len() > 128 {
+        fail ConfigError.InvalidIdentifier { field: field.clone(), value: value.clone() }
+    }
+    let bytes = std.bytes.of_str(value)
+    let v = bytes.view_of()
+    if !is_ident_start(v[0]) {
+        fail ConfigError.InvalidIdentifier { field: field.clone(), value: value.clone() }
+    }
+    let i: u64 = 1
+    while i < v.len() {
+        if !is_ident_char(v[i]) {
+            fail ConfigError.InvalidIdentifier { field: field.clone(), value: value.clone() }
+        }
+        i += 1
+    }
+}
+
+pub fn validate_clickhouse_config(cfg: ClickHouseConfig) fails { ConfigError } {
+    if cfg.endpoint.len() == 0 {
+        fail ConfigError.InvalidEndpoint { detail: "endpoint must not be empty" }
+    }
+    if cfg.endpoint.starts_with("https://") {
+        fail ConfigError.TlsNotSupported {
+            detail: "vein v1 disables unaudited TLS; use http:// over localhost/VPC or a local TLS proxy",
+        }
+    }
+    if !cfg.endpoint.starts_with("http://") {
+        fail ConfigError.InvalidEndpoint { detail: "endpoint must start with http://" }
+    }
+    if cfg.endpoint.len() <= 7 {
+        fail ConfigError.InvalidEndpoint { detail: "endpoint missing host" }
+    }
+    validate_identifier("database", cfg.database)?
+    validate_identifier("table", cfg.table)?
+}
+
+pub fn validate_batch_config(cfg: BatchConfig) fails { ConfigError } {
+    if cfg.max_rows == 0 || cfg.max_rows > 1000000 {
+        fail ConfigError.InvalidBatchLimit { detail: "batch max_rows must be in 1..=1000000" }
+    }
+    if cfg.max_bytes < 1024 || cfg.max_bytes > 134217728 {
+        fail ConfigError.InvalidBatchLimit { detail: "batch max_bytes must be in 1024..=134217728 (128 MiB)" }
+    }
+    if cfg.gzip_level == 0 || cfg.gzip_level > 9 {
+        fail ConfigError.InvalidBatchLimit { detail: "gzip_level must be in 1..=9" }
+    }
+}
+
+pub fn validate_retry_config(cfg: RetryConfig) fails { ConfigError } {
+    if cfg.max_retries > 20 {
+        fail ConfigError.InvalidRetryLimit { detail: "max_retries must be <= 20" }
+    }
+    if cfg.base_backoff_ms > cfg.max_backoff_ms {
+        fail ConfigError.InvalidRetryLimit { detail: "base_backoff_ms must be <= max_backoff_ms" }
+    }
+}

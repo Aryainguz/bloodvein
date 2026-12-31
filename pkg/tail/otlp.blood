@@ -2,6 +2,15 @@ namespace chvein.tail
 
 pub const MAX_OTLP_PAYLOAD_BYTES: u64 = 16777216
 
+// Nesting limit for arrays and maps inside a body or attribute. Both encodings use the same
+// limit; it keeps the JSON form within std.json.MAX_DEPTH.
+priv const MAX_VALUE_DEPTH: u64 = 24
+
+// A request may repeat one large resource across many tiny records, so the encoded rows are
+// capped at this multiple of the body limit instead of growing without bound.
+priv const MAX_ENCODED_EXPANSION: u64 = 4
+priv const MIN_ENCODED_LIMIT: u64 = 4194304
+
 @derive(Eq, Show)
 pub enum OtlpError {
     EmptyPayload,
@@ -11,65 +20,381 @@ pub enum OtlpError {
     DecompressError { detail: str },
 }
 
-@derive(std.Json)
-pub struct OtlpAnyValue {
-    pub stringValue: Option<str>,
+// Encoded rows of one OTLP request, plus its counters.
+pub struct EncodedOtlp {
+    pub encoded: Vec<u8>,
+    pub rows_in: u64,
+    pub rows_out: u64,
+    pub rows_dropped: u64,
+    pub bytes_in: u64,
+    pub is_protobuf: bool,
 }
 
-@derive(std.Json)
-pub struct OtlpKeyValue {
-    pub key: str,
-    pub value: OtlpAnyValue,
+// Text of an OTLP AnyValue. Arrays and maps are JSON whose strings are already redacted.
+pub struct ValueText {
+    pub text: str,
+    pub is_json: bool = false,
 }
 
-@derive(std.Json)
-pub struct OtlpResource {
-    pub attributes: Option<Vec<OtlpKeyValue>>,
+// The one OTLP record builder. The protobuf and JSON decoders only read the wire format and
+// fill in these fields; defaults, redaction, filter fields and row encoding live here, so
+// equivalent requests give identical rows. Rows go straight into `out`, and the columns shared
+// by a resource or scope are encoded once.
+pub struct RowBuilder {
+    pub out: std.bytes.Bytes,
+    pub max_out: u64,
+    pub now_ns: i64,
+    pub policy: chvein.model.RedactPolicy,
+    pub format: chvein.model.WireFormat,
+    pub schema: chvein.model.SchemaMode,
+    pub resource: std.bytes.Bytes,
+    pub scope: std.bytes.Bytes,
+    pub resource_attrs: chvein.pipe.AttrMap,
+    pub scope_attrs: chvein.pipe.AttrMap,
+    // Current record.
+    pub log: chvein.model.ClickStackLog,
+    pub time_ns: u64,
+    pub observed_ns: u64,
+    pub severity_number: u64,
+    pub trace_flags: u8,
+    pub event_name: str,
+    pub attrs: chvein.pipe.AttrMap,
+    pub rows_in: u64,
+    pub rows_out: u64,
+    pub rows_dropped: u64,
 }
 
-@derive(std.Json)
-pub struct OtlpLogRecord {
-    pub timeUnixNano: Option<str>,
-    pub severityNumber: Option<u8>,
-    pub severityText: Option<str>,
-    pub body: Option<OtlpAnyValue>,
-    pub traceId: Option<str>,
-    pub spanId: Option<str>,
-}
-
-@derive(std.Json)
-pub struct OtlpScopeLogs {
-    pub logRecords: Option<Vec<OtlpLogRecord>>,
-}
-
-@derive(std.Json)
-pub struct OtlpResourceLogs {
-    pub resource: Option<OtlpResource>,
-    pub scopeLogs: Option<Vec<OtlpScopeLogs>>,
-}
-
-@derive(std.Json)
-pub struct OtlpExportLogsRequest {
-    pub resourceLogs: Option<Vec<OtlpResourceLogs>>,
-}
-
-priv fn extract_service_name(res: Option<OtlpResource>) -> str {
-    if res is .Some(r) {
-        if r.attributes is .Some(attrs) {
-            for kv in attrs {
-                if kv.key == "service.name" {
-                    if kv.value.stringValue is .Some(s) {
-                        return s.clone()
-                    }
-                }
-            }
-        }
+pub fn RowBuilder.new(
+    payload_len: u64,
+    max_body_bytes: u64,
+    now_ns: i64,
+    policy: chvein.model.RedactPolicy,
+    format: chvein.model.WireFormat,
+    schema: chvein.model.SchemaMode,
+) -> RowBuilder {
+    let max_out = if max_body_bytes > std.u64.MAX / MAX_ENCODED_EXPANSION {
+        std.u64.MAX
+    } else {
+        std.num.max(max_body_bytes * MAX_ENCODED_EXPANSION, MIN_ENCODED_LIMIT)
     }
-    "unknown-service"
+    // The compact schema stores LogAttributes as JSON text in a String column.
+    let attr_format = match schema {
+        chvein.model.SchemaMode.ClickStack => format,
+        chvein.model.SchemaMode.Compact => chvein.model.WireFormat.JsonEachRow,
+    }
+    RowBuilder {
+        out: std.bytes.Bytes.with_capacity(payload_len + 256),
+        max_out: max_out,
+        now_ns: now_ns,
+        policy: policy.clone(),
+        format: format,
+        schema: schema,
+        resource: std.bytes.Bytes.new(),
+        scope: std.bytes.Bytes.new(),
+        resource_attrs: chvein.pipe.AttrMap.new(format),
+        scope_attrs: chvein.pipe.AttrMap.new(format),
+        log: chvein.model.ClickStackLog {
+            Timestamp: 0,
+            SeverityText: "",
+            SeverityNumber: 0,
+            ServiceName: "unknown-service",
+            TraceId: "",
+            SpanId: "",
+            StatusCode: 0,
+            LatencyMs: 0,
+            Path: "",
+            Body: "",
+            LogAttributes: "",
+        },
+        time_ns: 0,
+        observed_ns: 0,
+        severity_number: 0,
+        trace_flags: 0,
+        event_name: "",
+        attrs: chvein.pipe.AttrMap.new(attr_format),
+        rows_in: 0,
+        rows_out: 0,
+        rows_dropped: 0,
+    }
 }
 
-// Parse an OTLP/HTTP JSON /v1/logs payload into ClickStackLog records,
-// apply filter + PII redaction, and emit directly into the Batcher.
+pub fn RowBuilder.begin_resource(mut b: RowBuilder) {
+    b.log.ServiceName = "unknown-service"
+    b.resource_attrs.clear()
+}
+
+pub fn RowBuilder.resource_attr(mut b: RowBuilder, key: str, value: ValueText) {
+    if key.len() == 0 {
+        return
+    }
+    let safe = redact_attr(key, value, b.policy)
+    if key == "service.name" && safe.len() > 0 {
+        b.log.ServiceName = safe.clone()
+    }
+    b.resource_attrs.add(key, safe)
+}
+
+pub fn RowBuilder.finish_resource(mut b: RowBuilder, schema_url: str) {
+    b.resource.clear()
+    chvein.pipe.push_otel_resource(mut b.resource, b.format, schema_url, b.resource_attrs)
+}
+
+pub fn RowBuilder.begin_scope(mut b: RowBuilder) {
+    b.scope_attrs.clear()
+}
+
+pub fn RowBuilder.scope_attr(mut b: RowBuilder, key: str, value: ValueText) {
+    if key.len() > 0 {
+        b.scope_attrs.add(key, redact_attr(key, value, b.policy))
+    }
+}
+
+pub fn RowBuilder.finish_scope(mut b: RowBuilder, schema_url: str, name: str, version: str) {
+    b.scope.clear()
+    chvein.pipe.push_otel_scope(mut b.scope, b.format, schema_url, name, version, b.scope_attrs)
+}
+
+// Output position, to drop rows encoded before their resource or scope was fully known.
+@derive(Copy)
+pub struct RowMark {
+    pub len: u64,
+    pub rows_in: u64,
+    pub rows_out: u64,
+    pub rows_dropped: u64,
+}
+
+pub fn RowBuilder.mark(b: RowBuilder) -> RowMark {
+    RowMark { len: b.out.len(), rows_in: b.rows_in, rows_out: b.rows_out, rows_dropped: b.rows_dropped }
+}
+
+pub fn RowBuilder.rollback(mut b: RowBuilder, m: RowMark) {
+    b.out.truncate(m.len)
+    b.rows_in = m.rows_in
+    b.rows_out = m.rows_out
+    b.rows_dropped = m.rows_dropped
+}
+
+pub fn RowBuilder.begin_record(mut b: RowBuilder) {
+    b.log.SeverityText = ""
+    b.log.TraceId = ""
+    b.log.SpanId = ""
+    b.log.StatusCode = 0
+    b.log.LatencyMs = 0
+    b.log.Path = ""
+    b.log.Body = ""
+    b.time_ns = 0
+    b.observed_ns = 0
+    b.severity_number = 0
+    b.trace_flags = 0
+    b.event_name = ""
+    b.attrs.clear()
+}
+
+pub fn RowBuilder.set_body(mut b: RowBuilder, move value: ValueText) {
+    b.log.Body = if value.is_json { value.text } else { chvein.pipe.redact_text(value.text, b.policy) }
+}
+
+pub fn RowBuilder.record_attr(mut b: RowBuilder, key: str, value: ValueText) {
+    if key.len() == 0 {
+        return
+    }
+    let safe = redact_attr(key, value, b.policy)
+    match key {
+        "http.response.status_code" | "http.status_code" => b.log.StatusCode = attr_i64(safe),
+        "http.server.duration_ms" | "latency_ms" => b.log.LatencyMs = attr_i64(safe),
+        "url.path" | "http.target" => b.log.Path = safe.clone(),
+        _ => {},
+    }
+    b.attrs.add(key, safe)
+}
+
+// Fill in defaults, apply the filter, and encode the record.
+pub fn RowBuilder.finish_record(mut b: RowBuilder, filter: chvein.pipe.CompiledFilter) fails { OtlpError } {
+    b.rows_in += 1
+    b.log.Timestamp = chvein.model.otlp_timestamp_ns(b.time_ns, b.observed_ns, b.now_ns)
+    // 0 is "unspecified", and SeverityNumber is a UInt8 column: anything else unusable is unset too.
+    b.log.SeverityNumber = if b.severity_number >= 1 && b.severity_number <= 255 {
+        b.severity_number.to_u8()
+    } else if b.log.SeverityText.len() > 0 {
+        chvein.model.severity_number_from_text(b.log.SeverityText)
+    } else {
+        chvein.model.severity_number(chvein.model.Severity.Info)
+    }
+    if b.log.SeverityText.len() == 0 {
+        b.log.SeverityText = chvein.model.severity_text_from_number(b.log.SeverityNumber)
+    }
+    if !filter.matches(b.log) {
+        b.rows_dropped += 1
+        return
+    }
+    match b.schema {
+        chvein.model.SchemaMode.ClickStack => chvein.pipe.encode_otel_record(
+            b.log, b.trace_flags, b.event_name,
+            b.resource.view_of(), b.scope.view_of(), b.attrs, b.format, mut b.out,
+        ),
+        chvein.model.SchemaMode.Compact => {
+            let attrs = std.bytes.Bytes.new()
+            b.attrs.write_to(mut attrs)
+            b.log.LogAttributes = std.bytes.Bytes.into_str_lossy(move attrs)
+            chvein.pipe.encode_log(b.log, b.format, mut b.out)
+        },
+    }
+    b.rows_out += 1
+    if b.out.len() > b.max_out {
+        fail OtlpError.PayloadTooLarge { bytes: b.out.len(), limit: b.max_out }
+    }
+}
+
+priv fn redact_attr(key: str, value: ValueText, policy: chvein.model.RedactPolicy) -> str {
+    if value.is_json && !is_sensitive_key(key, policy) {
+        return value.text.clone()
+    }
+    chvein.pipe.redact_attr_value(key, value.text, policy)
+}
+
+// Whether the policy masks every value stored under `key`: ask it about a harmless one.
+priv fn is_sensitive_key(key: str, policy: chvein.model.RedactPolicy) -> bool {
+    chvein.pipe.redact_attr_value(key, "0", policy) != "0"
+}
+
+priv fn attr_i64(text: str) -> i64 {
+    std.num.parse_i64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let x = std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 }
+            x.to_i64()
+        },
+    }
+}
+
+// Trace and span ids are lowercase hex in both encodings; an all-zero id means "not set".
+priv fn normalize_id(id: str) -> str {
+    let zeros: u64 = 0
+    while zeros < id.len() && id.byte(zeros) == 48 {
+        zeros += 1
+    }
+    if zeros == id.len() { "" } else { std.text.ascii_lower_str(id) }
+}
+
+// Shortest decimal that round-trips, spelled like Go's encoding/json (and so like the
+// OpenTelemetry ClickHouse exporter): plain from 1e-6 up to 1e21, else d.ddde+NN.
+pub fn otlp_f64_text(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        return if x > 0.0 { "+Inf" } else { "-Inf" }
+    }
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, x)
+    let e = text.find("e") catch { NotFound { .. } => return text }
+    let exp = std.num.parse_i64(text[e + 1..text.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return text }
+    let out = ""
+    if exp < -6 || exp >= 21 {
+        out.push(text[0..e])
+        out.push(if exp > 0 { "e+" } else { "e" })
+        std.text.push_i64(mut out, exp)
+        return out
+    }
+    let start: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let digits = std.text.replace(text[start..e].clone(), ".", "")
+    out.push(text[0..start])
+    if exp < 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (-exp - 1).to_u64()))
+        out.push(digits)
+        return out
+    }
+    let int_len = exp.to_u64() + 1
+    if digits.len() <= int_len {
+        out.push(digits)
+        out.push(std.text.repeat("0", int_len - digits.len()))
+    } else {
+        out.push(digits[0..int_len])
+        out.push(".")
+        out.push(digits[int_len..digits.len()])
+    }
+    out
+}
+
+priv fn bytes_text(data: [u8]) -> str {
+    std.enc.base64_str(data, std.enc.Base64.Standard)
+}
+
+// Leaves of an array or map rendered as JSON text.
+priv fn push_json_text(mut out: std.bytes.Bytes, s: str, policy: chvein.model.RedactPolicy) {
+    std.json.push_str(mut out, chvein.pipe.redact_text(s, policy))
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    let text = otlp_f64_text(x)
+    if std.f64.is_finite(x) {
+        out.push_str(text)
+    } else {
+        std.json.push_str(mut out, text)
+    }
+}
+
+// Decode one uncompressed OTLP ExportLogsServiceRequest, filter and redact its records, and
+// encode them for ClickHouse. `serve` and `chvein otlp` both come through here.
+pub fn encode_otlp(
+    payload: [u8],
+    is_protobuf: bool,
+    now_ns: i64,
+    max_body_bytes: u64,
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    format: chvein.model.WireFormat,
+    schema: chvein.model.SchemaMode,
+) -> EncodedOtlp fails { OtlpError } {
+    if payload.len() == 0 {
+        fail OtlpError.EmptyPayload
+    }
+    if payload.len() > max_body_bytes {
+        fail OtlpError.PayloadTooLarge { bytes: payload.len(), limit: max_body_bytes }
+    }
+    let b = RowBuilder.new(payload.len(), max_body_bytes, now_ns, policy, format, schema)
+    if is_protobuf {
+        decode_proto_request(payload, filter, mut b)?
+    } else {
+        decode_json_request(payload, filter, mut b)?
+    }
+    let RowBuilder { out, rows_in, rows_out, rows_dropped, .. } = b
+    EncodedOtlp {
+        encoded: std.bytes.Bytes.into_vec(move out),
+        rows_in: rows_in,
+        rows_out: rows_out,
+        rows_dropped: rows_dropped,
+        bytes_in: payload.len(),
+        is_protobuf: is_protobuf,
+    }
+}
+
+// Ingest one OTLP payload into a Batcher and send it. As in `serve`, a request is never split
+// across batches.
+priv fn ingest_otlp(
+    payload: [u8],
+    is_protobuf: bool,
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    mut batcher: chvein.sink.Batcher,
+    mut stats: chvein.model.PipeStats,
+) -> u64 needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { OtlpError, std.sys.IoError } {
+    let enc = encode_otlp(
+        payload, is_protobuf, std.sys.Clock.wall().ns, MAX_OTLP_PAYLOAD_BYTES,
+        filter, policy, batcher.cfg.format, batcher.cfg.schema,
+    )?
+    stats.bytes_in += enc.bytes_in
+    stats.lines_read += enc.rows_in
+    stats.lines_parsed += enc.rows_in
+    stats.lines_matched += enc.rows_out
+    stats.lines_dropped += enc.rows_dropped
+    stats.bytes_out += enc.encoded.len()
+    batcher.buf.push_bytes(enc.encoded.view_of())
+    batcher.pending_rows += enc.rows_out
+    let _ = batcher.flush(mut stats)?
+    enc.rows_out
+}
+
 pub fn ingest_otlp_json(
     payload: [u8],
     filter: chvein.pipe.CompiledFilter,
@@ -77,74 +402,15 @@ pub fn ingest_otlp_json(
     mut batcher: chvein.sink.Batcher,
     mut stats: chvein.model.PipeStats,
 ) -> u64 needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { OtlpError, std.sys.IoError } {
-    if payload.len() == 0 {
-        fail OtlpError.EmptyPayload
-    }
-    if payload.len() > MAX_OTLP_PAYLOAD_BYTES {
-        fail OtlpError.PayloadTooLarge { bytes: payload.len(), limit: MAX_OTLP_PAYLOAD_BYTES }
-    }
-    let req = std.json.decode_bytes<OtlpExportLogsRequest>(payload) catch {
-        e => fail OtlpError.InvalidJson { detail: "$e" }
-    }
-    let emitted: u64 = 0
-    let .Some(rlogs) = req.resourceLogs else {
-        return 0
-    }
-    for rl in rlogs {
-        let svc = extract_service_name(rl.resource)
-        if rl.scopeLogs is .Some(slogs) {
-            for sl in slogs {
-                if sl.logRecords is .Some(recs) {
-                    for rec in recs {
-                        stats.lines_read += 1
-                        stats.lines_parsed += 1
-                        let ts_str = rec.timeUnixNano ?? "0"
-                        let ts = std.num.parse_i64(ts_str) catch {
-                            std.Malformed { .. } => 0,
-                            std.Overflow { .. } => 0,
-                        }
-                        let raw_body = if rec.body is .Some(b) {
-                            b.stringValue ?? ""
-                        } else {
-                            ""
-                        }
-                        let safe_body = chvein.pipe.redact_text(raw_body, policy)
-                        let sev_txt = rec.severityText ?? "INFO"
-                        let sev_enum = chvein.model.parse_severity(sev_txt)
-                        let sev_num = rec.severityNumber ?? chvein.model.severity_number(sev_enum)
-                        let log = chvein.model.ClickStackLog {
-                            Timestamp: ts,
-                            SeverityText: chvein.model.severity_text(sev_enum),
-                            SeverityNumber: sev_num,
-                            ServiceName: svc.clone(),
-                            TraceId: (rec.traceId ?? "").clone(),
-                            SpanId: (rec.spanId ?? "").clone(),
-                            StatusCode: 0,
-                            LatencyMs: 0,
-                            Path: "/v1/logs",
-                            Body: safe_body,
-                            LogAttributes: "{}",
-                        }
-                        if !filter.matches(log) {
-                            stats.lines_dropped += 1
-                            continue
-                        }
-                        let before = batcher.buf.len()
-                        chvein.pipe.encode_log_with_schema(log, batcher.cfg.format, batcher.cfg.schema, mut batcher.buf)
-                        batcher.pending_rows += 1
-                        stats.lines_matched += 1
-                        stats.bytes_out += batcher.buf.len() - before
-                        emitted += 1
-                        if batcher.should_flush() {
-                            let _ = batcher.flush(mut stats)?
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if batcher.pending_rows > 0 {
-        let _ = batcher.flush(mut stats)?
-    }
-    emitted
+    ingest_otlp(payload, false, filter, policy, mut batcher, mut stats)?
+}
+
+pub fn ingest_otlp_protobuf(
+    payload: [u8],
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    mut batcher: chvein.sink.Batcher,
+    mut stats: chvein.model.PipeStats,
+) -> u64 needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { OtlpError, std.sys.IoError } {
+    ingest_otlp(payload, true, filter, policy, mut batcher, mut stats)?
 }

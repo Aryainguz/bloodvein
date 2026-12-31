@@ -175,7 +175,7 @@ pub fn dispatch_service_request(
             return (429, "application/json", std.bytes.of_str("{\"error\":\"ingest queue full, retry later\"}\n"))
         }
         let res = decode_and_encode_otlp_local(
-            headers_raw, body, st.cfg.max_body_bytes,
+            headers_raw, body, 0, st.cfg.max_body_bytes,
             st.filter, st.cfg.policy, st.cfg.batch.format, st.cfg.batch.schema,
         )
         match res {
@@ -308,6 +308,14 @@ priv linear struct ShardedChveinHandler {
     pub max_queue_rows: u64,
 }
 
+// Wall-clock time from the "Date: ...\r\n" line that http hands every handler, which cannot
+// reach std.sys.Clock itself. One-second precision.
+priv fn date_header_ns(date: [u8]) -> i64 {
+    let line = std.text.from_utf8_lossy(date)
+    let value = if line.starts_with("Date: ") { line[6..line.len()].trim() } else { line.trim() }
+    if http.parse_date(value) is .Some(t) { t.ns } else { 0 }
+}
+
 impl http.Handler for ShardedChveinHandler {
     fn check_head(mut h: Self, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
         if head.content_length > h.max_body_bytes {
@@ -332,7 +340,7 @@ impl http.Handler for ShardedChveinHandler {
 
         if req.head.method == http.Method.Post && path_str == "/v1/logs" {
             let local = decode_and_encode_otlp_local(
-                hdr_slice, body_slice, h.max_body_bytes,
+                hdr_slice, body_slice, date_header_ns(date), h.max_body_bytes,
                 h.filter, h.policy, h.format, h.schema,
             )
             match local {

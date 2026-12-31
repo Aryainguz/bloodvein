@@ -1,8 +1,6 @@
 namespace chvein.tail
 
-priv const MAX_PROTO_DEPTH: u64 = 16
-
-// Bounded gzip decompression (protects against gzip bombs via MAX_OTLP_PAYLOAD_BYTES cap).
+// Bounded gzip decompression: output past `max_out` fails instead of growing without limit.
 pub fn decompress_gzip_bounded(input: [u8], max_out: u64) -> Vec<u8> fails { OtlpError } {
     if input.len() == 0 {
         fail OtlpError.EmptyPayload
@@ -11,12 +9,11 @@ pub fn decompress_gzip_bounded(input: [u8], max_out: u64) -> Vec<u8> fails { Otl
     let out: Vec<u8> = []
     let pos: u64 = 0
     while pos < input.len() {
-        let remaining = if out.len() >= max_out { 0 } else { max_out - out.len() }
-        if remaining == 0 {
-            fail OtlpError.PayloadTooLarge { bytes: out.len() + 1, limit: max_out }
-        }
-        let step = if remaining > 65536 { 65536 } else { remaining }
-        let (consumed, _produced) = dec.push_bounded(input[pos..input.len()], step, mut out) catch {
+        // One byte past the limit is enough to notice the overflow, and lets a body of
+        // exactly max_out bytes through.
+        let remaining = max_out - out.len()
+        let step = if remaining >= 65536 { 65536 } else { remaining + 1 }
+        let (consumed, produced) = dec.push_bounded(input[pos..input.len()], step, mut out) catch {
             e => fail OtlpError.DecompressError { detail: "$e" }
         }
         if out.len() > max_out {
@@ -25,17 +22,16 @@ pub fn decompress_gzip_bounded(input: [u8], max_out: u64) -> Vec<u8> fails { Otl
         if consumed == 0 && dec.is_finished() {
             break
         }
-        if consumed == 0 && _produced == 0 {
+        if consumed == 0 && produced == 0 {
             break
         }
         pos += consumed
     }
     while !dec.is_finished() {
-        let remaining = if out.len() >= max_out { 0 } else { max_out - out.len() }
-        if remaining == 0 {
-            fail OtlpError.PayloadTooLarge { bytes: out.len() + 1, limit: max_out }
-        }
-        let step = if remaining > 65536 { 65536 } else { remaining }
+        // One byte past the limit is enough to notice the overflow, and lets a body of
+        // exactly max_out bytes through.
+        let remaining = max_out - out.len()
+        let step = if remaining >= 65536 { 65536 } else { remaining + 1 }
         let produced = dec.finish_bounded(step, mut out) catch {
             e => fail OtlpError.DecompressError { detail: "$e" }
         }
@@ -137,378 +133,322 @@ priv fn skip_field(buf: [u8], wire_type: u64, mut cur: ProtoCursor) fails { Otlp
     }
 }
 
+// Senders do put invalid UTF-8 in protobuf strings; replace the bad bytes with U+FFFD rather
+// than refuse every record in the request.
 priv fn read_string(buf: [u8], mut cur: ProtoCursor) -> str fails { OtlpError } {
     let (s, e) = read_len_bounds(buf, mut cur)?
-    std.text.from_utf8_slice(buf[s..e]) catch {
-        std.Malformed { .. } => fail OtlpError.InvalidProtobuf { detail: "invalid utf-8 string field" }
-    }
+    std.text.from_utf8_lossy(buf[s..e])
 }
 
-priv fn bytes_to_hex(data: [u8]) -> str {
-    std.enc.hex_str(data)
+priv fn read_double(buf: [u8], mut cur: ProtoCursor) -> f64 fails { OtlpError } {
+    std.f64.from_bits(read_fixed64(buf, mut cur)?)
 }
 
-priv fn decode_any_value(buf: [u8], start: u64, end: u64, depth: u64) -> str fails { OtlpError } {
-    if depth >= MAX_PROTO_DEPTH {
-        fail OtlpError.InvalidProtobuf { detail: "max nesting depth exceeded" }
-    }
-    let cur = ProtoCursor { pos: start, end: end }
-    let out = ""
-    while cur.pos < cur.end {
-        let tag = read_varint(buf, mut cur)?
-        let field = tag >> 3
-        let wt = tag & 7
-        if field == 1 && wt == 2 {
-            out = read_string(buf, mut cur)?
-        } else if field == 2 && wt == 0 {
-            let v = read_varint(buf, mut cur)?
-            out = if v != 0 { "true" } else { "false" }
-        } else if field == 3 && wt == 0 {
-            let v = read_varint(buf, mut cur)?
-            out = "${v.to_i64()}"
-        } else if field == 4 && wt == 1 {
-            let bits = read_fixed64(buf, mut cur)?
-            out = "$bits"
-        } else if field == 7 && wt == 2 {
-            let (s, e) = read_len_bounds(buf, mut cur)?
-            out = bytes_to_hex(buf[s..e])
-        } else {
-            skip_field(buf, wt, mut cur)?
-        }
-    }
-    out
-}
-
-priv fn decode_key_value(buf: [u8], start: u64, end: u64, depth: u64) -> chvein.model.KvPair fails { OtlpError } {
-    if depth >= MAX_PROTO_DEPTH {
-        fail OtlpError.InvalidProtobuf { detail: "max nesting depth exceeded" }
-    }
-    let cur = ProtoCursor { pos: start, end: end }
-    let k = ""
-    let v = ""
-    while cur.pos < cur.end {
-        let tag = read_varint(buf, mut cur)?
-        let field = tag >> 3
-        let wt = tag & 7
-        if field == 1 && wt == 2 {
-            k = read_string(buf, mut cur)?
-        } else if field == 2 && wt == 2 {
-            let (vs, ve) = read_len_bounds(buf, mut cur)?
-            v = decode_any_value(buf, vs, ve, depth + 1)?
-        } else {
-            skip_field(buf, wt, mut cur)?
-        }
-    }
-    chvein.model.KvPair { key: k, value: v }
-}
-
-priv fn redact_kv(move kv: chvein.model.KvPair, policy: chvein.model.RedactPolicy) -> chvein.model.KvPair {
-    let safe = chvein.pipe.redact_attr_value(kv.key, kv.value, policy)
-    chvein.model.KvPair { key: kv.key, value: safe }
-}
-
-priv fn sev_text_from_num(n: u8) -> str {
-    if n >= 21 { "FATAL" }
-    else if n >= 17 { "ERROR" }
-    else if n >= 13 { "WARN" }
-    else if n >= 9 { "INFO" }
-    else if n >= 5 { "DEBUG" }
-    else { "TRACE" }
-}
-
-priv fn decode_resource(buf: [u8], start: u64, end: u64, policy: chvein.model.RedactPolicy) -> (str, Vec<chvein.model.KvPair>) fails { OtlpError } {
-    let cur = ProtoCursor { pos: start, end: end }
-    let svc = "unknown-service"
-    let attrs: Vec<chvein.model.KvPair> = []
-    while cur.pos < cur.end {
-        let tag = read_varint(buf, mut cur)?
-        let field = tag >> 3
-        let wt = tag & 7
-        if field == 1 && wt == 2 {
-            let (ks, ke) = read_len_bounds(buf, mut cur)?
-            let kv = redact_kv(decode_key_value(buf, ks, ke, 1)?, policy)
-            if kv.key == "service.name" && kv.value.len() > 0 {
-                svc = kv.value.clone()
-            }
-            if kv.key.len() > 0 {
-                attrs.push(move kv)
-            }
-        } else {
-            skip_field(buf, wt, mut cur)?
-        }
-    }
-    (svc, attrs)
-}
-
-priv fn decode_scope(buf: [u8], start: u64, end: u64, policy: chvein.model.RedactPolicy) -> (str, str, Vec<chvein.model.KvPair>) fails { OtlpError } {
-    let cur = ProtoCursor { pos: start, end: end }
-    let name = ""
-    let version = ""
-    let attrs: Vec<chvein.model.KvPair> = []
-    while cur.pos < cur.end {
-        let tag = read_varint(buf, mut cur)?
-        let field = tag >> 3
-        let wt = tag & 7
-        if field == 1 && wt == 2 {
-            name = read_string(buf, mut cur)?
-        } else if field == 2 && wt == 2 {
-            version = read_string(buf, mut cur)?
-        } else if field == 3 && wt == 2 {
-            let (ks, ke) = read_len_bounds(buf, mut cur)?
-            let kv = redact_kv(decode_key_value(buf, ks, ke, 1)?, policy)
-            if kv.key.len() > 0 {
-                attrs.push(move kv)
-            }
-        } else {
-            skip_field(buf, wt, mut cur)?
-        }
-    }
-    (name, version, attrs)
-}
-
-priv fn clone_kvs(kvs: [chvein.model.KvPair]) -> Vec<chvein.model.KvPair> {
-    let out: Vec<chvein.model.KvPair> = Vec.with_capacity(kvs.len())
-    for kv in kvs {
-        out.push(chvein.model.KvPair { key: kv.key.clone(), value: kv.value.clone() })
-    }
-    out
-}
-
-priv fn decode_log_record(
+// AnyValue as text: plain for scalars, JSON for arrays and maps. The last field set wins.
+priv fn decode_any_value(
     buf: [u8],
     start: u64,
     end: u64,
-    svc: str,
-    res_schema: str,
-    res_attrs: [chvein.model.KvPair],
-    scope_schema: str,
-    scope_name: str,
-    scope_ver: str,
-    scope_attrs: [chvein.model.KvPair],
     policy: chvein.model.RedactPolicy,
-) -> (chvein.model.OtelLogRow, i64, i64, str) fails { OtlpError } {
+) -> ValueText fails { OtlpError } {
     let cur = ProtoCursor { pos: start, end: end }
-    let ts_ns: i64 = 0
-    let obs_ns: i64 = 0
-    let sev_num: u8 = 9
-    let sev_txt = ""
-    let body = ""
-    let trace_id = ""
-    let span_id = ""
-    let flags: u8 = 0
-    let event_name = ""
-    let log_attrs: Vec<chvein.model.KvPair> = []
-    let status_code: i64 = 0
-    let latency_ms: i64 = 0
-    let path_val = ""
+    let v = ValueText { text: "" }
+    while cur.pos < cur.end {
+        let tag = read_varint(buf, mut cur)?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 2 {
+            v = ValueText { text: read_string(buf, mut cur)? }
+        } else if field == 2 && wt == 0 {
+            v = ValueText { text: if read_varint(buf, mut cur)? != 0 { "true" } else { "false" } }
+        } else if field == 3 && wt == 0 {
+            v = ValueText { text: "${read_varint(buf, mut cur)?.to_i64()}" }
+        } else if field == 4 && wt == 1 {
+            v = ValueText { text: otlp_f64_text(read_double(buf, mut cur)?) }
+        } else if (field == 5 || field == 6) && wt == 2 {
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            let out = std.bytes.Bytes.new()
+            push_proto_list(buf, s, e, field == 6, 1, policy, mut out)?
+            v = ValueText { text: std.bytes.Bytes.into_str_lossy(move out), is_json: true }
+        } else if field == 7 && wt == 2 {
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            v = ValueText { text: bytes_text(buf[s..e]) }
+        } else {
+            skip_field(buf, wt, mut cur)?
+        }
+    }
+    v
+}
 
+// AnyValue as a JSON value inside an array or map.
+priv fn push_proto_value(
+    buf: [u8],
+    start: u64,
+    end: u64,
+    depth: u64,
+    policy: chvein.model.RedactPolicy,
+    mut out: std.bytes.Bytes,
+) fails { OtlpError } {
+    let cur = ProtoCursor { pos: start, end: end }
+    let at = out.len()
+    out.push_str("null")
+    while cur.pos < cur.end {
+        let tag = read_varint(buf, mut cur)?
+        let field = tag >> 3
+        let wt = tag & 7
+        if field == 1 && wt == 2 {
+            let s = read_string(buf, mut cur)?
+            out.truncate(at)
+            push_json_text(mut out, s, policy)
+        } else if field == 2 && wt == 0 {
+            let v = read_varint(buf, mut cur)?
+            out.truncate(at)
+            out.push_str(if v != 0 { "true" } else { "false" })
+        } else if field == 3 && wt == 0 {
+            let v = read_varint(buf, mut cur)?
+            out.truncate(at)
+            out.push_i64(v.to_i64())
+        } else if field == 4 && wt == 1 {
+            let v = read_double(buf, mut cur)?
+            out.truncate(at)
+            push_json_f64(mut out, v)
+        } else if (field == 5 || field == 6) && wt == 2 {
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            out.truncate(at)
+            push_proto_list(buf, s, e, field == 6, depth + 1, policy, mut out)?
+        } else if field == 7 && wt == 2 {
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            out.truncate(at)
+            std.json.push_str(mut out, bytes_text(buf[s..e]))
+        } else {
+            skip_field(buf, wt, mut cur)?
+        }
+    }
+}
+
+// ArrayValue or KeyValueList (both `repeated values = 1`) as a JSON array or object.
+priv fn push_proto_list(
+    buf: [u8],
+    start: u64,
+    end: u64,
+    is_map: bool,
+    depth: u64,
+    policy: chvein.model.RedactPolicy,
+    mut out: std.bytes.Bytes,
+) fails { OtlpError } {
+    if depth > MAX_VALUE_DEPTH {
+        fail OtlpError.InvalidProtobuf { detail: "value nested too deeply" }
+    }
+    let cur = ProtoCursor { pos: start, end: end }
+    let first = true
+    out.push_byte(if is_map { 123 } else { 91 })
+    while cur.pos < cur.end {
+        let tag = read_varint(buf, mut cur)?
+        if tag != 10 {
+            skip_field(buf, tag & 7, mut cur)?
+            continue
+        }
+        let (s, e) = read_len_bounds(buf, mut cur)?
+        if !first {
+            out.push_byte(44)
+        }
+        first = false
+        if !is_map {
+            push_proto_value(buf, s, e, depth, policy, mut out)?
+            continue
+        }
+        let (key, vs, ve) = decode_key_value(buf, s, e)?
+        std.json.push_str(mut out, key)
+        out.push_byte(58)
+        if is_sensitive_key(key, policy) {
+            std.json.push_str(mut out, policy.replacement)
+        } else {
+            push_proto_value(buf, vs, ve, depth, policy, mut out)?
+        }
+    }
+    out.push_byte(if is_map { 125 } else { 93 })
+}
+
+// A KeyValue as its key and the bounds of its still encoded value.
+priv fn decode_key_value(buf: [u8], start: u64, end: u64) -> (str, u64, u64) fails { OtlpError } {
+    let cur = ProtoCursor { pos: start, end: end }
+    let key = ""
+    let vs = end
+    let ve = end
+    while cur.pos < cur.end {
+        let tag = read_varint(buf, mut cur)?
+        if tag == 10 {
+            key = read_string(buf, mut cur)?
+        } else if tag == 18 {
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            vs = s
+            ve = e
+        } else {
+            skip_field(buf, tag & 7, mut cur)?
+        }
+    }
+    (key, vs, ve)
+}
+
+priv fn read_attribute(
+    buf: [u8],
+    mut cur: ProtoCursor,
+    policy: chvein.model.RedactPolicy,
+) -> (str, ValueText) fails { OtlpError } {
+    let (s, e) = read_len_bounds(buf, mut cur)?
+    let (key, vs, ve) = decode_key_value(buf, s, e)?
+    (key, decode_any_value(buf, vs, ve, policy)?)
+}
+
+priv fn decode_log_record(buf: [u8], start: u64, end: u64, mut b: RowBuilder) fails { OtlpError } {
+    let cur = ProtoCursor { pos: start, end: end }
+    b.begin_record()
     while cur.pos < cur.end {
         let tag = read_varint(buf, mut cur)?
         let field = tag >> 3
         let wt = tag & 7
         if field == 1 && wt == 1 {
-            ts_ns = read_fixed64(buf, mut cur)?.to_i64()
+            b.time_ns = read_fixed64(buf, mut cur)?
         } else if field == 11 && wt == 1 {
-            obs_ns = read_fixed64(buf, mut cur)?.to_i64()
+            b.observed_ns = read_fixed64(buf, mut cur)?
         } else if field == 2 && wt == 0 {
-            let n = read_varint(buf, mut cur)?
-            sev_num = if n > 255 { 24 } else { n.to_u8() }
+            b.severity_number = read_varint(buf, mut cur)?
         } else if field == 3 && wt == 2 {
-            sev_txt = read_string(buf, mut cur)?
+            b.log.SeverityText = read_string(buf, mut cur)?
         } else if field == 5 && wt == 2 {
-            let (bs, be) = read_len_bounds(buf, mut cur)?
-            body = chvein.pipe.redact_text(decode_any_value(buf, bs, be, 1)?, policy)
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            let value = decode_any_value(buf, s, e, b.policy)?
+            b.set_body(move value)
         } else if field == 6 && wt == 2 {
-            let (ks, ke) = read_len_bounds(buf, mut cur)?
-            let kv = redact_kv(decode_key_value(buf, ks, ke, 1)?, policy)
-            if kv.key == "http.response.status_code" || kv.key == "http.status_code" {
-                status_code = std.num.parse_i64(kv.value) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
-            } else if kv.key == "http.server.duration_ms" || kv.key == "latency_ms" {
-                latency_ms = std.num.parse_i64(kv.value) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
-            } else if kv.key == "url.path" || kv.key == "http.target" {
-                path_val = kv.value.clone()
-            }
-            if kv.key.len() > 0 {
-                log_attrs.push(move kv)
-            }
+            let (key, value) = read_attribute(buf, mut cur, b.policy)?
+            b.record_attr(key, value)
         } else if field == 8 && wt == 5 {
-            flags = (read_fixed32(buf, mut cur)? & 255).to_u8()
+            b.trace_flags = (read_fixed32(buf, mut cur)? & 255).to_u8()
         } else if field == 9 && wt == 2 {
-            let (ts, te) = read_len_bounds(buf, mut cur)?
-            trace_id = bytes_to_hex(buf[ts..te])
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            b.log.TraceId = normalize_id(std.enc.hex_str(buf[s..e]))
         } else if field == 10 && wt == 2 {
-            let (ss, se) = read_len_bounds(buf, mut cur)?
-            span_id = bytes_to_hex(buf[ss..se])
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            b.log.SpanId = normalize_id(std.enc.hex_str(buf[s..e]))
         } else if field == 12 && wt == 2 {
-            event_name = read_string(buf, mut cur)?
+            b.event_name = read_string(buf, mut cur)?
         } else {
             skip_field(buf, wt, mut cur)?
         }
     }
-
-    let final_ts = if ts_ns != 0 { ts_ns } else { obs_ns }
-    let final_sev_txt = if sev_txt.len() > 0 { sev_txt } else { sev_text_from_num(sev_num) }
-
-    let row = chvein.model.OtelLogRow {
-        Timestamp: chvein.model.normalize_timestamp_ns(final_ts),
-        TraceId: trace_id,
-        SpanId: span_id,
-        TraceFlags: flags,
-        SeverityText: final_sev_txt,
-        SeverityNumber: sev_num,
-        ServiceName: svc.clone(),
-        Body: body,
-        ResourceSchemaUrl: res_schema.clone(),
-        ResourceAttributes: clone_kvs(res_attrs),
-        ScopeSchemaUrl: scope_schema.clone(),
-        ScopeName: scope_name.clone(),
-        ScopeVersion: scope_ver.clone(),
-        ScopeAttributes: clone_kvs(scope_attrs),
-        LogAttributes: log_attrs,
-        EventName: event_name,
-    }
-    (row, status_code, latency_ms, path_val)
 }
 
-// Decode an OTLP/HTTP protobuf ExportLogsServiceRequest (optionally gzip-compressed)
-// into filtered, PII-redacted OtelLogRow records.
-pub fn decode_otlp_protobuf(
-    raw_payload: [u8],
+priv fn decode_scope_logs(
+    buf: [u8],
+    start: u64,
+    end: u64,
     filter: chvein.pipe.CompiledFilter,
-    policy: chvein.model.RedactPolicy,
-    mut stats: chvein.model.PipeStats,
-) -> Vec<chvein.model.OtelLogRow> fails { OtlpError } {
-    if raw_payload.len() == 0 {
-        fail OtlpError.EmptyPayload
+    mut b: RowBuilder,
+) fails { OtlpError } {
+    let cur = ProtoCursor { pos: start, end: end }
+    let schema_url = ""
+    let name = ""
+    let version = ""
+    b.begin_scope()
+    while cur.pos < cur.end {
+        let tag = read_varint(buf, mut cur)?
+        if tag == 10 {
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            let sc = ProtoCursor { pos: s, end: e }
+            while sc.pos < sc.end {
+                let stag = read_varint(buf, mut sc)?
+                if stag == 10 {
+                    name = read_string(buf, mut sc)?
+                } else if stag == 18 {
+                    version = read_string(buf, mut sc)?
+                } else if stag == 26 {
+                    let (key, value) = read_attribute(buf, mut sc, b.policy)?
+                    b.scope_attr(key, value)
+                } else {
+                    skip_field(buf, stag & 7, mut sc)?
+                }
+            }
+        } else if tag == 26 {
+            schema_url = read_string(buf, mut cur)?
+        } else {
+            skip_field(buf, tag & 7, mut cur)?
+        }
     }
-    if raw_payload.len() > MAX_OTLP_PAYLOAD_BYTES {
-        fail OtlpError.PayloadTooLarge { bytes: raw_payload.len(), limit: MAX_OTLP_PAYLOAD_BYTES }
-    }
-    let expanded: Vec<u8> = if is_gzip_magic(raw_payload) {
-        decompress_gzip_bounded(raw_payload, MAX_OTLP_PAYLOAD_BYTES)?
-    } else {
-        raw_payload.to_vec()
-    }
-    let buf = expanded.view_of()
-    stats.bytes_in += buf.len()
+    b.finish_scope(schema_url, name, version)
 
-    let rows: Vec<chvein.model.OtelLogRow> = []
+    // Second pass: every record needs the scope and schema URL, which may follow the records.
+    cur.pos = start
+    while cur.pos < cur.end {
+        let tag = read_varint(buf, mut cur)?
+        if tag == 18 {
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            decode_log_record(buf, s, e, mut b)?
+            b.finish_record(filter)?
+        } else {
+            skip_field(buf, tag & 7, mut cur)?
+        }
+    }
+}
+
+priv fn decode_resource_logs(
+    buf: [u8],
+    start: u64,
+    end: u64,
+    filter: chvein.pipe.CompiledFilter,
+    mut b: RowBuilder,
+) fails { OtlpError } {
+    let cur = ProtoCursor { pos: start, end: end }
+    let schema_url = ""
+    b.begin_resource()
+    while cur.pos < cur.end {
+        let tag = read_varint(buf, mut cur)?
+        if tag == 10 {
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            let rc = ProtoCursor { pos: s, end: e }
+            while rc.pos < rc.end {
+                let rtag = read_varint(buf, mut rc)?
+                if rtag == 10 {
+                    let (key, value) = read_attribute(buf, mut rc, b.policy)?
+                    b.resource_attr(key, value)
+                } else {
+                    skip_field(buf, rtag & 7, mut rc)?
+                }
+            }
+        } else if tag == 26 {
+            schema_url = read_string(buf, mut cur)?
+        } else {
+            skip_field(buf, tag & 7, mut cur)?
+        }
+    }
+    b.finish_resource(schema_url)
+
+    cur.pos = start
+    while cur.pos < cur.end {
+        let tag = read_varint(buf, mut cur)?
+        if tag == 18 {
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            decode_scope_logs(buf, s, e, filter, mut b)?
+        } else {
+            skip_field(buf, tag & 7, mut cur)?
+        }
+    }
+}
+
+// Decode an ExportLogsServiceRequest into the row builder.
+priv fn decode_proto_request(buf: [u8], filter: chvein.pipe.CompiledFilter, mut b: RowBuilder) fails { OtlpError } {
     let cur = ProtoCursor { pos: 0, end: buf.len() }
     while cur.pos < cur.end {
         let tag = read_varint(buf, mut cur)?
-        let field = tag >> 3
-        let wt = tag & 7
-        if field == 1 && wt == 2 {
-            // ResourceLogs
-            let (rls, rle) = read_len_bounds(buf, mut cur)?
-            let rl_cur = ProtoCursor { pos: rls, end: rle }
-            let svc = "unknown-service"
-            let res_schema = ""
-            let res_attrs: Vec<chvein.model.KvPair> = []
-            let scope_spans: Vec<(u64, u64)> = []
-
-            while rl_cur.pos < rl_cur.end {
-                let rtag = read_varint(buf, mut rl_cur)?
-                let rfield = rtag >> 3
-                let rwt = rtag & 7
-                if rfield == 1 && rwt == 2 {
-                    let (rs, re) = read_len_bounds(buf, mut rl_cur)?
-                    let (s, a) = decode_resource(buf, rs, re, policy)?
-                    svc = s
-                    res_attrs = a
-                } else if rfield == 2 && rwt == 2 {
-                    let (ss, se) = read_len_bounds(buf, mut rl_cur)?
-                    scope_spans.push((ss, se))
-                } else if rfield == 3 && rwt == 2 {
-                    res_schema = read_string(buf, mut rl_cur)?
-                } else {
-                    skip_field(buf, rwt, mut rl_cur)?
-                }
-            }
-
-            for sp in scope_spans {
-                let sl_cur = ProtoCursor { pos: sp.0, end: sp.1 }
-                let scope_name = ""
-                let scope_ver = ""
-                let scope_schema = ""
-                let scope_attrs: Vec<chvein.model.KvPair> = []
-                let rec_spans: Vec<(u64, u64)> = []
-
-                while sl_cur.pos < sl_cur.end {
-                    let stag = read_varint(buf, mut sl_cur)?
-                    let sfield = stag >> 3
-                    let swt = stag & 7
-                    if sfield == 1 && swt == 2 {
-                        let (is_s, is_e) = read_len_bounds(buf, mut sl_cur)?
-                        let (sn, sv, sa) = decode_scope(buf, is_s, is_e, policy)?
-                        scope_name = sn
-                        scope_ver = sv
-                        scope_attrs = sa
-                    } else if sfield == 2 && swt == 2 {
-                        let (ls, le) = read_len_bounds(buf, mut sl_cur)?
-                        rec_spans.push((ls, le))
-                    } else if sfield == 3 && swt == 2 {
-                        scope_schema = read_string(buf, mut sl_cur)?
-                    } else {
-                        skip_field(buf, swt, mut sl_cur)?
-                    }
-                }
-
-                for rp in rec_spans {
-                    stats.lines_read += 1
-                    stats.lines_parsed += 1
-                    let (row, status_code, latency_ms, path_val) = decode_log_record(
-                        buf, rp.0, rp.1,
-                        svc, res_schema, res_attrs.view_of(),
-                        scope_schema, scope_name, scope_ver, scope_attrs.view_of(),
-                        policy,
-                    )?
-                    let filter_view = chvein.model.ClickStackLog {
-                        Timestamp: row.Timestamp,
-                        SeverityText: row.SeverityText.clone(),
-                        SeverityNumber: row.SeverityNumber,
-                        ServiceName: row.ServiceName.clone(),
-                        TraceId: row.TraceId.clone(),
-                        SpanId: row.SpanId.clone(),
-                        StatusCode: status_code,
-                        LatencyMs: latency_ms,
-                        Path: path_val,
-                        Body: row.Body.clone(),
-                        LogAttributes: "",
-                    }
-                    if !filter.matches(filter_view) {
-                        stats.lines_dropped += 1
-                        continue
-                    }
-                    rows.push(move row)
-                }
-            }
+        if tag == 10 {
+            let (s, e) = read_len_bounds(buf, mut cur)?
+            decode_resource_logs(buf, s, e, filter, mut b)?
         } else {
-            skip_field(buf, wt, mut cur)?
+            skip_field(buf, tag & 7, mut cur)?
         }
     }
-    rows
 }
 
-// Ingest an OTLP/HTTP protobuf payload (raw or gzipped) directly into a Batcher.
-pub fn ingest_otlp_protobuf(
-    payload: [u8],
-    filter: chvein.pipe.CompiledFilter,
-    policy: chvein.model.RedactPolicy,
-    mut batcher: chvein.sink.Batcher,
-    mut stats: chvein.model.PipeStats,
-) -> u64 needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { OtlpError, std.sys.IoError } {
-    let rows = decode_otlp_protobuf(payload, filter, policy, mut stats)?
-    let accepted: u64 = 0
-    for row in rows {
-        let _ = batcher.push_otel_log(row, mut stats)?
-        accepted += 1
-    }
-    let _ = batcher.flush(mut stats)?
-    accepted
-}
-
-// Auto-detect gzip + JSON vs Protobuf OTLP/HTTP payload.
+// Guess JSON vs protobuf for a payload with no declared content type.
 pub fn is_likely_json(payload: [u8]) -> bool {
     let i: u64 = 0
     while i < payload.len() {

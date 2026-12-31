@@ -89,7 +89,8 @@ pub fn parse_ndjson_line(line: [u8], policy: chvein.model.RedactPolicy) -> chvei
     let escaped_email = escape_json_str(safe_email)
     let attrs = "{\"user_email\":\"$escaped_email\"}"
     chvein.model.ClickStackLog {
-        Timestamp: raw.ts,
+        // Unusable timestamps (<= 0 or past 2262) become the ingest time.
+        Timestamp: if chvein.model.normalize_timestamp_ns(raw.ts) == 0 { std.sys.Clock.wall().ns } else { raw.ts },
         SeverityText: chvein.model.severity_text(sev),
         SeverityNumber: chvein.model.severity_number(sev),
         ServiceName: raw.service,

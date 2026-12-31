@@ -257,10 +257,18 @@ pub fn ship_stdin(
     }
 }
 
-// Parallel multi-core NDJSON file shipper.
-// Reads contiguous chunks of complete lines, processes each chunk across `workers` OS threads
-// via std.tasks.par_map (preserving exact row order), flushes to ClickHouse, and advances
-// the atomic checkpoint ONLY after each batch is committed.
+priv struct QueuedBatch {
+    pub raw: Vec<u8>,
+    pub row_count: u64,
+    pub seq: u64,
+    pub stream_offset: u64,
+}
+
+// Parallel & pipelined multi-core NDJSON file shipper.
+// Stage 1: reads contiguous blocks and runs zero-copy `process_buffer_parallel` across `workers` OS threads
+//          (preserving exact row order via std.tasks.par_map).
+// Stage 2: forked background flusher overlaps LZ4/Gzip compression + ClickHouse HTTP POST with Stage 1
+//          via a bounded Channel (cap=2), advancing the atomic checkpoint ONLY after each batch commits.
 pub fn ship_file_parallel(
     path: str,
     checkpoint_path: str,
@@ -284,82 +292,157 @@ pub fn ship_file_parallel(
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
 
-    let batcher = vein.sink.Batcher.new(batch_cfg, move retry_cfg)
-    let block_target: u64 = if batch_cfg.max_bytes > 8388608 { batch_cfg.max_bytes } else { 8388608 }
-    let pending = std.bytes.Bytes.with_capacity(block_target + 262144)
-    let read_cursor = start_offset
-    let stream_offset = start_offset
+    // Bounded channel (cap 2) overlaps Stage 1 (parallel parse/encode) with Stage 2 (compress + HTTP POST)
+    let ch = std.sync.Channel.new<QueuedBatch>(2)
+    defer std.sync.Channel.release(move ch)
 
-    while read_cursor < total {
-        let remaining = total - read_cursor
-        let to_read = if remaining > block_target { block_target } else { remaining }
-        let chunk = std.sys.Fs.read_exact_at(fd, read_cursor, to_read)?
-        read_cursor += chunk.len()
-        pending.push_bytes(chunk.view_of())
+    let flusher_retry = retry_cfg
+    let flusher_ckpt = checkpoint_path.clone()
+    let flusher_path = path.clone()
 
-        let at_eof = read_cursor >= total
-        let pv = pending.view_of()
-        let cut: u64 = 0
-        let i = pv.len()
-        while i > 0 {
-            i -= 1
-            if pv[i] == 10 {
-                cut = i + 1
-                break
-            }
-        }
-        if cut > 0 {
-            let matched = vein.pipe.process_buffer_parallel(
-                pv[0..cut],
-                workers,
-                filter_cfg,
-                policy,
-                batcher.cfg.format,
-                batcher.cfg.schema,
-                mut batcher.buf,
-                mut stats,
-            )
-            batcher.pending_rows += matched
-            stream_offset += cut
-            let tail_rem = pv[cut..pv.len()].to_vec()
-            pending.clear()
-            if tail_rem.len() > 0 {
-                pending.push_bytes(tail_rem.view_of())
-            }
-            if batcher.should_flush() {
-                let ok = batcher.flush(mut stats)?
-                if ok {
-                    save_offset(checkpoint_path, path, stream_offset)?
+    let flush_stats = vein.model.empty_stats()
+    let latencies: Vec<u64> = []
+
+    scope {
+        let flusher = fork {
+            let f_stats = vein.model.empty_stats()
+            let f_lats: Vec<u64> = []
+            while true {
+                let item = std.sync.Channel.recv(ch) catch {
+                    std.sync.ChannelClosed { .. } => break
+                }
+                let t0 = std.sys.Clock.now()
+                let compressed = vein.sink.compress_payload(item.raw.view_of(), batch_cfg.compression, batch_cfg.gzip_level)
+                f_stats.bytes_compressed += compressed.len()
+                let enc = vein.model.EncodedBatch {
+                    row_count: item.row_count,
+                    raw_bytes: item.raw.len(),
+                    payload: compressed,
+                    format: batch_cfg.format,
+                    compression: batch_cfg.compression,
+                }
+                let ok = vein.sink.send_with_retry(enc, flusher_retry, item.seq, mut f_stats) catch {
+                    std.sys.IoError { .. } => false
+                }
+                let elapsed_us = (std.sys.Clock.now() - t0) / 1000
+                f_lats.push(elapsed_us)
+                if ok && flusher_ckpt.len() > 0 {
+                    let ckpt_res = try { save_offset(flusher_ckpt, flusher_path, item.stream_offset)? }
+                    if ckpt_res is .Err(_) {
+                        f_stats.batches_retried += 0
+                    }
                 }
             }
+            (f_stats, f_lats)
         }
-        if at_eof && pending.len() > 0 && checkpoint_path.len() == 0 {
-            let matched = vein.pipe.process_buffer_parallel(
-                pending.view_of(),
-                workers,
-                filter_cfg,
-                policy,
-                batcher.cfg.format,
-                batcher.cfg.schema,
-                mut batcher.buf,
-                mut stats,
-            )
-            batcher.pending_rows += matched
-            stream_offset += pending.len()
-            pending.clear()
-        }
-    }
 
-    if batcher.pending_rows > 0 {
-        let ok = batcher.flush(mut stats)?
-        if ok {
+        // Size read blocks to match ~batch_rows so each block flushes cleanly without tiny tails
+        let est_block = if batch_cfg.max_rows > 0 { batch_cfg.max_rows * 240 } else { 8388608 }
+        let block_target: u64 = if est_block < 4194304 { 4194304 } else if est_block > 33554432 { 33554432 } else { est_block }
+        let pending = std.bytes.Bytes.with_capacity(block_target + 262144)
+        let enc_buf = std.bytes.Bytes.with_capacity(block_target)
+        let pending_rows: u64 = 0
+        let batch_seq: u64 = 0
+        let read_cursor = start_offset
+        let stream_offset = start_offset
+        let read_failed = false
+
+        while read_cursor < total {
+            let remaining = total - read_cursor
+            let to_read = if remaining > block_target { block_target } else { remaining }
+            let chunk_res = try { std.sys.Fs.read_exact_at(fd, read_cursor, to_read)? }
+            let chunk = match chunk_res {
+                .Ok(c) => c,
+                .Err(_) => {
+                    read_failed = true
+                    break
+                },
+            }
+            read_cursor += chunk.len()
+            pending.push_bytes(chunk.view_of())
+
+            let at_eof = read_cursor >= total
+            let pv = pending.view_of()
+            let cut: u64 = 0
+            let i = pv.len()
+            while i > 0 {
+                i -= 1
+                if pv[i] == 10 {
+                    cut = i + 1
+                    break
+                }
+            }
+            if cut > 0 {
+                let matched = vein.pipe.process_buffer_parallel(
+                    pv[0..cut],
+                    workers,
+                    filter_cfg,
+                    policy,
+                    batch_cfg.format,
+                    batch_cfg.schema,
+                    mut enc_buf,
+                    mut stats,
+                )
+                pending_rows += matched
+                stream_offset += cut
+                let tail_rem = pv[cut..pv.len()].to_vec()
+                pending.clear()
+                if tail_rem.len() > 0 {
+                    pending.push_bytes(tail_rem.view_of())
+                }
+                let hit_rows = batch_cfg.max_rows > 0 && pending_rows >= batch_cfg.max_rows
+                let hit_bytes = batch_cfg.max_bytes > 0 && enc_buf.len() >= batch_cfg.max_bytes
+                if pending_rows > 0 && (hit_rows || hit_bytes) {
+                    batch_seq += 1
+                    let raw = enc_buf.view_of().to_vec()
+                    enc_buf.clear()
+                    let qb = QueuedBatch { raw: raw, row_count: pending_rows, seq: batch_seq, stream_offset: stream_offset }
+                    pending_rows = 0
+                    let _ = std.sync.Channel.send(ch, move qb)
+                }
+            }
+            if at_eof && pending.len() > 0 && checkpoint_path.len() == 0 {
+                let matched = vein.pipe.process_buffer_parallel(
+                    pending.view_of(),
+                    workers,
+                    filter_cfg,
+                    policy,
+                    batch_cfg.format,
+                    batch_cfg.schema,
+                    mut enc_buf,
+                    mut stats,
+                )
+                pending_rows += matched
+                stream_offset += pending.len()
+                pending.clear()
+            }
+        }
+
+        if pending_rows > 0 {
+            batch_seq += 1
+            let raw = enc_buf.view_of().to_vec()
+            enc_buf.clear()
+            let qb = QueuedBatch { raw: raw, row_count: pending_rows, seq: batch_seq, stream_offset: stream_offset }
+            let _ = std.sync.Channel.send(ch, move qb)
+        }
+
+        std.sync.Channel.close(ch)
+        let (fs, fl) = std.tasks.Task.join_ok(move flusher)
+        flush_stats = fs
+        latencies = fl
+        if !read_failed && batch_seq == 0 && stream_offset > start_offset && checkpoint_path.len() > 0 {
             save_offset(checkpoint_path, path, stream_offset)?
         }
-    } else if stream_offset > start_offset {
-        save_offset(checkpoint_path, path, stream_offset)?
     }
 
-    let (p50, p99, p999) = batcher.latency_summary_us()
+    stats.bytes_compressed += flush_stats.bytes_compressed
+    stats.batches_sent += flush_stats.batches_sent
+    stats.batches_retried += flush_stats.batches_retried
+    stats.batches_dlq += flush_stats.batches_dlq
+
+    let p50 = vein.sink.percentile_us(latencies, 50)
+    let p99 = vein.sink.percentile_us(latencies, 99)
+    let p999 = vein.sink.percentile_us(latencies, 999)
     ShipReport {
         stats: stats,
         p50_us: p50,

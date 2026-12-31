@@ -297,8 +297,19 @@ priv fn validate_all(cfg: CliConfig) -> bool needs { std.sys.Stdio } {
 priv fn run_ship_with_sink(
     cfg: CliConfig,
     filter: vein.pipe.CompiledFilter,
-) -> vein.tail.ShipReport needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError } {
+) -> vein.tail.ShipReport needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
     if cfg.input_path.len() > 0 && cfg.input_path != "-" {
+        if cfg.workers != 1 {
+            return vein.tail.ship_file_parallel(
+                cfg.input_path,
+                cfg.checkpoint_path,
+                cfg.filter,
+                cfg.policy,
+                cfg.batch,
+                cfg.retry.clone(),
+                cfg.workers,
+            )?
+        }
         vein.tail.ship_file(
             cfg.input_path,
             cfg.checkpoint_path,
@@ -344,7 +355,7 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, vein.tail.OtlpError 
         let t0 = std.sys.Clock.now()
 
         if cfg.cmd == "bench" || cfg.dry_run {
-            provide { DryRunSink } {
+            provide { std.tasks.PoolTasks, DryRunSink } {
                 let report = run_ship_with_sink(cfg, filter)?
                 let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
                 print_out(format_report_line(report, elapsed_ms))?

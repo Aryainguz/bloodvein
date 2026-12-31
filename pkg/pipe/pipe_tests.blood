@@ -1,6 +1,7 @@
 namespace chvein.pipe
 
 test "parse, redact, and map to ClickStackLog" {
+    provide { std.sys.Clock.Fixed } {
     let line = "{\"ts\":1767150000000,\"level\":\"error\",\"service\":\"api-gateway\",\"trace_id\":\"abc123\",\"status\":503,\"latency_ms\":820,\"user_email\":\"alice@corp.io\",\"path\":\"/v1/pay\",\"msg\":\"auth failed for bob@corp.io with Bearer eyJhbGciOiJIUzI1NiJ9 and sk-1234567890abcdef\"}"
     let b = std.bytes.of_str(line)
     let policy = chvein.model.default_redact_policy()
@@ -17,9 +18,11 @@ test "parse, redact, and map to ClickStackLog" {
     assert !log.Body.contains("sk-1234567890abcdef")
     assert log.Body.contains("Bearer [REDACTED]")
     assert log.LogAttributes == "{\"user_email\":\"[REDACTED]\"}"
+    }
 }
 
 test "compiled filter AND/OR and regex exclude" {
+    provide { std.sys.Clock.Fixed } {
     let cfg = chvein.model.FilterConfig {
         min_status: 400,
         min_latency_ms: 500,
@@ -50,9 +53,11 @@ test "compiled filter AND/OR and regex exclude" {
     assert !f.matches(ok_log)
     assert f.matches(slow_log)
     assert !f.matches(health_err)
+    }
 }
 
 test "RowBinary varuint and wire layout" {
+    provide { std.sys.Clock.Fixed } {
     let buf = std.bytes.Bytes.new()
     push_varuint(mut buf, 300)
     // 300 = 0b100101100 -> low 7 bits: 0b0101100 | 0x80 = 172, high: 2
@@ -78,9 +83,11 @@ test "RowBinary varuint and wire layout" {
     assert rv[9] == 73
     // SeverityNumber at offset 13
     assert rv[13] == 9
+    }
 }
 
 test "process_line counts malformed and dropped accurately" {
+    provide { std.sys.Clock.Fixed } {
     let cfg = chvein.model.FilterConfig {
         min_status: 400, min_latency_ms: 500, min_severity: 17,
         include_pattern: "", exclude_pattern: "", match_any: true,
@@ -98,9 +105,11 @@ test "process_line counts malformed and dropped accurately" {
     assert process_line(good.view_of(), f, policy, chvein.model.WireFormat.JsonEachRow, mut out, mut stats)
     assert stats.lines_matched == 1
     assert out.len() > 0
+    }
 }
 
 test "redacts key=value secrets and escapes user_email in JSON" {
+    provide { std.sys.Clock.Fixed } {
     let line = "{\"ts\":1767150000000,\"level\":\"warn\",\"service\":\"auth\",\"trace_id\":\"t1\",\"status\":429,\"latency_ms\":10,\"user_email\":\"a\\\"},\\\"injected\\\":\\\"yes\",\"path\":\"/v1/auth\",\"msg\":\"rate limited api_key=sk_live_999999 token=tok_abc12345 password=s3cr3t secret=my_secret_val\"}"
     let b = std.bytes.of_str(line)
     let policy = chvein.model.default_redact_policy()
@@ -122,4 +131,39 @@ test "redacts key=value secrets and escapes user_email in JSON" {
     }
     let raw_log = parse_ndjson_line(b.view_of(), no_redact)?
     assert raw_log.LogAttributes.contains("\\\"injected\\\"")
+    }
+}
+
+test "NDJSON optional fields use defaults and malformed records are rejected" {
+    provide { std.sys.Clock.Fixed } {
+        let policy = chvein.model.default_redact_policy()
+        let minimal = std.bytes.of_str("{\"msg\":\"hello\"}")
+        let log = parse_ndjson_line(minimal.view_of(), policy)?
+        assert log.Timestamp == std.sys.Clock.wall().ns
+        assert log.SeverityText == "INFO"
+        assert log.ServiceName == ""
+        assert log.TraceId == ""
+        assert log.StatusCode == 0
+        assert log.LatencyMs == 0
+        assert log.Path == ""
+        assert log.Body == "hello"
+
+        let partial = std.bytes.of_str("{\"ts\":1767150000000,\"level\":\"error\",\"msg\":\"partial\",\"extra\":true}")
+        let other = parse_ndjson_line(partial.view_of(), policy)?
+        assert other.Timestamp == 1767150000000
+        assert other.SeverityText == "ERROR"
+
+        let bad = [
+            "not json",
+            "[]",
+            "{}",
+            "{\"level\":\"error\"}",
+            "{\"msg\":42}",
+            "{\"msg\":\"x\",\"status\":\"500\"}",
+            "{\"msg\":\"x\",\"path\":null}",
+        ]
+        for line in bad {
+            assert !is_valid_ndjson_line(std.bytes.of_str(line).view_of())
+        }
+    }
 }

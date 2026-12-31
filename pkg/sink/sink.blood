@@ -49,10 +49,10 @@ pub fn compute_backoff_ms(attempt: u64, cfg: chvein.model.RetryConfig) -> u64 {
     }
 }
 
-// Persist a failed batch inside the configured DLQ directory with a unique, non-colliding name.
-// Returns true if written to DLQ, false if no DLQ directory is configured.
-pub fn persist_dlq(
+priv fn write_unique_dlq_file(
     dlq_dir: str,
+    prefix: str,
+    extension: str,
     batch_seq: u64,
     payload: Vec<u8>,
 ) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
@@ -62,13 +62,23 @@ pub fn persist_dlq(
     std.sys.Fs.make_dir_all(dlq_dir)?
     let ts_ns = std.sys.Clock.now()
     let suffix: u64 = 0
-    let file_path = std.path.join(dlq_dir, "batch-$ts_ns-$batch_seq.dlq")
+    let file_path = std.path.join(dlq_dir, "$prefix-$ts_ns-$batch_seq.$extension")
     while std.sys.Fs.exists(file_path)? {
         suffix += 1
-        file_path = std.path.join(dlq_dir, "batch-$ts_ns-$batch_seq-$suffix.dlq")
+        file_path = std.path.join(dlq_dir, "$prefix-$ts_ns-$batch_seq-$suffix.$extension")
     }
     std.sys.Fs.write(file_path, payload)?
     true
+}
+
+// Persist a failed batch inside the configured DLQ directory with a unique, non-colliding name.
+// Returns true if written to DLQ, false if no DLQ directory is configured.
+pub fn persist_dlq(
+    dlq_dir: str,
+    batch_seq: u64,
+    payload: Vec<u8>,
+) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    write_unique_dlq_file(dlq_dir, "batch", "dlq", batch_seq, payload)?
 }
 
 pub fn send_batch_with_retry(

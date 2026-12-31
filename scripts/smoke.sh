@@ -66,7 +66,12 @@ if [ "${RAW_PII}" != "0" ]; then
   echo "FAIL: unredacted PII/secret leaked into ClickHouse (${RAW_PII})" >&2
   exit 1
 fi
-echo "[PASS] 3. chvein ship fixture: 4/6 rows kept, 2 INFO dropped, PII & api_key= redacted"
+REJECTED="$(find "$TMP_DIR/dlq" -name '*.rejected' | wc -l)"
+if [ "$REJECTED" != "1" ]; then
+  echo "FAIL: expected malformed fixture line in DLQ, found $REJECTED rejected file(s)" >&2
+  exit 1
+fi
+echo "[PASS] 3. chvein ship fixture: 4/9 valid rows kept, 5 INFO dropped, 1 malformed line saved to DLQ, PII & api_key= redacted"
 
 # 4. ship via stdin
 printf '%s\n%s\n' \

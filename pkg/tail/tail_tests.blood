@@ -178,3 +178,49 @@ test "serial ship processes final line without trailing newline" {
         assert chvein.sink.FakeSinkCtrl.accepted_rows() == 2
     }
 }
+
+test "malformed NDJSON is saved to unique DLQ files before checkpointing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, chvein.sink.FakeSink(0, 200) } {
+        let path = "/var/log/malformed.ndjson"
+        let ckpt = "/var/lib/chvein/malformed.json"
+        std.sys.Fs.make_dir_all("/var/log")?
+        let input = "{\"ts\":1767150000000,\"msg\":\"good\"}\nbroken alice@example.com\n{\"status\":500}"
+        std.sys.Fs.write(path, std.bytes.of_str(input))?
+        let f = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
+        let rcfg = chvein.model.default_retry_config()
+        rcfg.dlq_path = "/dlq-malformed"
+
+        let r = ship_file(path, ckpt, f, chvein.model.default_redact_policy(), chvein.model.default_batch_config(), rcfg.clone())?
+        assert r.stats.lines_read == 3
+        assert r.stats.lines_parsed == 1
+        assert r.stats.lines_malformed == 2
+        assert chvein.sink.FakeSinkCtrl.accepted_rows() == 1
+        assert load_offset(ckpt, path)? == input.len()
+
+        let r2 = ship_file(path, "", f, chvein.model.default_redact_policy(), chvein.model.default_batch_config(), rcfg.clone())?
+        assert r2.stats.lines_malformed == 2
+        let entries = std.sys.Fs.list("/dlq-malformed")?
+        assert entries.len() == 2
+        for entry in entries {
+            assert entry.name.ends_with(".rejected")
+            let content = std.sys.Fs.read_text(std.path.join("/dlq-malformed", entry.name))?
+            assert content == "broken [REDACTED]\n{\"status\":500}\n"
+        }
+    }
+}
+
+test "failed malformed-line DLQ write does not advance checkpoint" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, chvein.sink.FakeSink(0, 200) } {
+        std.sys.Fs.make_dir_all("/var/log")?
+        let path = "/var/log/blocked.ndjson"
+        let ckpt = "/var/log/blocked.ckpt"
+        std.sys.Fs.write(path, std.bytes.of_str("broken\n"))?
+        std.sys.Fs.write("/var/log/not-a-dir", std.bytes.of_str("file"))?
+        let f = chvein.pipe.compile_filter(chvein.model.default_filter_config())?
+        let rcfg = chvein.model.default_retry_config()
+        rcfg.dlq_path = "/var/log/not-a-dir"
+        let r = try { ship_file(path, ckpt, f, chvein.model.default_redact_policy(), chvein.model.default_batch_config(), move rcfg)? }
+        assert r.is_err()
+        assert load_offset(ckpt, path)? == 0
+    }
+}

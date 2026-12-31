@@ -4,4 +4,7 @@
 {"ts":1767170400004,"level":"info","service":"catalog-svc","trace_id":"tr-drop-2","status":200,"latency_ms":19,"user_email":"ok2@test.io","path":"/items","msg":"catalog hit drop-me-2"}
 {"ts":1767170400005,"level":"warn","service":"inventory-svc","trace_id":"tr-keep-3","status":200,"latency_ms":640,"user_email":"inv@test.io","path":"/lock","msg":"slow lock query 640ms"}
 {"ts":1767170400006,"level":"error","service":"auth-svc","trace_id":"tr-keep-4","status":500,"latency_ms":45,"user_email":"bob@corp.example","path":"/login","msg":"auth error for bob@corp.example"}
+{"ts":1767170400010,"msg":"background info 1"}
+{"ts":1767170400011,"msg":"background info 2"}
+{"ts":1767170400012,"msg":"background info 3"}
 {this is malformed ndjson

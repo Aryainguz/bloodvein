@@ -57,6 +57,7 @@ pub fn ship_file_watched(
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd)
 
+    let rejected = chvein.sink.RejectedLines.new(rcfg.dlq_path)
     let batcher = chvein.sink.Batcher.new(bcfg, move rcfg)
     let carry = std.bytes.Bytes.with_capacity(CHUNK_BYTES + 65536)
     let read_cursor = start_offset
@@ -99,21 +100,11 @@ pub fn ship_file_watched(
             consumed = pos
             stream_offset += pos - line_start
             if line_end > line_start {
-                let emitted = chvein.pipe.process_line_with_schema(
-                    v[line_start..line_end],
-                    filter,
-                    policy,
-                    batcher.cfg.format,
-                    batcher.cfg.schema,
-                    mut batcher.buf,
-                    mut stats,
-                )
-                if emitted {
-                    batcher.pending_rows += 1
-                }
+                ship_line(v[line_start..line_end], filter, policy, mut batcher, mut stats, mut rejected)?
             }
             if batcher.should_flush() {
-                let outcome = batcher.flush_outcome(mut stats)?
+                rejected.flush()?
+        let outcome = batcher.flush_outcome(mut stats)?
                 if outcome == chvein.sink.SendOutcome.Failed {
                     checkpoint_halted = true
                 } else if !checkpoint_halted {
@@ -136,34 +127,27 @@ pub fn ship_file_watched(
             carry.push_bytes(rem.view_of())
         } else if carry.len() > MAX_LINE_BYTES {
             // Bound memory on pathological newline-free input (counted as malformed).
+            rejected.add(carry.view_of(), policy)?
             stream_offset += carry.len()
             carry.clear()
+            stats.lines_read += 1
             stats.lines_malformed += 1
         }
     }
 
     if !stopped && carry.len() > 0 {
-        let emitted = chvein.pipe.process_line_with_schema(
-            carry.view_of(),
-            filter,
-            policy,
-            batcher.cfg.format,
-            batcher.cfg.schema,
-            mut batcher.buf,
-            mut stats,
-        )
-        if emitted {
-            batcher.pending_rows += 1
-        }
+        ship_line(carry.view_of(), filter, policy, mut batcher, mut stats, mut rejected)?
         stream_offset += carry.len()
     }
 
     if batcher.pending_rows > 0 {
+        rejected.flush()?
         let outcome = batcher.flush_outcome(mut stats)?
         if outcome == chvein.sink.SendOutcome.Failed {
             checkpoint_halted = true
         }
     }
+    rejected.flush()?
     if !checkpoint_halted && stream_offset > committed_offset {
         save_position(ckpt_path, path, stream_offset, st.inode, st.dev)?
     }
@@ -188,6 +172,7 @@ pub fn ship_stdin(
     let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer std.sys.Signals.close(move sig_watcher)?
 
+    let rejected = chvein.sink.RejectedLines.new(rcfg.dlq_path)
     let batcher = chvein.sink.Batcher.new(bcfg, move rcfg)
     let carry = std.bytes.Bytes.with_capacity(65536)
     let chunk = std.bytes.Bytes.with_capacity(65536)
@@ -225,19 +210,9 @@ pub fn ship_stdin(
             pos += 1
             consumed = pos
             if end > start {
-                let emitted = chvein.pipe.process_line_with_schema(
-                    v[start..end],
-                    filter,
-                    policy,
-                    batcher.cfg.format,
-                    batcher.cfg.schema,
-                    mut batcher.buf,
-                    mut stats,
-                )
-                if emitted {
-                    batcher.pending_rows += 1
-                }
+                ship_line(v[start..end], filter, policy, mut batcher, mut stats, mut rejected)?
                 if batcher.should_flush() {
+                    rejected.flush()?
                     let _ = batcher.flush_outcome(mut stats)?
                 }
             }
@@ -247,28 +222,21 @@ pub fn ship_stdin(
             carry.clear()
             carry.push_bytes(rem.view_of())
         } else if carry.len() > MAX_LINE_BYTES {
+            rejected.add(carry.view_of(), policy)?
             carry.clear()
+            stats.lines_read += 1
             stats.lines_malformed += 1
         }
     }
 
     if carry.len() > 0 && !stopped {
-        let emitted = chvein.pipe.process_line_with_schema(
-            carry.view_of(),
-            filter,
-            policy,
-            batcher.cfg.format,
-            batcher.cfg.schema,
-            mut batcher.buf,
-            mut stats,
-        )
-        if emitted {
-            batcher.pending_rows += 1
-        }
+        ship_line(carry.view_of(), filter, policy, mut batcher, mut stats, mut rejected)?
     }
     if batcher.pending_rows > 0 {
+        rejected.flush()?
         let _ = batcher.flush_outcome(mut stats)?
     }
+    rejected.flush()?
     let (p50, p99, p999) = batcher.latency_summary_us()
     ShipReport {
         stats: stats,
@@ -358,11 +326,14 @@ pub fn ship_file_parallel(
         let block_target: u64 = if est_block < 4194304 { 4194304 } else if est_block > 33554432 { 33554432 } else { est_block }
         let pending = std.bytes.Bytes.with_capacity(block_target + 262144)
         let enc_buf = std.bytes.Bytes.with_capacity(block_target)
+        let rejected = chvein.sink.RejectedLines.new(retry_cfg.dlq_path)
         let pending_rows: u64 = 0
         let batch_seq: u64 = 0
         let read_cursor = start_offset
         let stream_offset = start_offset
         let read_failed = false
+        let rejected_error: Option<std.sys.IoError> = .None
+        let rejected_failed = false
 
         while read_cursor < total {
             let remaining = total - read_cursor
@@ -390,6 +361,7 @@ pub fn ship_file_parallel(
                 }
             }
             if cut > 0 {
+                let before_mal = stats.lines_malformed
                 let matched = chvein.pipe.process_buffer_parallel(
                     pv[0..cut],
                     workers,
@@ -401,6 +373,22 @@ pub fn ship_file_parallel(
                     mut stats,
                 )
                 pending_rows += matched
+                if stats.lines_malformed != before_mal && rejected.dir.len() > 0 {
+                    let saved_rejected = try { save_rejected_buffer(pv[0..cut], policy, mut rejected)? }
+                    match saved_rejected {
+                        .Ok(_) => (),
+                        .Err(e) => {
+                            rejected_error = .Some(e)
+                            rejected_failed = true
+                        },
+                    }
+                }
+                if rejected_failed {
+                    read_failed = true
+                    enc_buf.clear()
+                    pending_rows = 0
+                    break
+                }
                 stream_offset += cut
                 let tail_rem = pv[cut..pv.len()].to_vec()
                 pending.clear()
@@ -419,6 +407,7 @@ pub fn ship_file_parallel(
                 }
             }
             if at_eof && pending.len() > 0 {
+                let before_mal = stats.lines_malformed
                 let matched = chvein.pipe.process_buffer_parallel(
                     pending.view_of(),
                     workers,
@@ -430,6 +419,22 @@ pub fn ship_file_parallel(
                     mut stats,
                 )
                 pending_rows += matched
+                if stats.lines_malformed != before_mal && rejected.dir.len() > 0 {
+                    let saved_rejected = try { save_rejected_buffer(pending.view_of(), policy, mut rejected)? }
+                    match saved_rejected {
+                        .Ok(_) => (),
+                        .Err(e) => {
+                            rejected_error = .Some(e)
+                            rejected_failed = true
+                        },
+                    }
+                }
+                if rejected_failed {
+                    read_failed = true
+                    enc_buf.clear()
+                    pending_rows = 0
+                    break
+                }
                 stream_offset += pending.len()
                 pending.clear()
             }
@@ -447,6 +452,9 @@ pub fn ship_file_parallel(
         let (fs, fl) = std.tasks.Task.join_ok(move flusher)
         flush_stats = fs
         latencies = fl
+        if rejected_error is .Some(e) {
+            fail e
+        }
         if !read_failed && batch_seq == 0 && stream_offset > start_offset && checkpoint_path.len() > 0 {
             save_position(checkpoint_path, path, stream_offset, file_inode, file_dev)?
         }
@@ -468,4 +476,44 @@ pub fn ship_file_parallel(
         p999_us: p999,
         stopped_by_signal: false,
     }
+}
+
+// Shared line handler for serial file and stdin shipping.
+priv fn ship_line(
+    line: [u8],
+    filter: chvein.pipe.CompiledFilter,
+    policy: chvein.model.RedactPolicy,
+    mut batcher: chvein.sink.Batcher,
+    mut stats: chvein.model.PipeStats,
+    mut rejected: chvein.sink.RejectedLines,
+) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let before = stats.lines_malformed
+    let emitted = chvein.pipe.process_line_with_schema(
+        line, filter, policy, batcher.cfg.format, batcher.cfg.schema, mut batcher.buf, mut stats,
+    )
+    if emitted {
+        batcher.pending_rows += 1
+    } else if stats.lines_malformed != before && rejected.dir.len() > 0 {
+        rejected.add(line, policy)?
+    }
+}
+
+// Only runs for a parallel block that contained malformed lines and has a DLQ.
+priv fn save_rejected_buffer(
+    data: [u8],
+    policy: chvein.model.RedactPolicy,
+    mut rejected: chvein.sink.RejectedLines,
+) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        let ls = pos
+        while pos < n && data[pos] != 10 { pos += 1 }
+        let le = if pos > ls && data[pos - 1] == 13 { pos - 1 } else { pos }
+        if pos < n && data[pos] == 10 { pos += 1 }
+        if le > ls && !chvein.pipe.is_valid_ndjson_line(data[ls..le]) {
+            rejected.add(data[ls..le], policy)?
+        }
+    }
+    rejected.flush()?
 }

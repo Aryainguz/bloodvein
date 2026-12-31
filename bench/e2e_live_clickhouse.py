@@ -145,6 +145,14 @@ try:
     assert r_missing.returncode == 2, f"expected exit 2 on missing TOML, got {r_missing.returncode}"
     r_unk = run([CHVEIN, "ship", "--frobnicate"], check=False)
     assert r_unk.returncode == 2, f"expected exit 2 on unknown flag, got {r_unk.returncode}"
+    assert "unknown flag '--frobnicate'" in r_unk.stderr, r_unk.stderr
+    missing_value = run([CHVEIN, "ship", "--endpoint"], check=False)
+    assert missing_value.returncode == 2 and "missing value for flag '--endpoint'" in missing_value.stderr
+    with open(bad_toml, "w") as f:
+        f.write("this is not toml\n")
+    invalid_toml = run([CHVEIN, "check-config", "--config", bad_toml], check=False)
+    assert invalid_toml.returncode == 2, invalid_toml
+    assert "invalid TOML" in invalid_toml.stderr and "unknown TOML section" not in invalid_toml.stderr, invalid_toml.stderr
     print("[PASS] 6. check-config rejects invalid/missing TOML (exit 2); unknown CLI flags rejected (exit 2)")
 
     # 7. serve SIGTERM graceful drain: buffered 200-acked OTLP rows MUST land in ClickHouse + 415 on bad encoding
@@ -223,7 +231,120 @@ try:
     assert got == 5, f"SIGTERM drain lost buffered rows: expected 5 in ClickHouse, got {got}"
     print("[PASS] 7. serve SIGTERM drains 5/5 buffered 200-acked OTLP rows to ClickHouse with exit 0; 415 on unsupported Content-Encoding")
 
-    print("\nALL 7 LIVE E2E TESTS PASSED!")
+    # 8. Partial NDJSON records, malformed-line DLQ, and exit thresholds
+    ch_post(f"TRUNCATE TABLE {E2E_DB}.otel_logs")
+    base = [CHVEIN, "ship"]
+    dest = ["--endpoint", CH_URL, "--database", E2E_DB, "--table", "otel_logs",
+            "--format", "json", "--compression", "none"]
+    good = json.dumps({"ts": 1767170400000, "msg": "partial record"})
+    minimal = json.dumps({"msg": "minimal record"})
+
+    def write_input(name, records):
+        path = os.path.join(tmp, name)
+        with open(path, "w") as fh:
+            fh.write("\n".join(records))
+        return path
+
+    def saved_rejected(directory):
+        if not os.path.isdir(directory):
+            return []
+        return sorted(os.path.join(directory, name) for name in os.listdir(directory)
+                      if name.endswith(".rejected"))
+
+    before = int(time.time())
+    partial = run(base + ["-"] + dest, stdin_data=minimal + "\n")
+    assert "parsed=1" in partial.stdout and partial.stderr == "", partial
+    got = ch_post(
+        f"SELECT toUnixTimestamp64Milli(Timestamp), SeverityText, ServiceName, TraceId, Body "
+        f"FROM {E2E_DB}.otel_logs FORMAT TabSeparated"
+    ).split("\t")
+    assert before - 5 <= int(got[0]) / 1000 <= int(time.time()) + 5, got
+    assert got[1:] == ["INFO", "", "", "minimal record"], got
+
+    for mode in ("serial", "parallel", "stdin"):
+        ch_post(f"TRUNCATE TABLE {E2E_DB}.otel_logs")
+        directory = os.path.join(tmp, "rejected-" + mode)
+        checkpoint = os.path.join(tmp, "rejected-" + mode + ".ckpt")
+        records = [good] * 9 + ["broken token=secretvalue"]
+        path = write_input(mode + ".ndjson", records)
+        args = ["-"] if mode == "stdin" else [path, "--checkpoint", checkpoint]
+        if mode == "parallel":
+            args += ["--workers", "2"]
+        result = run(base + args + dest + ["--dlq", directory],
+                     stdin_data="\n".join(records) if mode == "stdin" else None)
+        assert "malformed=1" in result.stdout, result.stdout
+        assert "warning: 1 of 10" in result.stderr, result.stderr
+        assert ch_count() == 9, (mode, ch_count())
+        files = saved_rejected(directory)
+        assert len(files) == 1, (mode, files)
+        content = open(files[0]).read()
+        assert content == "broken token=[REDACTED]\n", content
+        replay = run([CHVEIN, "dlq-replay", directory] + dest)
+        assert "replayed=0" in replay.stdout, replay.stdout
+        assert saved_rejected(directory) == files
+
+    # Exceeding the threshold fails even when valid rows were delivered.
+    mixed = write_input("mixed.ndjson", [good, "bad", '{"status":500}'])
+    no_dlq = run(base + [mixed] + dest, check=False)
+    assert no_dlq.returncode == 1, no_dlq
+    assert "2 of 3 input lines are malformed" in no_dlq.stderr, no_dlq.stderr
+    assert "No DLQ" in no_dlq.stderr, no_dlq.stderr
+    tolerated = run(base + [mixed] + dest + ["--max-malformed-percent=70"])
+    assert "warning" in tolerated.stderr, tolerated.stderr
+    strict = run(base + ["-"] + dest + ["--max-malformed-percent", "0"],
+                 stdin_data="\n".join([good] * 9 + ["bad"]), check=False)
+    assert strict.returncode == 1, strict
+
+    all_bad = write_input("all-bad.ndjson", ["bad", "{}", "[]"])
+    for workers in ("1", "2"):
+        directory = os.path.join(tmp, "all-bad-dlq-" + workers)
+        checkpoint = os.path.join(tmp, "all-bad-" + workers + ".ckpt")
+        failed = run(base + [all_bad] + dest + [
+            "--workers", workers, "--dlq", directory, "--checkpoint", checkpoint,
+            "--max-malformed-percent", "100"], check=False)
+        assert failed.returncode == 1, failed
+        assert "all 3 input line(s) are malformed" in failed.stderr, failed.stderr
+        assert "".join(open(x).read() for x in saved_rejected(directory)) == "bad\n{}\n[]\n"
+
+    dry = run(base + [all_bad, "--dry-run"], check=False)
+    assert dry.returncode == 1 and "all 3 input line(s) are malformed" in dry.stderr, dry
+
+    # Failing to persist malformed input must leave the checkpoint unchanged.
+    blocked = write_input("blocked-dlq", ["not a directory"])
+    for workers in ("1", "2"):
+        checkpoint = os.path.join(tmp, "blocked-" + workers + ".ckpt")
+        failed = run(base + [all_bad] + dest + [
+            "--workers", workers, "--dlq", blocked, "--checkpoint", checkpoint], check=False)
+        assert failed.returncode != 0, failed
+        assert not os.path.exists(checkpoint), (workers, open(checkpoint).read())
+
+    # serve --tail saves malformed file lines too.
+    tail_dir = os.path.join(tmp, "tail-dlq")
+    tail_input = write_input("tail.ndjson", [])
+    with open(tail_input, "w") as fh:
+        fh.write(good + "\nbroken tail line\n")
+    tail_proc = subprocess.Popen(
+        [CHVEIN, "serve", "--listen", f"127.0.0.1:{SERVE_PORT}", "--tail", tail_input,
+         "--dlq", tail_dir, "--flush-ms", "100"] + dest,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline and not saved_rejected(tail_dir):
+            if tail_proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        assert saved_rejected(tail_dir), "serve --tail did not save malformed line"
+        tail_proc.send_signal(signal.SIGTERM)
+        out, err = tail_proc.communicate(timeout=10)
+        assert tail_proc.returncode == 0, (out, err)
+        assert "".join(open(x).read() for x in saved_rejected(tail_dir)) == "broken tail line\n"
+    finally:
+        if tail_proc.poll() is None:
+            tail_proc.kill()
+            tail_proc.communicate()
+    print("[PASS] 8. partial NDJSON defaults, malformed lines saved to DLQ, and malformed thresholds")
+
+    print("\nALL 8 LIVE E2E TESTS PASSED!")
 finally:
     try:
         ch_post(f"DROP DATABASE IF EXISTS {E2E_DB}")

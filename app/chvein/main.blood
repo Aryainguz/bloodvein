@@ -27,6 +27,7 @@ pub struct CliConfig {
     pub workers: u64,
     pub workers_set: bool,
     pub dry_run: bool,
+    pub max_malformed_percent: u64,
     pub show_help: bool,
     pub show_version: bool,
     pub parse_error: Option<str>,
@@ -71,6 +72,13 @@ priv fn parse_i64_flag(flag: str, raw: str) -> Result<i64, str> {
 
 priv fn is_known_cmd(s: str) -> bool {
     s == "ship" || s == "otlp" || s == "bench" || s == "check-config" || s == "dlq-replay" || s == "init" || s == "serve"
+}
+
+priv fn is_value_flag(flag: str) -> bool {
+    match flag {
+        "--schema" | "--format" | "--compression" | "--flush-ms" | "--workers" | "--config" | "--listen" | "--tail" | "--endpoint" | "--database" | "--table" | "--user" | "--password" | "--gzip-level" | "--batch-rows" | "--batch-bytes" | "--min-status" | "--min-latency" | "--min-severity" | "--include" | "--exclude" | "--dlq" | "--checkpoint" | "--max-malformed-percent" => true,
+        _ => false,
+    }
 }
 
 pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
@@ -127,6 +135,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         workers: workers_val,
         workers_set: env_workers.len() > 0,
         dry_run: false,
+        max_malformed_percent: 10,
         show_help: false,
         show_version: false,
         parse_error: init_err,
@@ -219,6 +228,12 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
             }
             i += 1
             continue
+        }
+
+        // Reject unknown flags before looking for (or consuming) a value.
+        if !is_value_flag(flag) {
+            cfg.parse_error = .Some("unknown flag '$flag' (try: chvein --help)")
+            return cfg
         }
 
         // Value-taking flags
@@ -335,6 +350,17 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
             cfg.filter.include_pattern = val
         } else if flag == "--exclude" {
             cfg.filter.exclude_pattern = val
+        } else if flag == "--max-malformed-percent" {
+            match parse_u64_flag("--max-malformed-percent", val) {
+                .Ok(v) => {
+                    if v > 100 {
+                        cfg.parse_error = .Some("--max-malformed-percent must be in 0..100")
+                        return cfg
+                    }
+                    cfg.max_malformed_percent = v
+                },
+                .Err(e) => { cfg.parse_error = .Some(e); return cfg },
+            }
         } else if flag == "--dlq" {
             cfg.retry.dlq_path = val
             cfg.dlq_set = true
@@ -388,7 +414,8 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("  --include REGEX                Include regex on body/path/service\n")?
     print_out("  --exclude REGEX                Exclude regex on body/path\n")?
     print_out("  --checkpoint PATH              Offset checkpoint file for restart safety\n")?
-    print_out("  --dlq DIR                      Dead-letter queue directory for failed batches\n")?
+    print_out("  --dlq DIR                      Dead-letter queue directory for failed batches and malformed lines\n")?
+    print_out("  --max-malformed-percent N      Max malformed NDJSON percentage for ship (0..100, default: 10)\n")?
     print_out("  --no-redact                    Disable PII redaction\n")?
     print_out("  --dry-run                      Execute full pipeline without HTTP POST\n")?
 }
@@ -396,6 +423,40 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
 priv fn format_report_line(r: chvein.tail.ShipReport, elapsed_ms: u64) -> str {
     let s = r.stats
     "lines_read=${s.lines_read} parsed=${s.lines_parsed} matched=${s.lines_matched} dropped=${s.lines_dropped} malformed=${s.lines_malformed} bytes_in=${s.bytes_in} bytes_out=${s.bytes_out} bytes_compressed=${s.bytes_compressed} batches_sent=${s.batches_sent} retried=${s.batches_retried} dlq=${s.batches_dlq} failed=${s.batches_dropped} p50_us=${r.p50_us} p99_us=${r.p99_us} p999_us=${r.p999_us} elapsed_ms=$elapsed_ms\n"
+}
+
+priv fn malformed_within_limit(s: chvein.model.PipeStats, limit: u64) -> bool {
+    let bad = s.lines_malformed
+    if bad == 0 {
+        return true
+    }
+    let total = if s.lines_read >= s.lines_parsed + bad { s.lines_read } else { s.lines_parsed + bad }
+    s.lines_parsed > 0 && bad * 100 <= total * limit
+}
+
+// Return false when too many NDJSON lines could not be parsed.
+priv fn report_malformed(cmd: str, s: chvein.model.PipeStats, limit: u64, dlq: str) -> bool needs { std.sys.Stdio } {
+    let bad = s.lines_malformed
+    if bad == 0 {
+        return true
+    }
+    let total = if s.lines_read >= s.lines_parsed + bad { s.lines_read } else { s.lines_parsed + bad }
+    let saved = if dlq.len() > 0 {
+        "Malformed lines were saved as malformed-*.rejected in '$dlq'."
+    } else {
+        "No DLQ was configured, so these lines were not saved; use --dlq DIR to keep them."
+    }
+    if s.lines_parsed == 0 {
+        std.sys.Stdio.eprintln("chvein $cmd: all $bad input line(s) are malformed; expected one JSON object per line with a string 'msg' field. $saved")
+        return false
+    }
+    let pct = (bad * 100) / total
+    if !malformed_within_limit(s, limit) {
+        std.sys.Stdio.eprintln("chvein $cmd: $bad of $total input lines are malformed (~$pct%), exceeding the $limit% limit (--max-malformed-percent). $saved")
+        return false
+    }
+    std.sys.Stdio.eprintln("chvein $cmd: warning: $bad of $total input lines are malformed (limit $limit%). $saved")
+    true
 }
 
 priv fn validate_all(cfg: CliConfig) -> bool needs { std.sys.Stdio } {
@@ -611,12 +672,14 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
         let t0 = std.sys.Clock.now()
 
         if cfg.cmd == "bench" || cfg.dry_run {
+            let input_ok = true
             provide { std.tasks.PoolTasks, DryRunSink } {
                 let report = run_ship_with_sink(cfg, filter)?
                 let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
                 print_out(format_report_line(report, elapsed_ms))?
+                input_ok = report_malformed(cfg.cmd, report.stats, cfg.max_malformed_percent, cfg.retry.dlq_path)
             }
-            return 0
+            return if input_ok { 0 } else { 1 }
         }
 
         if cfg.cmd == "otlp" {
@@ -658,6 +721,7 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
         let ch_cfg = cfg.ch.clone()
         let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
         let ship_failed: u64 = 0
+        let input_ok = true
         provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg) } {
             if cfg.create_table {
                 let cres = try {
@@ -691,6 +755,7 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
             }
             let report = run_ship_with_sink(cfg, filter)?
             ship_failed = report.stats.batches_dropped
+            input_ok = report_malformed("ship", report.stats, cfg.max_malformed_percent, cfg.retry.dlq_path)
             let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
             print_out(format_report_line(report, elapsed_ms))?
         }
@@ -698,6 +763,6 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
             std.sys.Stdio.eprintln("chvein ship: $ship_failed batch(es) failed delivery with no DLQ configured")
             return 1
         }
-        0
+        if input_ok { 0 } else { 1 }
     }
 }

@@ -52,3 +52,39 @@ test "parse_cli honors explicit --schema compact and rejects unknown flags/comma
         assert c5.parse_error.is_some()
     }
 }
+
+test "CLI diagnostics distinguish unknown flags from missing values" {
+    provide { std.sys.Env.Test } {
+        let a = parse_cli(["ship", "--frobnicate"])
+        assert (a.parse_error ?? "").contains("unknown flag '--frobnicate'")
+        let b = parse_cli(["ship", "--frobnicate", "input.ndjson"])
+        assert (b.parse_error ?? "").contains("unknown flag '--frobnicate'")
+        let c = parse_cli(["ship", "--frobnicate=1"])
+        assert (c.parse_error ?? "").contains("unknown flag '--frobnicate'")
+        let d = parse_cli(["ship", "--endpoint"])
+        assert (d.parse_error ?? "") == "missing value for flag '--endpoint'"
+
+        let ok = parse_cli(["ship", "--max-malformed-percent=25"])
+        assert ok.parse_error.is_none()
+        assert ok.max_malformed_percent == 25
+        assert parse_cli(["ship"]).max_malformed_percent == 10
+        assert parse_cli(["ship", "--max-malformed-percent=101"]).parse_error.is_some()
+        assert parse_cli(["ship", "--max-malformed-percent=-1"]).parse_error.is_some()
+    }
+}
+
+test "malformed input threshold warns or fails as configured" {
+    let s = chvein.model.empty_stats()
+    assert malformed_within_limit(s, 10)
+    s.lines_read = 10
+    s.lines_parsed = 9
+    s.lines_malformed = 1
+    assert malformed_within_limit(s, 10)
+    assert !malformed_within_limit(s, 0)
+    s.lines_parsed = 8
+    s.lines_malformed = 2
+    assert !malformed_within_limit(s, 10)
+    s.lines_parsed = 0
+    s.lines_malformed = 10
+    assert !malformed_within_limit(s, 100)
+}

@@ -59,7 +59,7 @@ pub fn process_slice(
     policy: chvein.model.RedactPolicy,
     format: chvein.model.WireFormat,
     schema: chvein.model.SchemaMode,
-) -> ChunkOutput {
+) -> ChunkOutput needs { std.sys.Clock } {
     let compiled = compile_filter(filter_cfg) catch {
         regex.Refused { .. } => return ChunkOutput {
             encoded: [],
@@ -112,7 +112,7 @@ pub fn process_buffer_parallel(
     schema: chvein.model.SchemaMode,
     mut out: std.bytes.Bytes,
     mut stats: chvein.model.PipeStats,
-) -> u64 needs { std.tasks.Tasks } {
+) -> u64 needs { std.tasks.Tasks, std.sys.Clock } {
     let effective_workers = if workers == 0 { std.tasks.Tasks.width() } else { workers }
     let ranges = split_ranges_newline(data, effective_workers)
     if ranges.len() == 0 {

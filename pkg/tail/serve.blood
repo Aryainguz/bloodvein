@@ -538,6 +538,7 @@ pub fn poll_tail_files_shared(
             let new_ino = meta.inode
             let new_dev = meta.dev
             std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+                let rejected = chvein.sink.RejectedLines.new(st.cfg.retry.dlq_path)
                 let pos: u64 = 0
                 while pos < cut {
                     let ls = pos
@@ -560,6 +561,9 @@ pub fn poll_tail_files_shared(
                         st.metrics.rows_in += st.stats.lines_read - prev_in
                         st.metrics.rows_dropped += st.stats.lines_dropped - prev_drop
                         st.metrics.rows_malformed += st.stats.lines_malformed - prev_mal
+                        if st.stats.lines_malformed != prev_mal && rejected.dir.len() > 0 {
+                            rejected.add(v[ls..le], st.cfg.policy)?
+                        }
                         if emitted {
                             st.pending_rows += 1
                             st.metrics.rows_out += 1
@@ -569,6 +573,7 @@ pub fn poll_tail_files_shared(
                         }
                     }
                 }
+                rejected.flush()?
                 if cur_idx < st.cursors.len() {
                     st.cursors[cur_idx].offset = new_off
                     st.cursors[cur_idx].inode = new_ino

@@ -1,7 +1,7 @@
 namespace chvein.pipe
 
 test "parallel pipeline produces byte-for-byte identical ordered output across 1, 2, 4, and 8 workers" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let buf = std.bytes.Bytes.new()
         let i: u64 = 0
         while i < 400 {

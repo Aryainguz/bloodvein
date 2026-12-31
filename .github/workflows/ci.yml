@@ -113,7 +113,7 @@ jobs:
           done
           ./scripts/smoke.sh
 
-      - name: Run full live ClickHouse E2E suite (6/6)
+      - name: Run full live ClickHouse E2E suite (8/8)
         env:
           CHVEIN_BIN: ./bin/chvein-generic
           CHVEIN_TEST_CH_URL: http://127.0.0.1:8123

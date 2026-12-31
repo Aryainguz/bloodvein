@@ -1,0 +1,131 @@
+namespace vein.tail
+
+@derive(std.Json)
+pub struct OtlpAnyValue {
+    pub stringValue: Option<str>,
+}
+
+@derive(std.Json)
+pub struct OtlpKeyValue {
+    pub key: str,
+    pub value: OtlpAnyValue,
+}
+
+@derive(std.Json)
+pub struct OtlpResource {
+    pub attributes: Option<Vec<OtlpKeyValue>>,
+}
+
+@derive(std.Json)
+pub struct OtlpLogRecord {
+    pub timeUnixNano: Option<str>,
+    pub severityNumber: Option<u8>,
+    pub severityText: Option<str>,
+    pub body: Option<OtlpAnyValue>,
+    pub traceId: Option<str>,
+    pub spanId: Option<str>,
+}
+
+@derive(std.Json)
+pub struct OtlpScopeLogs {
+    pub logRecords: Option<Vec<OtlpLogRecord>>,
+}
+
+@derive(std.Json)
+pub struct OtlpResourceLogs {
+    pub resource: Option<OtlpResource>,
+    pub scopeLogs: Option<Vec<OtlpScopeLogs>>,
+}
+
+@derive(std.Json)
+pub struct OtlpExportLogsRequest {
+    pub resourceLogs: Option<Vec<OtlpResourceLogs>>,
+}
+
+priv fn extract_service_name(res: Option<OtlpResource>) -> str {
+    if res is .Some(r) {
+        if r.attributes is .Some(attrs) {
+            for kv in attrs {
+                if kv.key == "service.name" {
+                    if kv.value.stringValue is .Some(s) {
+                        return s.clone()
+                    }
+                }
+            }
+        }
+    }
+    "unknown-service"
+}
+
+// Parse an OTLP/HTTP JSON /v1/logs payload into ClickStackLog records,
+// apply filter + PII redaction, and emit directly into the Batcher.
+pub fn ingest_otlp_json(
+    payload: [u8],
+    filter: vein.pipe.CompiledFilter,
+    policy: vein.model.RedactPolicy,
+    mut batcher: vein.sink.Batcher,
+    mut stats: vein.model.PipeStats,
+) -> u64 needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
+    let req = std.json.decode_bytes<OtlpExportLogsRequest>(payload)?
+    let emitted: u64 = 0
+    let .Some(rlogs) = req.resourceLogs else {
+        return 0
+    }
+    for rl in rlogs {
+        let svc = extract_service_name(rl.resource)
+        if rl.scopeLogs is .Some(slogs) {
+            for sl in slogs {
+                if sl.logRecords is .Some(recs) {
+                    for rec in recs {
+                        stats.lines_read += 1
+                        stats.lines_parsed += 1
+                        let ts_str = rec.timeUnixNano ?? "0"
+                        let ts = std.num.parse_i64(ts_str) catch {
+                            std.Malformed { .. } => 0,
+                            std.Overflow { .. } => 0,
+                        }
+                        let raw_body = if rec.body is .Some(b) {
+                            b.stringValue ?? ""
+                        } else {
+                            ""
+                        }
+                        let safe_body = vein.pipe.redact_text(raw_body, policy)
+                        let sev_txt = rec.severityText ?? "INFO"
+                        let sev_enum = vein.model.parse_severity(sev_txt)
+                        let sev_num = rec.severityNumber ?? vein.model.severity_number(sev_enum)
+                        let log = vein.model.ClickStackLog {
+                            Timestamp: ts,
+                            SeverityText: vein.model.severity_text(sev_enum),
+                            SeverityNumber: sev_num,
+                            ServiceName: svc.clone(),
+                            TraceId: (rec.traceId ?? "").clone(),
+                            SpanId: (rec.spanId ?? "").clone(),
+                            StatusCode: 0,
+                            LatencyMs: 0,
+                            Path: "/v1/logs",
+                            Body: safe_body,
+                            LogAttributes: "{}",
+                        }
+                        if !filter.matches(log) {
+                            stats.lines_dropped += 1
+                            continue
+                        }
+                        let before = batcher.buf.len()
+                        vein.pipe.encode_log(log, batcher.cfg.format, mut batcher.buf)
+                        batcher.pending_rows += 1
+                        stats.lines_matched += 1
+                        stats.bytes_out += batcher.buf.len() - before
+                        emitted += 1
+                        if batcher.should_flush() {
+                            let _ = batcher.flush(mut stats)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if batcher.pending_rows > 0 {
+        let _ = batcher.flush(mut stats)?
+    }
+    emitted
+}

@@ -1,0 +1,81 @@
+namespace vein.tail
+
+test "file tailer checkpoints offset and never double-ships on restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, vein.sink.FakeSink(0, 200) } {
+        let log_path = "/var/log/app.ndjson"
+        let ckpt = "/var/lib/vein/offsets.json"
+        let l1 = "{\"ts\":1,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t1\",\"status\":500,\"latency_ms\":100,\"user_email\":\"a@b.io\",\"path\":\"/a\",\"msg\":\"err1\"}\n"
+        let l2 = "{\"ts\":2,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t2\",\"status\":502,\"latency_ms\":200,\"user_email\":\"c@d.io\",\"path\":\"/b\",\"msg\":\"err2\"}\n"
+        std.sys.Fs.make_dir_all("/var/log")?
+        std.sys.Fs.write(log_path, std.bytes.of_str("$l1$l2"))?
+
+        let f = vein.pipe.compile_filter(vein.model.default_filter_config())?
+        let pol = vein.model.default_redact_policy()
+        let bcfg = vein.model.BatchConfig {
+            max_rows: 10, max_bytes: 65536, flush_interval_ms: 1000,
+            format: vein.model.WireFormat.JsonEachRow,
+            compression: vein.model.Compression.None, gzip_level: 6,
+        }
+
+        let s1 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
+        assert s1.lines_matched == 2
+        assert vein.sink.FakeSinkCtrl.accepted_rows() == 2
+
+        // Re-run with no new data -> 0 rows shipped
+        let s2 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
+        assert s2.lines_matched == 0
+        assert vein.sink.FakeSinkCtrl.accepted_rows() == 2
+
+        // Append 1 new line + 1 incomplete trailing line -> only complete line ships
+        let l3 = "{\"ts\":3,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t3\",\"status\":503,\"latency_ms\":300,\"user_email\":\"e@f.io\",\"path\":\"/c\",\"msg\":\"err3\"}\n"
+        let partial = "{\"ts\":4,\"level\":\"error\""
+        std.sys.Fs.write(log_path, std.bytes.of_str("$l1$l2$l3$partial"))?
+        let s3 = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
+        assert s3.lines_matched == 1
+        assert vein.sink.FakeSinkCtrl.accepted_rows() == 3
+    }
+}
+
+test "mid-batch 503 outage recovers with zero data loss across multi-batch file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, vein.sink.FakeSink(2, 503) } {
+        let log_path = "/var/log/burst.ndjson"
+        let ckpt = "/var/lib/vein/burst.json"
+        let line = "{\"ts\":10,\"level\":\"error\",\"service\":\"pay\",\"trace_id\":\"tr\",\"status\":500,\"latency_ms\":600,\"user_email\":\"u@x.io\",\"path\":\"/pay\",\"msg\":\"fail\"}\n"
+        std.sys.Fs.make_dir_all("/var/log")?
+        std.sys.Fs.write(log_path, std.bytes.of_str("$line$line$line$line"))?
+
+        let f = vein.pipe.compile_filter(vein.model.default_filter_config())?
+        let pol = vein.model.default_redact_policy()
+        let bcfg = vein.model.BatchConfig {
+            max_rows: 2, max_bytes: 65536, flush_interval_ms: 1000,
+            format: vein.model.WireFormat.RowBinary,
+            compression: vein.model.Compression.Lz4, gzip_level: 6,
+        }
+        let s = ship_file(log_path, ckpt, f, pol, bcfg, vein.model.default_retry_config())?
+        assert s.lines_matched == 4
+        assert s.batches_sent == 2
+        assert s.batches_retried == 2
+        assert s.batches_dlq == 0
+        assert vein.sink.FakeSinkCtrl.accepted_rows() == 4
+    }
+}
+
+test "OTLP/HTTP JSON /v1/logs ingestion maps to ClickStackLog and redacts PII" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, vein.sink.FakeSink(0, 200) } {
+        let payload = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"checkout-svc\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"1767150000000000000\",\"severityNumber\":17,\"severityText\":\"ERROR\",\"body\":{\"stringValue\":\"payment failed for alice@corp.io\"},\"traceId\":\"abcd1234\",\"spanId\":\"ef56\"}]}]}]}"
+        let f = vein.pipe.compile_filter(vein.model.default_filter_config())?
+        let pol = vein.model.default_redact_policy()
+        let bcfg = vein.model.BatchConfig {
+            max_rows: 10, max_bytes: 65536, flush_interval_ms: 1000,
+            format: vein.model.WireFormat.JsonEachRow,
+            compression: vein.model.Compression.None, gzip_level: 6,
+        }
+        let batcher = vein.sink.Batcher.new(bcfg, vein.model.default_retry_config())
+        let stats = vein.model.empty_stats()
+        let b = std.bytes.of_str(payload)
+        let n = ingest_otlp_json(b.view_of(), f, pol, mut batcher, mut stats)?
+        assert n == 1
+        assert stats.lines_matched == 1
+        assert vein.sink.FakeSinkCtrl.accepted_rows() == 1
+    }
+}

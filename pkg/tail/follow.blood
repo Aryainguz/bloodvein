@@ -102,7 +102,7 @@ priv fn close_generation(move g: Generation) needs { std.sys.Fs } {
 
 // Tailing waits while the queue is full or a batch is ready to be taken.
 priv fn tail_should_wait(st: ServiceState) -> bool {
-    is_backpressured(st, st.cfg.max_queue_rows)
+    is_backpressured(st)
         || (st.cfg.batch.max_rows > 0 && st.pending_rows >= st.cfg.batch.max_rows)
         || (st.cfg.batch.max_bytes > 0 && st.buf.len() >= st.cfg.batch.max_bytes)
 }
@@ -254,7 +254,6 @@ priv fn Tailer.commit_unsaved(
         if st.cfg.policy.redact_emails || st.cfg.policy.redact_bearer_tokens || st.cfg.policy.redact_api_keys {
             st.metrics.rows_redacted += c.stats.lines_matched
         }
-        st.metrics.queue_depth = st.pending_rows + st.in_flight_rows
         let known = false
         for k in 0..st.cursors.len() {
             if st.cursors[k].path == c.cursor.path {

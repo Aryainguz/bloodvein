@@ -1,67 +1,125 @@
 namespace chvein.tail
 
+// Requests and batches take the same path here as in production: answer_request, then
+// send_serve_batch. Only the sockets and the flusher tasks are missing.
+priv linear struct TestServer {
+    pub state: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    pub checkpoint: std.sync.Shared<std.sync.Mutex<CheckpointWriter>>,
+    pub decode_turn: std.sync.Shared<std.sync.Mutex<u64>>,
+    pub batch_ch: std.sync.Channel<ServeBatch>,
+    pub batches: std.sync.Sink<ServeBatch>,
+    pub rules: IngestRules,
+    pub flush: FlushRules,
+    pub spill_at: std.sync.Atomic<u64>,
+}
 
-test "chvein serve dispatches /healthz, /readyz, /metrics, OTLP protobuf+gzip, and enforces 429 backpressure" {
+priv fn TestServer.new(move cfg: chvein.model.ServeConfig) -> TestServer {
+    let ch = std.sync.Channel.new<ServeBatch>(8)
+    let rules = ingest_rules(cfg)
+    let flush = flush_rules(cfg)
+    let filter = chvein.pipe.compile_filter_or_default(cfg.filter)
+    let state = ServiceState.new(move cfg, move filter)
+    TestServer {
+        state: std.sync.Shared.new_mutex(move state),
+        checkpoint: std.sync.Shared.new_mutex(CheckpointWriter.new()),
+        decode_turn: std.sync.Shared.new_mutex<u64>(0),
+        batches: std.sync.Channel.sink(ch),
+        batch_ch: move ch,
+        rules: rules,
+        flush: flush,
+        spill_at: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+priv fn TestServer.close(move t: TestServer) {
+    let TestServer { state, checkpoint, decode_turn, batch_ch, batches, rules: _, flush: _, spill_at: _ } = move t
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move checkpoint)
+    std.sync.Shared.release_mutex(move decode_turn)
+    std.sync.Sink.release(move batches)
+    std.sync.Channel.release(move batch_ch)
+}
+
+priv fn TestServer.get(t: TestServer, path: str) -> HttpReply {
+    let none: Vec<u8> = []
+    answer_request(t.state, t.batches, t.decode_turn, t.rules, http.Method.Get, path, none.view_of(), none.view_of())
+}
+
+priv fn TestServer.post(t: TestServer, headers: str, body: [u8]) -> HttpReply {
+    answer_request(t.state, t.batches, t.decode_turn, t.rules, http.Method.Post, "/v1/logs", std.bytes.of_str(headers).view_of(), body)
+}
+
+priv fn TestServer.post_sample(t: TestServer) -> HttpReply {
+    let gz = std.compress.gzip.compress_level(build_sample_otlp_proto().view_of(), 6)
+    t.post("Content-Type: application/x-protobuf\r\nContent-Encoding: gzip\r\n", gz.view_of())
+}
+
+// Send whatever is buffered, as the interval flush does.
+priv fn TestServer.flush_now(t: TestServer) -> bool needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let batch = std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| { pop_ready_batch(mut st, true) })
+    match move batch {
+        .Some(b) => send_serve_batch(t.state, t.checkpoint, t.flush, t.spill_at, move b),
+        .None => true,
+    }
+}
+
+priv fn json_config() -> chvein.model.ServeConfig {
+    let cfg = chvein.model.default_serve_config()
+    cfg.batch.format = chvein.model.WireFormat.JsonEachRow
+    cfg.batch.compression = chvein.model.Compression.None
+    cfg
+}
+
+priv fn queue_text(t: TestServer, text: str, rows: u64) {
+    std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| {
+        st.buf.push_str(text)
+        st.pending_rows += rows
+    })
+}
+
+test "chvein serve answers /healthz, /readyz, /metrics, OTLP protobuf+gzip, and enforces 429 backpressure" {
     provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.FakeSink(0, 200) } {
         let cfg = chvein.model.default_serve_config()
         cfg.batch.max_rows = 100
         cfg.max_queue_rows = 2
-        let filter = chvein.pipe.compile_filter(cfg.filter)?
-        let st = ServiceState.new(move cfg, move filter)
-        let shared = std.sync.Shared.new_mutex(move st)
-        defer std.sync.Shared.release_mutex(move shared)
+        let t = TestServer.new(move cfg)
+        defer t.close()
 
-        let empty: Vec<u8> = []
-        let (s1, _, b1) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
-            dispatch_service_request(mut s, http.Method.Get, "/healthz", empty.view_of(), empty.view_of())
-        })
-        assert s1 == 200
-        assert std.text.from_utf8(b1)?.contains("ok")
+        let health = t.get("/healthz")
+        assert health.status == 200
+        assert health.body.contains("ok")
+        assert t.get("/readyz").status == 200
 
-        let (s2, _, _) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
-            dispatch_service_request(mut s, http.Method.Get, "/readyz", empty.view_of(), empty.view_of())
-        })
-        assert s2 == 200
-
-        // POST /v1/logs with gzipped OTLP protobuf
-        let proto = build_sample_otlp_proto()
-        let gz = std.compress.gzip.compress_level(proto.view_of(), 6)
-        let hdrs = std.bytes.of_str("Content-Type: application/x-protobuf\r\nContent-Encoding: gzip\r\n")
-        let (s3, ct3, _) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
-            dispatch_service_request(mut s, http.Method.Post, "/v1/logs", hdrs.view_of(), gz.view_of())
-        })
-        assert s3 == 200
-        assert ct3 == "application/x-protobuf"
+        let r1 = t.post_sample()
+        assert r1.status == 200
+        assert r1.content_type == "application/x-protobuf"
 
         // Second record hits max_queue_rows == 2; third gets 429 backpressure!
-        let (s4, _, _) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
-            dispatch_service_request(mut s, http.Method.Post, "/v1/logs", hdrs.view_of(), gz.view_of())
-        })
-        assert s4 == 200
-        let (s5, _, _) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
-            dispatch_service_request(mut s, http.Method.Post, "/v1/logs", hdrs.view_of(), gz.view_of())
-        })
-        assert s5 == 429
+        assert t.post_sample().status == 200
+        let r3 = t.post_sample()
+        assert r3.status == 429
+        assert r3.retry_after > 0
 
         // /readyz reflects queue saturation with 503
-        let (s6, _, _) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
-            dispatch_service_request(mut s, http.Method.Get, "/readyz", empty.view_of(), empty.view_of())
-        })
-        assert s6 == 503
+        assert t.get("/readyz").status == 503
 
         // Background flush drains queue & populates Prometheus counters + histogram
-        let (ok, _) = flush_shared_state(shared, true, 0)?
-        assert ok
-        let (s7, ct7, b7) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
-            dispatch_service_request(mut s, http.Method.Get, "/metrics", empty.view_of(), empty.view_of())
-        })
-        assert s7 == 200
-        assert ct7.contains("text/plain")
-        let prom = std.text.from_utf8(b7)?
-        assert prom.contains("chvein_rows_in_total 2")
-        assert prom.contains("chvein_batches_flushed_total 1")
-        assert prom.contains("chvein_http_requests_total{endpoint=\"/v1/logs\",status=\"429\"} 1")
-        assert prom.contains("chvein_flush_latency_seconds_count 1")
+        assert t.flush_now()
+        let m = t.get("/metrics")
+        assert m.status == 200
+        assert m.content_type.contains("text/plain")
+        assert m.body.contains("chvein_rows_in_total 2\n")
+        assert m.body.contains("chvein_batches_flushed_total 1\n")
+        assert m.body.contains("chvein_rows_delivered_total 2\n")
+        assert m.body.contains("chvein_rows_lost_total 0\n")
+        assert m.body.contains("chvein_queue_bytes 0\n")
+        assert m.body.contains("chvein_checkpoint_halted 0\n")
+        assert m.body.contains("chvein_http_requests_total{endpoint=\"/v1/logs\",status=\"429\"} 1\n")
+        assert m.body.contains("chvein_flush_latency_seconds_count 1\n")
+
+        // Room again.
+        assert t.post_sample().status == 200
+        assert t.get("/nope").status == 404
     } }
 }
 
@@ -72,47 +130,211 @@ test "chvein serve live file tailer follows appends and file rotation without lo
         let ckpt_path = "/var/lib/chvein/state.ckpt"
         let cfg = chvein.model.default_serve_config()
         cfg.tail_files = [log_path.clone()]
-        cfg.checkpoint_path = ckpt_path
+        cfg.checkpoint_path = ckpt_path.clone()
         cfg.batch.max_rows = 1
-        let filter = chvein.pipe.compile_filter(cfg.filter)?
         let tailer = Tailer.new(cfg)
         defer tailer.close()
-        let st = ServiceState.new(move cfg, move filter)
-        let shared = std.sync.Shared.new_mutex(move st)
-        defer std.sync.Shared.release_mutex(move shared)
+        let t = TestServer.new(move cfg)
+        defer t.close()
 
         let l1 = "{\"ts\":1767150000000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t1\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/a\",\"msg\":\"first\"}\n"
         let l2 = "{\"ts\":1767150001000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t2\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/b\",\"msg\":\"second\"}\n"
-        let initial = l1
-        initial.push(l2)
+        let initial = "$l1$l2"
         std.sys.Fs.write(log_path, std.bytes.of_str(initial))?
-        tailer.poll(shared)
-        let (ok1, _) = flush_shared_state(shared, true, 0)?
-        assert ok1
+        tailer.poll(t.state)
+        assert t.flush_now()
+        assert load_offset(ckpt_path, log_path)? == initial.len()
 
         // Simulate log rotation (smaller file with 1 new line)
         let l3 = "{\"ts\":1767150002000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t3\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/c\",\"msg\":\"rotated\"}\n"
         std.sys.Fs.write(log_path, std.bytes.of_str(l3))?
         // The old file is watched a moment longer before the new one is read.
-        poll_times(mut tailer, shared, 60)
-        let (ok2, _) = flush_shared_state(shared, true, 0)?
-        assert ok2
+        poll_times(mut tailer, t.state, 60)
+        assert t.flush_now()
 
-        let total_out = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| s.metrics.rows_out)
+        let total_out = std.sync.Shared.with_mutex(t.state, |mut s: ServiceState| s.metrics.rows_out)
         assert total_out == 3
     } }
 }
 
 test "serve rejects unsupported Content-Encoding with 415" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let cfg = chvein.model.default_serve_config()
-        let f = chvein.pipe.compile_filter(cfg.filter)?
-        let st = ServiceState.new(move cfg, move f)
-        let hdrs = std.bytes.of_str("Content-Type: application/json\r\nContent-Encoding: br\r\n")
-        let body = std.bytes.of_str("{}")
-        let (code, _, _) = dispatch_service_request(mut st, http.Method.Post, "/v1/logs", hdrs.view_of(), body.view_of())
-        assert code == 415
+        let t = TestServer.new(chvein.model.default_serve_config())
+        defer t.close()
+        assert t.post("Content-Type: application/json\r\nContent-Encoding: br\r\n", std.bytes.of_str("{}").view_of()).status == 415
     }
+}
+
+test "logs without the configured token are refused before anything else" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = json_config()
+        cfg.auth_token = "0123456789abcdef"
+        let t = TestServer.new(move cfg)
+        defer t.close()
+        std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| { st.draining = true })
+        assert t.post_sample().status == 401
+        assert t.post("Authorization: Bearer 0123456789abcdef\r\n", std.bytes.of_str("{}").view_of()).status == 503
+        assert t.get("/metrics").body.contains("status=\"400\"} 1\n")
+    }
+}
+
+test "serve keeps retrying an outage and loses nothing" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.FakeSink(200, 503) } {
+        let t = TestServer.new(json_config())
+        defer t.close()
+        queue_text(t, "{\"Timestamp\":\"1.0\"}\n", 1)
+        assert t.flush_now()
+        assert chvein.sink.FakeSinkCtrl.attempts() == 201
+        std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| {
+            assert st.metrics.rows_delivered == 1
+            assert st.metrics.retries == 200
+            assert st.metrics.batches_failed == 0
+            assert st.failures == 0
+            assert queue_rows(st) == 0
+            assert queue_bytes(st) == 0
+        })
+    } }
+}
+
+test "a refused row reaches the DLQ and its neighbours reach ClickHouse" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.PoisonSink("bad") } {
+        let cfg = json_config()
+        cfg.retry.dlq_path = "/dlq"
+        let t = TestServer.new(move cfg)
+        defer t.close()
+        queue_text(t, "{\"Timestamp\":\"1.0\",\"m\":\"a\"}\n{\"Timestamp\":\"2.0\",\"m\":\"bad\"}\n{\"Timestamp\":\"3.0\",\"m\":\"b\"}\n", 3)
+        assert !t.flush_now()
+        assert chvein.sink.FakeSinkCtrl.accepted_rows() == 2
+        let files = std.sys.Fs.list("/dlq")?
+        assert files.len() == 1
+        assert files[0].name.ends_with("-1.json.none.dlq")
+        std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| {
+            assert st.metrics.rows_delivered == 2
+            assert st.metrics.rows_failed == 1
+            assert st.metrics.rows_lost == 0
+            assert !st.checkpoint_halted
+        })
+    } }
+}
+
+test "an unwritable DLQ counts the rows as lost and frees the queue" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.PoisonSink("bad") } {
+        // A file where the directory should be.
+        std.sys.Fs.write("/dlq", std.bytes.of_str("x"))?
+        let cfg = json_config()
+        cfg.retry.dlq_path = "/dlq/sub"
+        assert !paths_usable(cfg)
+        let t = TestServer.new(move cfg)
+        defer t.close()
+        queue_text(t, "{\"Timestamp\":\"1.0\",\"m\":\"bad\"}\n", 1)
+        assert !t.flush_now()
+        std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| {
+            assert st.metrics.rows_lost == 1
+            assert st.metrics.batches_failed == 1
+            assert st.checkpoint_halted
+            assert queue_rows(st) == 0
+            assert queue_bytes(st) == 0
+            assert st.in_flight_batches == 0
+        })
+        assert t.get("/metrics").body.contains("chvein_checkpoint_halted 1\n")
+    } }
+}
+
+test "refused rows without a DLQ are counted as lost but do not stop the checkpoint" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.PoisonSink("bad") } {
+        let t = TestServer.new(json_config())
+        defer t.close()
+        queue_text(t, "{\"Timestamp\":\"1.0\",\"m\":\"bad\"}\n", 1)
+        assert !t.flush_now()
+        std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| {
+            assert st.metrics.rows_lost == 1
+            assert !st.checkpoint_halted
+            assert st.next_commit_seq == 2
+        })
+    } }
+}
+
+test "a draining server refuses new logs with 503" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let t = TestServer.new(json_config())
+        defer t.close()
+        std.sync.Shared.with_mutex(t.state, |mut st: ServiceState| { st.draining = true })
+        let r = t.post_sample()
+        assert r.status == 503
+        assert r.retry_after > 0
+    }
+}
+
+test "the queue is bounded in bytes, except for one request that fits nowhere else" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = json_config()
+        cfg.max_queue_bytes = 1000
+        let filter = chvein.pipe.compile_filter_or_default(cfg.filter)
+        let st = ServiceState.new(move cfg, move filter)
+        let zeros: [u8; 600] = [0; 600]
+        assert has_room(st, 5000)
+        st.buf.push_bytes(zeros)
+        st.pending_rows = 1
+        assert has_room(st, 400)
+        assert !has_room(st, 401)
+        assert !queue_full(st)
+        // Moving to a flusher does not free anything.
+        assert pop_ready_batch(mut st, true).is_some()
+        assert queue_bytes(st) == 600
+        st.buf.push_bytes(zeros[0..400])
+        assert queue_full(st)
+        release_batch(mut st, 1, 600)
+        assert !queue_full(st)
+    }
+}
+
+test "readiness fails only while draining or when a full queue does not move" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = json_config()
+        cfg.max_queue_rows = 1
+        let filter = chvein.pipe.compile_filter_or_default(cfg.filter)
+        let st = ServiceState.new(move cfg, move filter)
+        assert readiness(st).status == 200
+        st.failures = 3
+        assert readiness(st).status == 200
+        assert readiness(st).body.contains("degraded")
+        st.pending_rows = 1
+        assert readiness(st).status == 503
+        st.now_ns = 100000000000
+        st.last_success_ns = 95000000000
+        assert readiness(st).status == 200
+        st.last_success_ns = 80000000000
+        assert readiness(st).status == 503
+        st.pending_rows = 0
+        assert readiness(st).status == 200
+        st.draining = true
+        assert readiness(st).status == 503
+    }
+}
+
+test "checkpoint writes never go backwards" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let w = std.sync.Shared.new_mutex(CheckpointWriter.new())
+        defer std.sync.Shared.release_mutex(move w)
+        save_position("/state.ckpt", "/other.log", 7, 0, 0)?
+        save_checkpoint(w, "/state.ckpt", 2, [TailCursor { path: "/a.log", offset: 200, inode: 1, dev: 1 }])
+        save_checkpoint(w, "/state.ckpt", 1, [TailCursor { path: "/a.log", offset: 100, inode: 1, dev: 1 }])
+        assert load_offset("/state.ckpt", "/a.log")? == 200
+        assert load_offset("/state.ckpt", "/other.log")? == 7
+        assert checkpoint_damage("/state.ckpt").is_none()
+        std.sys.Fs.write("/state.ckpt", std.bytes.of_str("{oops"))?
+        assert checkpoint_damage("/state.ckpt").is_some()
+    } }
+}
+
+test "log lines stay valid JSON and repeats are counted" {
+    let line = log_line(5, "error", "x", "say \"hi\"\nC:\\dir")
+    assert line == "{\"ts_ms\":5,\"level\":\"error\",\"msg\":\"x\",\"detail\":\"say \\\"hi\\\"\\nC:\\\\dir\"}"
+    let gate = LogGate { next_ns: 0, muted: 0 }
+    assert (gate.pass(0, 10) ?? 99) == 0
+    assert gate.pass(5, 10).is_none()
+    assert gate.pass(9, 10).is_none()
+    assert (gate.pass(10, 10) ?? 99) == 2
 }
 
 test "serve ordered checkpointing waits for earlier sequence and halts on failed batch" {

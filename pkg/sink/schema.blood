@@ -65,41 +65,7 @@ pub fn create_table_in_clickhouse(
     cfg: chvein.model.ClickHouseConfig,
     schema: chvein.model.SchemaMode,
 ) needs { http.Client } fails { chvein.model.SinkError } {
-    let base = if cfg.endpoint.ends_with("/") {
-        cfg.endpoint[0..cfg.endpoint.len() - 1].clone()
-    } else {
-        cfg.endpoint.clone()
-    }
-    let db_ddl = "CREATE DATABASE IF NOT EXISTS ${cfg.database}"
-    post_ddl(base, cfg, db_ddl)?
-    let tbl_ddl = ddl_for_schema(cfg.database, cfg.table, schema)
-    post_ddl(base, cfg, tbl_ddl)?
-}
-
-priv fn post_ddl(
-    base: str,
-    cfg: chvein.model.ClickHouseConfig,
-    sql: str,
-) needs { http.Client } fails { chvein.model.SinkError } {
-    let req = http.ClientRequest.post("$base/")
-        .with_bytes_body(std.bytes.of_str(sql))
-    if cfg.user.len() > 0 {
-        req = req.with_header("X-ClickHouse-User", cfg.user) catch {
-            _ => fail chvein.model.SinkError.Encode { detail: "invalid user header" }
-        }
-    }
-    if cfg.password.len() > 0 {
-        req = req.with_header("X-ClickHouse-Key", cfg.password) catch {
-            _ => fail chvein.model.SinkError.Encode { detail: "invalid key header" }
-        }
-    }
-    let resp = http.Client.execute(req) catch {
-        e => fail chvein.model.SinkError.Transport { detail: "$e" }
-    }
-    if resp.is_ok() {
-        return
-    }
-    let code = resp.status
-    let body = resp.text() catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => "unreadable error response" }
-    fail chvein.model.SinkError.Permanent { status: code, detail: body }
+    let url = "${base_url(cfg)}/"
+    post(cfg, url, "identity", std.bytes.of_str("CREATE DATABASE IF NOT EXISTS ${cfg.database}"))?
+    post(cfg, url, "identity", std.bytes.of_str(ddl_for_schema(cfg.database, cfg.table, schema)))?
 }

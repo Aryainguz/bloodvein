@@ -1,61 +1,219 @@
 namespace chvein.sink
 
-pub fn build_insert_url(cfg: chvein.model.ClickHouseConfig, format: chvein.model.WireFormat) -> str {
+// ClickHouse errors are plain text; this much shows the code, the reason and the column.
+const ERROR_TEXT_MAX: u64 = 300
+
+const OTEL_COLUMNS: str = "Timestamp,TraceId,SpanId,TraceFlags,SeverityText,SeverityNumber,ServiceName,Body,ResourceSchemaUrl,ResourceAttributes,ScopeSchemaUrl,ScopeName,ScopeVersion,ScopeAttributes,LogAttributes"
+
+const COMPACT_COLUMNS: str = "Timestamp,SeverityText,SeverityNumber,ServiceName,TraceId,SpanId,StatusCode,LatencyMs,Path,Body,LogAttributes"
+
+// Rows as chvein encodes them, for tables that cannot take every column directly.
+const OTEL_INPUT: str = "Timestamp DateTime64(9),TraceId String,SpanId String,TraceFlags UInt8,SeverityText String,SeverityNumber UInt8,ServiceName String,Body String,ResourceSchemaUrl String,ResourceAttributes Map(String,String),ScopeSchemaUrl String,ScopeName String,ScopeVersion String,ScopeAttributes Map(String,String),LogAttributes Map(String,String),EventName String"
+
+// Columns are always named, so tables with extra DEFAULT, MATERIALIZED or ALIAS columns work.
+pub fn insert_query(table: str, format: chvein.model.WireFormat, schema: chvein.model.SchemaMode, has_event_name: bool) -> str {
     let fmt = chvein.model.wire_format_name(format)
-    let base = if cfg.endpoint.ends_with("/") {
-        cfg.endpoint[0..(cfg.endpoint.len() - 1)].clone()
+    match schema {
+        chvein.model.SchemaMode.Compact => "INSERT INTO $table ($COMPACT_COLUMNS) FORMAT $fmt",
+        chvein.model.SchemaMode.ClickStack => {
+            if has_event_name {
+                "INSERT INTO $table ($OTEL_COLUMNS,EventName) FORMAT $fmt"
+            } else {
+                // Tables made by OTel exporters before EventName existed: keep it as an attribute.
+                let cols = OTEL_COLUMNS[0..OTEL_COLUMNS.len() - 13]
+                "INSERT INTO $table ($OTEL_COLUMNS) SELECT ${cols}if(EventName='',LogAttributes,mapConcat(LogAttributes,map('event.name',EventName))) FROM input('$OTEL_INPUT') FORMAT $fmt"
+            }
+        },
+    }
+}
+
+priv fn base_url(cfg: chvein.model.ClickHouseConfig) -> str {
+    if cfg.endpoint.ends_with("/") {
+        cfg.endpoint[0..cfg.endpoint.len() - 1].clone()
     } else {
         cfg.endpoint.clone()
     }
-    "$base/?database=${cfg.database}&query=INSERT+INTO+${cfg.table}+FORMAT+$fmt"
 }
 
-priv fn post_to_clickhouse(
-    cfg: chvein.model.ClickHouseConfig,
-    batch: chvein.model.EncodedBatch,
-) needs { http.Client } fails { chvein.model.SinkError } {
-    let url = build_insert_url(cfg, batch.format)
-    let req = http.ClientRequest.post(url)
-        .with_bytes_body(batch.payload.clone())
-    req = req.with_header("Content-Type", "application/octet-stream") catch {
-        e => fail chvein.model.SinkError.Encode { detail: "invalid content-type header" }
-    }
-    let enc = chvein.model.compression_encoding(batch.compression)
-    if enc != "identity" {
-        req = req.with_header("Content-Encoding", enc) catch {
-            e => fail chvein.model.SinkError.Encode { detail: "invalid content-encoding header" }
-        }
-    }
-    if cfg.user.len() > 0 {
-        req = req.with_header("X-ClickHouse-User", cfg.user) catch {
-            e => fail chvein.model.SinkError.Encode { detail: "invalid user header" }
-        }
-    }
-    if cfg.password.len() > 0 {
-        req = req.with_header("X-ClickHouse-Key", cfg.password) catch {
-            e => fail chvein.model.SinkError.Encode { detail: "invalid key header" }
-        }
-    }
+priv fn insert_url(cfg: chvein.model.ClickHouseConfig, query: str) -> str {
+    let url = "${base_url(cfg)}/?database=${cfg.database}&query="
+    std.url.encode_form(mut url, query)
+    url
+}
 
+pub fn build_insert_url(cfg: chvein.model.ClickHouseConfig, format: chvein.model.WireFormat, schema: chvein.model.SchemaMode) -> str {
+    insert_url(cfg, insert_query(cfg.table, format, schema, true))
+}
+
+// First line of `raw`, cut to ERROR_TEXT_MAX bytes: safe to put in one log line.
+priv fn short_error(raw: str) -> str {
+    let text = raw.trim().replace("\r", " ").replace("\n", " ")
+    if text.len() <= ERROR_TEXT_MAX {
+        return text
+    }
+    "${text[0..text.floor_char_boundary(ERROR_TEXT_MAX)]}..."
+}
+
+pub fn describe_sink_error(err: chvein.model.SinkError) -> str {
+    match err {
+        chvein.model.SinkError.Transient { status, detail }
+            | chvein.model.SinkError.Setup { status, detail }
+            | chvein.model.SinkError.Unknown { status, detail }
+            | chvein.model.SinkError.Permanent { status, detail } => "HTTP $status ${short_error(detail)}",
+        chvein.model.SinkError.Transport { detail } => "no answer from ClickHouse: ${short_error(detail)}",
+        chvein.model.SinkError.Encode { detail } => "bad request: ${short_error(detail)}",
+    }
+}
+
+// ClickHouse's exception code, from its header or from a "Code: 60. DB::Exception" body; else 0.
+priv fn exception_code(header: Option<str>, body: str) -> u64 {
+    if header is .Some(h) {
+        let from_header = std.num.parse_u64(h.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        if from_header > 0 {
+            return from_header
+        }
+    }
+    let start = body.find("Code: ") catch { std.NotFound { .. } => return 0 }
+    let end = body.find_from(".", start) catch { std.NotFound { .. } => return 0 }
+    std.num.parse_u64(body[start + 6..end]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+// Classify a failed insert. The lists are ClickHouse's ErrorCodes; see SinkError for the kinds.
+pub fn classify_failure(status: u16, code: u64, body: str) -> chvein.model.SinkError {
+    let detail = if body.trim().len() > 0 { body.clone() } else { "(empty response)" }
+    match code {
+        // No exception code: a proxy or load balancer answered.
+        0 => match status {
+            // One row can fit where the whole batch did not.
+            413 => chvein.model.SinkError.Permanent { status: status, detail: detail },
+            401 | 403 | 404 | 405 | 407 => chvein.model.SinkError.Setup { status: status, detail: detail },
+            400 | 422 => chvein.model.SinkError.Unknown { status: status, detail: detail },
+            _ => chvein.model.SinkError.Transient { status: status, detail: detail },
+        },
+        // TOO_MANY_PARTS also covers one INSERT touching more than 100 partitions.
+        252 => if body.contains("partitions for single INSERT block") {
+            chvein.model.SinkError.Permanent { status: status, detail: detail }
+        } else {
+            chvein.model.SinkError.Transient { status: status, detail: detail }
+        },
+        // Unparsable, out of range or constraint-violating values, and limits on one INSERT's size.
+        6 | 25 | 26 | 27 | 32 | 33 | 38 | 41 | 53 | 69 | 70 | 72 | 117 | 128 | 130 | 131 | 158 | 190
+            | 248 | 271 | 307 | 321 | 349 | 354 | 376 | 395 | 396 | 407 | 467 | 469 | 563 | 618 | 632
+            | 675 | 676 | 691 =>
+            chvein.model.SinkError.Permanent { status: status, detail: detail },
+        // Table, database, columns, credentials, grants and settings.
+        8 | 10 | 16 | 20 | 44 | 47 | 60 | 62 | 73 | 81 | 115 | 164 | 192 | 193 | 194 | 195 | 218 | 291
+            | 452 | 472 | 492 | 497 | 511 | 516 | 720 | 767 | 774 =>
+            chvein.model.SinkError.Setup { status: status, detail: detail },
+        // Timeouts, memory, disk, concurrency, replication and network inside ClickHouse.
+        3 | 23 | 24 | 95 | 96 | 159 | 160 | 173 | 198 | 201 | 202 | 203 | 204 | 209 | 210 | 216 | 225
+            | 236 | 241 | 242 | 243 | 254 | 265 | 279 | 285 | 286 | 289 | 290 | 294 | 297 | 319 | 364
+            | 369 | 373 | 384 | 394 | 416 | 425 | 439 | 499 | 500 | 529 | 571 | 574 | 659 | 668 | 677
+            | 692 | 693 | 700 | 707 | 733 | 735 | 745 | 749 | 762 | 763 | 776 | 777 | 778 | 999 | 1000
+            | 1017 | 1019 | 1020 =>
+            chvein.model.SinkError.Transient { status: status, detail: detail },
+        _ => chvein.model.SinkError.Unknown { status: status, detail: detail },
+    }
+}
+
+// One POST to ClickHouse with credentials and `timeout_ms` as the limit for the whole exchange.
+priv fn post(
+    cfg: chvein.model.ClickHouseConfig,
+    url: str,
+    encoding: str,
+    move body: Vec<u8>,
+) needs { http.Client } fails { chvein.model.SinkError } {
+    let req = http.ClientRequest.post(url)
+        .with_bytes_body(move body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: cfg.timeout_ms,
+            headers_ms: cfg.timeout_ms,
+            total_ms: cfg.timeout_ms,
+            idle_ms: cfg.timeout_ms,
+        })
+    let headers: [(str, str); 4] = [
+        ("Content-Type", "application/octet-stream"),
+        ("Content-Encoding", if encoding == "identity" { "" } else { encoding.clone() }),
+        ("X-ClickHouse-User", cfg.user.clone()),
+        ("X-ClickHouse-Key", cfg.password.clone()),
+    ]
+    for h in headers {
+        if h.1.len() > 0 {
+            // The error would quote a byte of the value, so name only the header.
+            req = req.with_header(h.0, h.1) catch {
+                _ => fail chvein.model.SinkError.Encode { detail: "invalid ${h.0} header value" }
+            }
+        }
+    }
     let resp = http.Client.execute(req) catch {
-        e => fail chvein.model.SinkError.Transport { detail: "$e" }
+        e => fail chvein.model.SinkError.Transport { detail: transport_detail(e, cfg.timeout_ms) }
     }
     if resp.is_ok() {
         return
     }
-    let code = resp.status
-    let body = resp.text() catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => "unreadable error response" }
-    if code == 429 || code >= 500 {
-        fail chvein.model.SinkError.Transient { status: code, detail: body }
+    let text = match try { resp.text()? } {
+        .Ok(t) => t,
+        .Err(_) => "unreadable error response",
     }
-    fail chvein.model.SinkError.Permanent { status: code, detail: body }
+    fail classify_failure(resp.status, exception_code(resp.header("X-ClickHouse-Exception-Code"), text), text)
+}
+
+// The client's own message quotes the URL, which may carry credentials and always the long query.
+priv fn transport_detail(err: http.ClientError, timeout_ms: u64) -> str {
+    match err {
+        http.ClientError.Request { kind: http.RequestError.Timeout { .. }, .. } => "timed out after $timeout_ms ms",
+        http.ClientError.Request { kind, .. } => "$kind",
+        http.ClientError.Response { kind, .. } => "$kind",
+    }
+}
+
+priv fn lacks_event_name(err: chvein.model.SinkError) -> bool {
+    match err {
+        chvein.model.SinkError.Setup { detail, .. } => detail.contains("No such column EventName"),
+        _ => false,
+    }
 }
 
 pub layer ClickHouse(move cfg: chvein.model.ClickHouseConfig): Sink needs { http.Client } {
+    let no_event_name: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
     fn write_batch(batch: chvein.model.EncodedBatch) fails { chvein.model.SinkError } {
-        post_to_clickhouse(cfg, batch)?
+        let encoding = chvein.model.compression_encoding(batch.compression)
+        let full = !no_event_name.load(std.sync.Ordering.Relaxed)
+        let url = insert_url(cfg, insert_query(cfg.table, batch.format, batch.schema, full))
+        post(cfg, url, encoding, batch.payload.clone()) catch {
+            e => {
+                if !full || !lacks_event_name(e) {
+                    fail e
+                }
+                no_event_name.store(true, std.sync.Ordering.Relaxed)
+                let retry_url = insert_url(cfg, insert_query(cfg.table, batch.format, batch.schema, false))
+                post(cfg, retry_url, encoding, batch.payload.clone())?
+            }
+        }
     }
     fn name() -> str {
         "clickhouse-http"
     }
+}
+
+// Prints why inserts fail while a one-shot command retries or gives up: the first time, then at
+// most every 5 s.
+pub layer ReportFailures(command: str): Sink needs { Sink, std.sys.Clock, std.sys.Stdio } {
+    let next_ns: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn write_batch(batch: chvein.model.EncodedBatch) fails { chvein.model.SinkError } {
+        Sink.write_batch(batch) catch {
+            e => {
+                let now = std.sys.Clock.now()
+                let due = next_ns.load(std.sync.Ordering.Relaxed)
+                if now >= due && next_ns.compare_exchange(due, now + 5000000000, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed).1 {
+                    let hint = if chvein.model.is_retryable(e) { " (retrying)" } else { "" }
+                    std.sys.Stdio.eprintln("chvein $command: insert failed: ${describe_sink_error(e)}$hint")
+                }
+                fail e
+            }
+        }
+    }
+    ..
 }

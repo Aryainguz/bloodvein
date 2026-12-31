@@ -28,7 +28,9 @@ test "DLQ replay recovers persisted batches from directory and fails on missing 
         batcher.pending_rows = 1
         let ok = batcher.flush(mut stats)?
         assert !ok
-        assert std.sys.Fs.list("/dlq_replay")?.len() == 1
+        let saved = std.sys.Fs.list("/dlq_replay")?
+        assert saved.len() == 1
+        assert saved[0].name.ends_with("-1.json.none.dlq")
 
         // Missing directory must fail with IoError
         let missing = try {
@@ -36,6 +38,7 @@ test "DLQ replay recovers persisted batches from directory and fails on missing 
                 "/dlq_does_not_exist",
                 chvein.model.WireFormat.JsonEachRow,
                 chvein.model.Compression.None,
+                chvein.model.SchemaMode.ClickStack,
                 chvein.model.default_retry_config(),
                 mut stats,
             )?
@@ -47,11 +50,13 @@ test "DLQ replay recovers persisted batches from directory and fails on missing 
             "/dlq_replay",
             chvein.model.WireFormat.JsonEachRow,
             chvein.model.Compression.None,
+            chvein.model.SchemaMode.ClickStack,
             chvein.model.RetryConfig { max_retries: 1, base_backoff_ms: 10, max_backoff_ms: 50, dlq_path: "" },
             mut stats,
         )?
         assert still_down.replayed == 0
         assert still_down.failed == 1
+        assert still_down.problems[0].contains("HTTP 503")
         assert std.sys.Fs.list("/dlq_replay")?.len() == 1
 
         // Healthy sink -> succeeds & deletes file
@@ -60,6 +65,7 @@ test "DLQ replay recovers persisted batches from directory and fails on missing 
                 "/dlq_replay",
                 chvein.model.WireFormat.JsonEachRow,
                 chvein.model.Compression.None,
+                chvein.model.SchemaMode.ClickStack,
                 chvein.model.default_retry_config(),
                 mut stats,
             )?
@@ -68,5 +74,40 @@ test "DLQ replay recovers persisted batches from directory and fails on missing 
             assert recovered.bytes_replayed > 0
             assert std.sys.Fs.list("/dlq_replay")?.len() == 0
         }
+    }
+}
+
+test "DLQ names carry format and compression; older names fall back" {
+    for fmt in [chvein.model.WireFormat.JsonEachRow, chvein.model.WireFormat.RowBinary] {
+        for comp in [chvein.model.Compression.None, chvein.model.Compression.Gzip, chvein.model.Compression.Lz4] {
+            let ext = dlq_extension(fmt, comp)
+            let (f, c) = parse_dlq_name("batch-1767150000000000000-7.$ext") ?? (chvein.model.WireFormat.JsonEachRow, chvein.model.Compression.None)
+            assert f == fmt
+            assert c == comp
+        }
+    }
+    assert parse_dlq_name("batch-1767150000000000000-7.dlq").is_none()
+    assert parse_dlq_name("batch-1-7.csv.lz4.dlq").is_none()
+}
+
+test "DLQ replay uses each file's own encoding and keeps only refused rows, with the reason" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, PoisonSink("bad") } {
+        std.sys.Fs.make_dir_all("/dlq")?
+        let rows = "{\"Timestamp\":\"1.0\",\"m\":\"ok1\"}\n{\"Timestamp\":\"2.0\",\"m\":\"bad\"}\n{\"Timestamp\":\"3.0\",\"m\":\"ok2\"}\n"
+        std.sys.Fs.write("/dlq/batch-1-1.json.none.dlq", std.bytes.of_str(rows))?
+        let stats = chvein.model.empty_stats()
+        // The flags say RowBinary/LZ4; the name must win.
+        let res = replay_dlq_dir(
+            "/dlq", chvein.model.WireFormat.RowBinary, chvein.model.Compression.Lz4,
+            chvein.model.SchemaMode.ClickStack, chvein.model.default_retry_config(), mut stats,
+        )?
+        assert FakeSinkCtrl.accepted_rows() == 2
+        assert res.failed == 1
+        assert res.problems.len() == 1
+        assert res.problems[0].contains("poison")
+        let left = std.sys.Fs.list("/dlq")?
+        assert left.len() == 1
+        let text = std.sys.Fs.read_text(std.path.join("/dlq", left[0].name))?
+        assert text == "{\"Timestamp\":\"2.0\",\"m\":\"bad\"}\n"
     }
 }

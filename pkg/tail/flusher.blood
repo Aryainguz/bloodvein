@@ -1,0 +1,273 @@
+namespace chvein.tail
+
+// Moves batches from the queue into ClickHouse. A batch leaves the queue in one of three ways:
+// delivered, saved to the DLQ, or counted and logged as lost.
+
+// Failed attempts before an error we do not know is suspected to be about the rows themselves.
+const UNKNOWN_RETRIES: u64 = 8
+const FAILURE_LOG_NS: u64 = 10000000000
+const UNDELIVERED_LOG_NS: u64 = 1000000000
+// Retry pace while shutting down, when only seconds are left.
+const DRAIN_BACKOFF_MS: u64 = 250
+
+// Last batch whose cursors were saved. Flushers finish out of order; holding this lock while
+// writing keeps the file from going backwards.
+@derive(Copy)
+priv struct CheckpointWriter {
+    pub saved_seq: u64,
+    pub error_log: LogGate,
+}
+
+pub fn CheckpointWriter.new() -> CheckpointWriter {
+    CheckpointWriter { saved_seq: 0, error_log: LogGate { next_ns: 0, muted: 0 } }
+}
+
+// What a flusher needs besides the shared state, which it must not lock to read settings.
+pub struct FlushRules {
+    pub batch: chvein.model.BatchConfig,
+    pub retry: chvein.model.RetryConfig,
+    pub checkpoint_path: str,
+    pub endpoint: str,
+}
+
+priv fn flush_rules(cfg: chvein.model.ServeConfig) -> FlushRules {
+    FlushRules {
+        batch: cfg.batch,
+        retry: cfg.retry.clone(),
+        checkpoint_path: cfg.checkpoint_path.clone(),
+        endpoint: cfg.ch.endpoint.clone(),
+    }
+}
+
+// Decide what to do about one failed insert. Outages and setup mistakes are retried for as long
+// as the service runs, because the rows were already acknowledged; the queue fills up and new
+// requests get 429 meanwhile. `spill_at` is when a shutdown must stop trying, 0 while running.
+priv fn next_step(
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    rules: FlushRules,
+    spill_at: std.sync.Atomic<u64>,
+    started_ns: u64,
+    failure: chvein.sink.SendFailure,
+) -> chvein.sink.NextStep needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let spill = spill_at.load(std.sync.Ordering.Acquire)
+    if spill != 0 && now >= spill {
+        return chvein.sink.NextStep.GiveUp
+    }
+    if failure.error is chvein.model.SinkError.Permanent { .. } {
+        return chvein.sink.NextStep.Isolate
+    }
+    let (others_land, due) = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| -> (bool, Option<u64>) {
+        st.failures += 1
+        st.stats.batches_retried += 1
+        st.metrics.retries += 1
+        (failure.landed || st.last_success_ns > started_ns, st.failure_log.pass(now, FAILURE_LOG_NS))
+    })
+    if failure.error is chvein.model.SinkError.Unknown { .. } && failure.attempt >= UNKNOWN_RETRIES
+        && (failure.rows > 1 || others_land) {
+        // A single row is only blamed once ClickHouse takes other rows.
+        return chvein.sink.NextStep.Isolate
+    }
+    if due is .Some(muted) {
+        let why = chvein.sink.describe_sink_error(failure.error)
+        log_event("error", "insert_failed_retrying", "endpoint=${rules.endpoint} rows=${failure.rows} attempt=${failure.attempt + 1} muted=$muted error=$why")
+    }
+    let delay = chvein.sink.jittered_backoff_ms(failure.attempt, rules.retry)
+    wait_unless_draining(spill_at, spill, if spill == 0 { delay } else { std.num.min(delay, DRAIN_BACKOFF_MS) })
+    chvein.sink.NextStep.Retry
+}
+
+// Sleep in slices, returning early once a shutdown begins or runs out of time.
+priv fn wait_unless_draining(spill_at: std.sync.Atomic<u64>, seen: u64, delay_ms: u64) needs { std.sys.Clock } {
+    let left = delay_ms
+    while left > 0 {
+        let slice = std.num.min(left, 50)
+        std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        left -= slice
+        let spill = spill_at.load(std.sync.Ordering.Acquire)
+        if spill != seen || (spill != 0 && std.sys.Clock.now() >= spill) {
+            return
+        }
+    }
+}
+
+// Wait until the copies one insert needs fit in half the queue, so that four large batches are not
+// all held three times over. Returns false once a shutdown is out of time.
+priv fn begin_send(
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    spill_at: std.sync.Atomic<u64>,
+    copies: u64,
+) -> bool needs { std.sys.Clock } {
+    while true {
+        let spill = spill_at.load(std.sync.Ordering.Acquire)
+        if spill != 0 && std.sys.Clock.now() >= spill {
+            return false
+        }
+        let fits = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| -> bool {
+            if st.send_copy_bytes > 0 && st.send_copy_bytes + copies > st.cfg.max_queue_bytes / 2 {
+                return false
+            }
+            st.send_copy_bytes += copies
+            st.in_flight_bytes += copies
+            true
+        })
+        if fits {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+// See one batch through. Returns whether all of it is in ClickHouse.
+priv fn send_serve_batch(
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    checkpoint: std.sync.Shared<std.sync.Mutex<CheckpointWriter>>,
+    rules: FlushRules,
+    spill_at: std.sync.Atomic<u64>,
+    move batch: ServeBatch,
+) -> bool needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.sys.Clock.now()
+    let ServeBatch { raw, row_count, seq, cursors } = move batch
+    let payload = chvein.sink.compress_payload(raw.view_of(), rules.batch.compression, rules.batch.gzip_level)
+    let raw_len = raw.len()
+    drop_bytes(move raw)
+    let compressed = payload.len()
+    std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+        st.in_flight_bytes = st.in_flight_bytes - raw_len + compressed
+        st.stats.bytes_compressed += compressed
+    })
+    let encoded = chvein.model.EncodedBatch {
+        row_count: row_count,
+        payload: move payload,
+        format: rules.batch.format,
+        compression: rules.batch.compression,
+        schema: rules.batch.schema,
+    }
+    // An open request holds two more copies: the one handed to the HTTP client and its own.
+    let copies = compressed * 2
+    let sending = begin_send(shared, spill_at, copies)
+    let result = if sending {
+        chvein.sink.deliver_batch(encoded, |failure: chvein.sink.SendFailure| -> chvein.sink.NextStep {
+            next_step(shared, rules, spill_at, t0, failure)
+        })
+    } else {
+        chvein.sink.unsent(row_count, "shutting down")
+    }
+    let missing = result.refused_rows + result.unsent_rows
+    let saved: Option<str> = .None
+    let dlq_problem = "no DLQ configured"
+    if !result.complete {
+        let written = match result.leftover {
+            .Some(rest) => try { chvein.sink.persist_dlq(rules.retry.dlq_path, seq, rest)? },
+            .None => try { chvein.sink.persist_dlq(rules.retry.dlq_path, seq, encoded)? },
+        }
+        match written {
+            .Ok(path) => { saved = path },
+            .Err(e) => { dlq_problem = "cannot write to DLQ: $e" },
+        }
+    }
+    let lost = if saved.is_some() { 0 } else { missing }
+    let now = std.sys.Clock.now()
+
+    let (commit, recovered_after, report) = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| -> (Option<(u64, Vec<TailCursor>)>, u64, Option<u64>) {
+        if sending {
+            st.send_copy_bytes -= copies
+            st.in_flight_bytes -= copies
+        }
+        release_batch(mut st, row_count, compressed)
+        st.metrics.observe_flush_us((now - t0) / 1000)
+        st.metrics.rows_delivered += result.delivered_rows
+        let failures: u64 = 0
+        if result.delivered_rows > 0 {
+            failures = st.failures
+            st.failures = 0
+            st.failure_log = LogGate { next_ns: 0, muted: 0 }
+            st.last_success_ns = std.num.max(now, 1)
+            st.metrics.last_success_ms = (std.sys.Clock.wall().ns / 1000000).to_u64()
+        }
+        if result.complete {
+            st.stats.batches_sent += 1
+            st.metrics.batches_flushed += 1
+        } else {
+            st.metrics.batches_failed += 1
+            st.metrics.rows_failed += missing
+            st.metrics.rows_lost += lost
+            if saved.is_some() {
+                st.stats.batches_dlq += 1
+                st.metrics.dlq_batches += 1
+            } else {
+                st.stats.batches_dropped += 1
+            }
+        }
+        // Rows ClickHouse refuses would be refused again, so without a DLQ the checkpoint moves
+        // past them. Rows that could still land, or a DLQ that failed, stop it: tailed files are
+        // then read again from there after a restart.
+        if lost > 0 && (result.unsent_rows > 0 || rules.retry.dlq_path.len() > 0) {
+            st.checkpoint_halted = true
+        }
+        let report = if result.complete {
+            Option<u64>.None
+        } else if lost > 0 {
+            st.lost_log.pass(now, UNDELIVERED_LOG_NS)
+        } else {
+            st.dlq_log.pass(now, UNDELIVERED_LOG_NS)
+        }
+        let advanced = record_completed_batch(mut st, seq, cursors)
+        (if advanced is .Some(cs) { .Some((st.next_commit_seq - 1, cs)) } else { .None }, failures, report)
+    })
+
+    if recovered_after > 0 {
+        log_event("info", "clickhouse_recovered", "failed_attempts=$recovered_after")
+    }
+    if report is .Some(muted) {
+        let what = "batch_seq=$seq rows=$row_count delivered=${result.delivered_rows} refused=${result.refused_rows} unsent=${result.unsent_rows} muted=$muted error=${result.error}"
+        if saved is .Some(path) {
+            log_event("warn", "batch_spilled_to_dlq", "file=$path $what")
+        } else {
+            log_event("error", "rows_lost", "lost=$lost reason=($dlq_problem) $what")
+        }
+    }
+    if commit is .Some((commit_seq, cs)) && rules.checkpoint_path.len() > 0 && cs.len() > 0 {
+        save_checkpoint(checkpoint, rules.checkpoint_path, commit_seq, cs)
+    }
+    result.complete
+}
+
+priv fn drop_bytes(move _bytes: Vec<u8>) {}
+
+priv fn save_checkpoint(
+    checkpoint: std.sync.Shared<std.sync.Mutex<CheckpointWriter>>,
+    path: str,
+    seq: u64,
+    cursors: Vec<TailCursor>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    std.sync.Shared.with_mutex(checkpoint, |mut w: CheckpointWriter| {
+        if seq <= w.saved_seq {
+            return
+        }
+        match try { save_cursors(path, cursors)? } {
+            .Ok(_) => { w.saved_seq = seq },
+            .Err(e) => {
+                if w.error_log.pass(std.sys.Clock.now(), FAILURE_LOG_NS) is .Some(muted) {
+                    log_event("error", "checkpoint_write_failed", "path=$path muted=$muted error=$e")
+                }
+            },
+        }
+    })
+}
+
+priv fn flusher_loop(
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    checkpoint: std.sync.Shared<std.sync.Mutex<CheckpointWriter>>,
+    rules: FlushRules,
+    spill_at: std.sync.Atomic<u64>,
+    batch_ch: std.sync.Channel<ServeBatch>,
+) needs { chvein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    while true {
+        let batch = std.sync.Channel.recv(batch_ch) catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        let _ = send_serve_batch(shared, checkpoint, rules, spill_at, move batch)
+    }
+}

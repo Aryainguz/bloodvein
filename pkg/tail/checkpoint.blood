@@ -52,6 +52,11 @@ pub fn load_offset(ckpt_path: str, target_path: str) -> u64 needs { std.sys.Fs }
 }
 
 pub fn save_position(ckpt_path: str, target_path: str, offset: u64, inode: u64, dev: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_cursors(ckpt_path, [TailCursor { path: target_path.clone(), offset: offset, inode: inode, dev: dev }])?
+}
+
+// Record every cursor in one write, keeping entries of files that are not being tailed now.
+priv fn save_cursors(ckpt_path: str, cursors: Vec<TailCursor>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if ckpt_path.len() == 0 {
         return
     }
@@ -65,25 +70,37 @@ pub fn save_position(ckpt_path: str, target_path: str, offset: u64, inode: u64, 
             std.json.Bad { .. } => CheckpointFile { entries: [] },
         }
         for e in parsed.entries {
-            if e.path != target_path {
+            if !cursors.any({ c => c.path == e.path }) {
                 entries.push(e.clone())
             }
         }
     }
-    entries.push(CheckpointEntry {
-        path: target_path.clone(),
-        offset: offset,
-        inode: if inode > 0 { .Some(inode) } else { .None },
-        dev: if dev > 0 { .Some(dev) } else { .None },
-    })
+    for c in cursors {
+        entries.push(CheckpointEntry {
+            path: c.path.clone(),
+            offset: c.offset,
+            inode: if c.inode > 0 { .Some(c.inode) } else { .None },
+            dev: if c.dev > 0 { .Some(c.dev) } else { .None },
+        })
+    }
     let dir = std.path.parent(ckpt_path) catch { std.NotFound { .. } => "." }
     if dir.len() > 0 && dir != "." {
         std.sys.Fs.make_dir_all(dir)?
     }
     let encoded = std.json.encode<CheckpointFile>(CheckpointFile { entries: entries })
-    let tmp_path = "$ckpt_path.tmp"
-    std.sys.Fs.write(tmp_path, std.bytes.of_str(encoded))?
-    std.sys.Fs.rename(tmp_path, ckpt_path)?
+    // Synced and renamed into place: a crash leaves the old positions or the new ones.
+    std.sys.Fs.write_durable(ckpt_path, std.bytes.of_str(encoded).view_of(), std.os.SyncMode.Ordered)?
+}
+
+// Why an existing checkpoint file cannot be used, if so: tailing then starts over.
+priv fn checkpoint_damage(ckpt_path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(ckpt_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Some("unreadable"),
+    }
+    let _ = std.json.decode<CheckpointFile>(text) catch {
+        std.json.Bad { .. } => return .Some("not a checkpoint file"),
+    }
+    .None
 }
 
 pub fn save_offset(ckpt_path: str, target_path: str, offset: u64) needs { std.sys.Fs } fails { std.sys.IoError } {

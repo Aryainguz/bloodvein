@@ -493,6 +493,7 @@ priv fn deliver_queued(
         payload: compressed,
         format: bcfg.format,
         compression: bcfg.compression,
+        schema: bcfg.schema,
     }
     let outcome = chvein.sink.send_batch_with_retry(batch, rcfg, item.seq, mut r.stats)?
     r.latencies.push((std.sys.Clock.now() - t0) / 1000)

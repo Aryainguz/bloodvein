@@ -154,6 +154,7 @@ def test_formats():
         '2025-12-31T08:40:00.5+01:00 stderr F {"level":"error","message":"cri json","k":{"a":[1, 2]}}\n',
         "2025-12-31T08:40:00.5Z stdout P cri \n", "2025-12-31T08:40:00.5Z stderr F between\n", "2025-12-31T08:40:00.5Z stdout F joined\n",
     ])
+    samples += '{"time":"2025-12-31T08:40:00Z","level":"INFO","msg":"from slog","order":"A1"}\n'
     f = write("formats.log", samples)
     for mode in ("1", "3"):
         for fmt in (["--format", "json", "--compression", "gzip"], ["--format", "rowbinary", "--compression", "lz4"]):
@@ -161,7 +162,7 @@ def test_formats():
             p = ship(f, "--workers", mode, *fmt)
             assert p.returncode == 0 and report(p)["malformed"] == 0, p
             by_body = {r["Body"]: r for r in rows()}
-            assert len(by_body) == 13, sorted(b[:60] for b in by_body)
+            assert len(by_body) == 14, sorted(b[:60] for b in by_body)
 
             r = by_body["real structlog"]
             assert r["SeverityText"] == "WARN" and r["LogAttributes"] == {"user_id": "42", "tags": '["a","b"]'}, r
@@ -169,6 +170,7 @@ def test_formats():
             r = by_body["from pino"]
             assert r["SeverityText"] == "ERROR" and r["Timestamp"] == "2025-12-31 08:40:00.123000000", r
             assert r["LogAttributes"] == {"pid": "7", "hostname": "web-1", "err": '{"type":"Error","message":"x"}'}, r
+            assert by_body["from slog"]["LogAttributes"] == {"order": "A1"}
             r = by_body["from zap"]
             assert (r["ServiceName"], r["TraceId"], r["SpanId"]) == ("pay", "t1", "s1"), r
             assert r["Timestamp"] == "2025-12-31 08:40:00.123456000", r
@@ -266,6 +268,19 @@ def test_rotation():
         wait_for("everything after a restart", lambda: count("uniqExact(Body)") == 40050 + 20000 + 200)
         s.stop()
 
+    # Renamed right after a burst of many short lines.
+    reset()
+    log = write("rot/burst.log", "")
+    with Serve("--tail", log) as s:
+        time.sleep(0.3)
+        with open(log, "a") as f:
+            f.write(msgs(0, 150000, "x" * 40))
+        os.rename(log, log + ".1")
+        write("rot/burst.log", msgs(200000, 200010))
+        wait_for("the whole burst", lambda: count() == 150010)
+        assert count("uniqExact(Body)") == 150010
+        s.stop()
+
     # copytruncate
     reset()
     log = write("rot/copy.log", msgs(0, 50))
@@ -351,21 +366,25 @@ def test_long_lines_and_parity():
 
 class FakeClickHouse(http.server.BaseHTTPRequestHandler):
     on_insert = staticmethod(lambda n: 200)
+    error = b""
     inserts = 0
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         type(self).inserts += 1
-        self.send_response(self.on_insert(self.inserts))
-        self.send_header("Content-Length", "0")
+        status = self.on_insert(self.inserts)
+        body = b"" if status == 200 else self.error
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *args):
         pass
 
 
-def fake_clickhouse(on_insert):
-    handler = type("Handler", (FakeClickHouse,), {"on_insert": staticmethod(on_insert), "inserts": 0})
+def fake_clickhouse(on_insert, error=b""):
+    handler = type("Handler", (FakeClickHouse,), {"on_insert": staticmethod(on_insert), "inserts": 0, "error": error})
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, ["--endpoint", f"http://127.0.0.1:{server.server_port}"]
@@ -373,16 +392,24 @@ def fake_clickhouse(on_insert):
 
 def test_failures_match():
     blocked = write("not-a-dir", "x")
+    quick = write("quick.toml", "[retry]\nmax_retries = 1\n")
     good = write("good.ndjson", msgs(0, 5000))
     big = msgs(0, 80000, "x" * 450)
     for workers in ("1", "3"):
         ckpt = path(f"fail-{workers}.ckpt")
-        args = ["--workers", workers, "--checkpoint", ckpt, "--batch-rows", "2000"]
+        args = ["--workers", workers, "--checkpoint", ckpt, "--batch-rows", "2000", "--config", quick]
         # A rejected batch that cannot be saved to the DLQ is a failure, not a success.
         server, dest = fake_clickhouse(lambda n: 400)
         p = ship(good, *args, "--dlq", blocked, dest=dest)
         server.shutdown()
         assert p.returncode != 0 and not os.path.exists(ckpt), (workers, p)
+        # The same without a checkpoint, for a missing table: exit 1, not a silent loss.
+        server, dest = fake_clickhouse(lambda n: 404, b"Code: 60. DB::Exception: Table t does not exist. (UNKNOWN_TABLE)")
+        p = ship(good, "--workers", workers, "--dlq", blocked, dest=dest)
+        assert p.returncode == 1 and p.stderr, (workers, p)
+        p = ship(good, "--workers", workers, dest=dest)
+        server.shutdown()
+        assert p.returncode == 1 and report(p)["failed"] >= 1, (workers, p)
         # The file shrinks while it is read.
         victim = write("victim.ndjson", big)
 

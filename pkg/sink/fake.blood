@@ -84,3 +84,30 @@ pub layer FakeSink(fail_count: u64, fail_status: u16): Sink, FakeSinkCtrl {
         std.sync.Shared.with_mutex<FakeSinkState, u64>(store, |mut st: FakeSinkState| { st.accepted_bytes })
     }
 }
+
+// Refuses any uncompressed batch containing `needle` as bad data, like ClickHouse does for one bad
+// row, and counts what it accepts.
+pub layer PoisonSink(needle: str): Sink, FakeSinkCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<FakeSinkState>> = fake_store_new(0, 200)
+
+    fn write_batch(batch: chvein.model.EncodedBatch) fails { chvein.model.SinkError } {
+        let text = std.text.from_utf8_slice(batch.payload.view_of()) ?? ""
+        if text.contains(needle) {
+            fail chvein.model.SinkError.Permanent { status: 400, detail: "Code: 27. DB::Exception: poison" }
+        }
+        let _ = fake_record_attempt(store, batch.row_count, batch.payload.len())
+    }
+    fn name() -> str { "poison-sink" }
+    fn attempts() -> u64 {
+        std.sync.Shared.with_mutex<FakeSinkState, u64>(store, |mut st: FakeSinkState| { st.attempts })
+    }
+    fn accepted_batches() -> u64 {
+        std.sync.Shared.with_mutex<FakeSinkState, u64>(store, |mut st: FakeSinkState| { st.accepted_batches })
+    }
+    fn accepted_rows() -> u64 {
+        std.sync.Shared.with_mutex<FakeSinkState, u64>(store, |mut st: FakeSinkState| { st.accepted_rows })
+    }
+    fn accepted_bytes() -> u64 {
+        std.sync.Shared.with_mutex<FakeSinkState, u64>(store, |mut st: FakeSinkState| { st.accepted_bytes })
+    }
+}

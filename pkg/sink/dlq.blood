@@ -1,52 +1,111 @@
 namespace chvein.sink
 
-@derive(Copy, Eq)
 pub struct DlqReplayResult {
     pub replayed: u64,
     pub failed: u64,
     pub bytes_replayed: u64,
+    // One line per file that still needs attention, with ClickHouse's reason.
+    pub problems: Vec<str>,
 }
 
-// Replay all *.dlq batch files in a directory back into the configured Sink.
+priv fn dlq_extension(format: chvein.model.WireFormat, compression: chvein.model.Compression) -> str {
+    let fmt = match format {
+        chvein.model.WireFormat.JsonEachRow => "json",
+        chvein.model.WireFormat.RowBinary => "rowbinary",
+    }
+    let comp = match compression {
+        chvein.model.Compression.None => "none",
+        chvein.model.Compression.Gzip => "gzip",
+        chvein.model.Compression.Lz4 => "lz4",
+    }
+    "$fmt.$comp.dlq"
+}
+
+// Format and compression from `batch-<ts>-<seq>.<format>.<compression>.dlq`; `.None` for files
+// written before names carried them.
+pub fn parse_dlq_name(name: str) -> Option<(chvein.model.WireFormat, chvein.model.Compression)> {
+    let parts = name.split(".")
+    if parts.len() < 4 {
+        return .None
+    }
+    let known = try {
+        (chvein.model.parse_wire_format_strict(parts[parts.len() - 3])?, chvein.model.parse_compression_strict(parts[parts.len() - 2])?)
+    }
+    match known {
+        .Ok(encoding) => .Some(encoding),
+        .Err(_) => .None,
+    }
+}
+
+// Replay all *.dlq batch files in a directory back into the configured Sink, oldest first.
+// `format` and `compression` only apply to files whose name does not record them.
 // Fails with IoError if the directory does not exist.
-// Each file is removed only after the Sink accepts the batch.
+// A file is removed only once its rows have landed; rows ClickHouse refuses go to a new, smaller file.
 pub fn replay_dlq_dir(
     dir: str,
     format: chvein.model.WireFormat,
     compression: chvein.model.Compression,
+    schema: chvein.model.SchemaMode,
     retry: chvein.model.RetryConfig,
     mut stats: chvein.model.PipeStats,
 ) -> DlqReplayResult needs { Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    let res = DlqReplayResult { replayed: 0, failed: 0, bytes_replayed: 0 }
-    let entries = std.sys.Fs.list(dir)?
-    let no_dlq_retry = chvein.model.RetryConfig {
-        max_retries: retry.max_retries,
-        base_backoff_ms: retry.base_backoff_ms,
-        max_backoff_ms: retry.max_backoff_ms,
-        dlq_path: "",
-    }
-    let seq: u64 = 0
-    for entry in entries {
-        if !entry.name.ends_with(".dlq") {
-            continue
+    let res = DlqReplayResult { replayed: 0, failed: 0, bytes_replayed: 0, problems: [] }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".dlq") {
+            names.push(entry.name.clone())
         }
-        let full_path = std.path.join(dir, entry.name)
-        let payload = std.sys.Fs.read(full_path)?
-        let plen = payload.len()
+    }
+    names.sort()
+    let seq: u64 = 0
+    for name in names {
         seq += 1
+        let path = std.path.join(dir, name)
+        let (fmt, comp) = parse_dlq_name(name) ?? (format, compression)
         let batch = chvein.model.EncodedBatch {
             row_count: 0,
-            payload: payload,
-            format: format,
-            compression: compression,
+            payload: std.sys.Fs.read(path)?,
+            format: fmt,
+            compression: comp,
+            schema: schema,
         }
-        let ok = send_with_retry(batch, no_dlq_retry, seq, mut stats)?
-        if ok {
-            std.sys.Fs.remove(full_path)?
+        let retried: u64 = 0
+        let unavailable = false
+        let result = deliver_batch(batch, |failure: SendFailure| -> NextStep {
+            if failure.error is chvein.model.SinkError.Permanent { .. } {
+                return NextStep.Isolate
+            }
+            if !chvein.model.is_retryable(failure.error) || failure.attempt >= retry.max_retries {
+                unavailable = true
+                return NextStep.GiveUp
+            }
+            retried += 1
+            std.sys.Clock.sleep(std.time.millis(jittered_backoff_ms(failure.attempt, retry).to_i64()))
+            NextStep.Retry
+        })
+        stats.batches_retried += retried
+        if result.complete {
+            std.sys.Fs.remove(path)?
             res.replayed += 1
-            res.bytes_replayed += plen
+            res.bytes_replayed += batch.payload.len()
+            continue
+        }
+        res.failed += 1
+        if result.leftover is .Some(rest) {
+            // Part of the file landed: keep only the rest, so replaying again adds no duplicates.
+            let saved = persist_dlq(dir, seq, rest)?
+            std.sys.Fs.remove(path)?
+            res.problems.push("$name: ${result.delivered_rows} rows landed, ${rest.row_count} did not and are now in ${saved ?? dir}: ${result.error}")
         } else {
-            res.failed += 1
+            res.problems.push("$name: ${result.error}")
+        }
+        if unavailable {
+            let untried = names.len() - seq
+            if untried > 0 {
+                res.failed += untried
+                res.problems.push("stopped: $untried more file(s) not tried")
+            }
+            break
         }
     }
     res

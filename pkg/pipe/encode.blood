@@ -133,10 +133,27 @@ pub fn encode_otel_row_binary(row: vein.model.OtelLogRow, mut out: std.bytes.Byt
     push_rb_str(mut out, row.EventName)
 }
 
+priv fn push_datetime64_9_json(mut out: std.bytes.Bytes, ts_ns: i64) {
+    let clamped = if ts_ns < 0 { 0 } else { ts_ns }
+    let secs = clamped / 1000000000
+    let nanos = clamped % 1000000000
+    out.push_byte(34)
+    out.push_i64(secs)
+    out.push_byte(46)
+    // Zero-pad 9 nanosecond digits
+    let div: i64 = 100000000
+    while div >= 1 {
+        let d = (nanos / div) % 10
+        out.push_byte((48 + d).to_u8())
+        div = div / 10
+    }
+    out.push_byte(34)
+}
+
 // Official ClickStack / HyperDX JSONEachRow encoder (16 columns).
 pub fn encode_otel_json_each_row(row: vein.model.OtelLogRow, mut out: std.bytes.Bytes) {
     out.push_str("{\"Timestamp\":")
-    out.push_i64(row.Timestamp)
+    push_datetime64_9_json(mut out, row.Timestamp)
     out.push_str(",\"TraceId\":")
     push_json_escaped(mut out, row.TraceId)
     out.push_str(",\"SpanId\":")

@@ -76,3 +76,38 @@ pub fn process_line(
     stats.bytes_out += out.len() - before
     true
 }
+
+pub fn process_line_with_schema(
+    line: [u8],
+    filter: CompiledFilter,
+    policy: vein.model.RedactPolicy,
+    format: vein.model.WireFormat,
+    schema: vein.model.SchemaMode,
+    mut out: std.bytes.Bytes,
+    mut stats: vein.model.PipeStats,
+) -> bool {
+    if line.len() == 0 {
+        return false
+    }
+    stats.lines_read += 1
+    stats.bytes_in += line.len()
+
+    let log = parse_ndjson_line(line, policy) catch {
+        std.json.Bad { .. } => {
+            stats.lines_malformed += 1
+            return false
+        }
+    }
+    stats.lines_parsed += 1
+
+    if !filter.matches(log) {
+        stats.lines_dropped += 1
+        return false
+    }
+
+    let before = out.len()
+    encode_log_with_schema(log, format, schema, mut out)
+    stats.lines_matched += 1
+    stats.bytes_out += out.len() - before
+    true
+}

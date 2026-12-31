@@ -128,7 +128,7 @@ pub fn ingest_otlp_json(
                             continue
                         }
                         let before = batcher.buf.len()
-                        vein.pipe.encode_log(log, batcher.cfg.format, mut batcher.buf)
+                        vein.pipe.encode_log_with_schema(log, batcher.cfg.format, batcher.cfg.schema, mut batcher.buf)
                         batcher.pending_rows += 1
                         stats.lines_matched += 1
                         stats.bytes_out += batcher.buf.len() - before

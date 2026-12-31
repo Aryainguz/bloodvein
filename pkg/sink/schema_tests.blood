@@ -40,7 +40,7 @@ test "encode_otel_row_binary and encode_otel_json_each_row encode ClickStack row
     let js = std.bytes.Bytes.new()
     vein.pipe.encode_otel_json_each_row(row, mut js)
     let text = js.to_str()?
-    assert text.contains("\"Timestamp\":1700000000000000000")
+    assert text.contains("\"Timestamp\":\"1700000000.000000000\"")
     assert text.contains("\"ServiceName\":\"checkout\"")
     assert text.contains("\"http.response.status_code\":\"502\"")
     assert text.contains("\"ResourceAttributes\":{\"service.name\":\"checkout\"}")

@@ -100,11 +100,12 @@ pub fn ship_file_watched(
             consumed = pos
             stream_offset += pos - line_start
             if line_end > line_start {
-                let emitted = vein.pipe.process_line(
+                let emitted = vein.pipe.process_line_with_schema(
                     v[line_start..line_end],
                     filter,
                     policy,
                     batcher.cfg.format,
+                    batcher.cfg.schema,
                     mut batcher.buf,
                     mut stats,
                 )
@@ -202,11 +203,12 @@ pub fn ship_stdin(
             pos += 1
             consumed = pos
             if end > start {
-                let emitted = vein.pipe.process_line(
+                let emitted = vein.pipe.process_line_with_schema(
                     v[start..end],
                     filter,
                     policy,
                     batcher.cfg.format,
+                    batcher.cfg.schema,
                     mut batcher.buf,
                     mut stats,
                 )
@@ -229,11 +231,12 @@ pub fn ship_stdin(
     }
 
     if carry.len() > 0 && !stopped {
-        let emitted = vein.pipe.process_line(
+        let emitted = vein.pipe.process_line_with_schema(
             carry.view_of(),
             filter,
             policy,
             batcher.cfg.format,
+            batcher.cfg.schema,
             mut batcher.buf,
             mut stats,
         )

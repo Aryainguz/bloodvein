@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -17,7 +18,7 @@ env:
 
 jobs:
   build-release:
-    name: Build & Draft GitHub Release (x86_64-linux)
+    name: Build, Publish Prerelease & Push GHCR Image (x86_64-linux)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -45,20 +46,44 @@ jobs:
 
       - name: Build release artifacts & SHA256SUMS
         run: |
-          mkdir -p release-dist
-          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build chvein.main --release --lto=full -o release-dist/chvein-native-generic-x86_64-linux
-          strip -s release-dist/chvein-native-generic-x86_64-linux
-          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build chvein.main --release --opt=s --lto=full -o release-dist/chvein-small-x86_64-linux
-          strip -s release-dist/chvein-small-x86_64-linux
+          mkdir -p release-dist bin
+          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build chvein.main --release --lto=full -o release-dist/chvein-linux-x86_64
+          strip -s release-dist/chvein-linux-x86_64
+          cp release-dist/chvein-linux-x86_64 bin/chvein-generic
+          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build chvein.main --release --opt=s --lto=full -o release-dist/chvein-small-linux-x86_64
+          strip -s release-dist/chvein-small-linux-x86_64
           (
             cd release-dist
-            sha256sum chvein-native-generic-x86_64-linux chvein-small-x86_64-linux > SHA256SUMS
+            sha256sum chvein-linux-x86_64 chvein-small-linux-x86_64 > SHA256SUMS
           )
           ls -lh release-dist
           cat release-dist/SHA256SUMS
 
-      - name: Create draft GitHub Release
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push GHCR container image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker build -t "${IMAGE}:${GITHUB_REF_NAME}" .
+          docker push "${IMAGE}:${GITHUB_REF_NAME}"
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}"             release-dist/chvein-native-generic-x86_64-linux             release-dist/chvein-small-x86_64-linux             release-dist/SHA256SUMS             --draft             --title "chvein ${GITHUB_REF_NAME}"             --generate-notes
+          PRERELEASE_FLAG=""
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            release-dist/chvein-linux-x86_64 \
+            release-dist/chvein-small-linux-x86_64 \
+            release-dist/SHA256SUMS \
+            ${PRERELEASE_FLAG} \
+            --title "chvein ${GITHUB_REF_NAME}" \
+            --generate-notes

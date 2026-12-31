@@ -39,4 +39,5 @@ article th, article td { min-width: 84px; }
   .side-small { display: block; margin-bottom: 32px; padding: 12px 16px; border: 1px solid var(--line); border-radius: 6px; }
   .side-small summary { cursor: pointer; font-size: 15px; }
   .side-small nav { margin-top: 16px; }
+  article table { min-width: 620px; }
 }

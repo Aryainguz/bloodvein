@@ -11,9 +11,15 @@ git clone https://github.com/Aryainguz/chvein.git && cd chvein
 docker compose -f deploy/docker-compose.yml up
 ```
 
-Open <http://localhost:8080>. HyperDX asks you to create a local account, then shows the logs. The sample app logs e-mail addresses, bearer tokens and API keys on purpose: they arrive as `[REDACTED]`.
+Open <http://localhost:8080>. HyperDX shows the logs as they arrive. The sample app logs e-mail addresses, bearer tokens and API keys on purpose: they arrive as `[REDACTED]`.
 
-The UI image is large, so the first start mostly waits for the download. To remove everything again:
+The UI image is large, so the first start mostly waits for the download. If the chvein image of this version is not published, Compose compiles it from the checkout, which takes a few minutes more. To always run your own checkout:
+
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml up --build
+```
+
+To remove everything again:
 
 ```bash
 docker compose -f deploy/docker-compose.yml down -v

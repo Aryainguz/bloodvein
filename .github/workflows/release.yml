@@ -1,90 +1,106 @@
 name: Release
 
+# Three stages with separate permissions. The first builds and tests with a read-only token; the
+# others only package and publish the binaries it produced.
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  BLOOD_VERSION: "0.0.28"
-
 jobs:
-  build-release:
-    name: Build, Publish Prerelease & Push GHCR Image (x86_64-linux)
+  version:
+    name: Tag matches the source
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Cache Blood toolchain (${{ env.BLOOD_VERSION }})
-        id: cache-blood
-        uses: actions/cache@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ~/.blood
-          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+          persist-credentials: false
+      - run: |
+          grep -qF "\"${GITHUB_REF_NAME#v}\"" pkg/model/version.blood
+          grep -qF "chvein:${GITHUB_REF_NAME}" README.md
+          scripts/set-version.sh --check
+          python3 scripts/release_notes.py "$GITHUB_REF_NAME" >/dev/null
 
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
-        if: steps.cache-blood.outputs.cache-hit != 'true'
+  checks:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    name: Publish the container image
+    needs: checks
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+      - id: prepare
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
-
-      - name: Verify Blood & run full checks
-        run: |
-          echo "${HOME}/.blood/bin" >> "$GITHUB_PATH"
-          "${HOME}/.blood/bin/blood" --version
-          "${HOME}/.blood/bin/blood" check
-          "${HOME}/.blood/bin/blood" test
-          "${HOME}/.blood/bin/blood" lint
-
-      - name: Build release artifacts & SHA256SUMS
-        run: |
-          mkdir -p release-dist bin
-          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build chvein.main --release --lto=full -o release-dist/chvein-linux-x86_64
-          strip -s release-dist/chvein-linux-x86_64
-          cp release-dist/chvein-linux-x86_64 bin/chvein-generic
-          BLOOD_CPU=generic "${HOME}/.blood/bin/blood" build chvein.main --release --opt=s --lto=full -o release-dist/chvein-small-linux-x86_64
-          strip -s release-dist/chvein-small-linux-x86_64
-          (
-            cd release-dist
-            sha256sum chvein-linux-x86_64 chvein-small-linux-x86_64 > SHA256SUMS
-          )
-          ls -lh release-dist
-          cat release-dist/SHA256SUMS
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+          install -Dm 0755 artifacts/chvein-x86_64/chvein-generic dist/linux-amd64/chvein
+          install -Dm 0755 artifacts/chvein-aarch64/chvein-generic dist/linux-arm64/chvein
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: BINARY=prebuilt
+          push: true
+          tags: ${{ steps.prepare.outputs.image }}:${{ github.ref_name }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.prepare.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
 
-      - name: Build & push GHCR container image
-        run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker build -t "${IMAGE}:${GITHUB_REF_NAME}" .
-          docker push "${IMAGE}:${GITHUB_REF_NAME}"
-
-      - name: Publish GitHub Release
-        env:
+  publish:
+    name: Publish the GitHub release
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+      - run: |
+          mkdir release
+          for arch in x86_64 aarch64; do
+            install -m 0755 "artifacts/chvein-$arch/chvein-generic" "release/chvein-linux-$arch"
+            install -m 0755 "artifacts/chvein-$arch/chvein-small" "release/chvein-small-linux-$arch"
+          done
+          (cd release && sha256sum chvein-* > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/chvein-*
+      - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          PRERELEASE_FLAG=""
-          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
-            PRERELEASE_FLAG="--prerelease"
-          fi
-          python3 scripts/release_notes.py "$GITHUB_REF_NAME" > release-notes.md
-          gh release create "${GITHUB_REF_NAME}" \
-            release-dist/chvein-linux-x86_64 \
-            release-dist/chvein-small-linux-x86_64 \
-            release-dist/SHA256SUMS \
-            ${PRERELEASE_FLAG} \
-            --title "chvein ${GITHUB_REF_NAME}" \
-            --notes-file release-notes.md
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          python3 scripts/release_notes.py "$GITHUB_REF_NAME" > notes.md
+          gh release create "$GITHUB_REF_NAME" release/* --verify-tag "${flags[@]}" \
+            --title "chvein $GITHUB_REF_NAME" --notes-file notes.md

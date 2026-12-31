@@ -59,7 +59,7 @@ Docker's `json-file` lines and Kubernetes CRI lines are unwrapped first. What th
 
 ## Plain text
 
-A line that is not JSON counts as malformed, because in a JSON log it usually means something went wrong. With `--raw-text` such lines are kept instead: the line becomes the body of an `INFO` record. Text inside container logs is always kept.
+A line that is not JSON counts as malformed, because in a JSON log it usually means something went wrong. With `--raw-text` (`[batch] raw_text = true`) such lines are kept instead: the line becomes the body of an `INFO` record. Text inside container logs is always kept.
 
 ## Malformed lines
 

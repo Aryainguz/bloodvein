@@ -12,8 +12,8 @@ out: checkout failed for [REDACTED], Authorization: Bearer [REDACTED]
 ## Where it happens
 
 ```text
-receive -> parse -> MASK -> filter -> encode -> batch in memory -> ClickHouse
-                                                                \-> dead-letter directory
+receive -> parse -> MASK -> filter -> batch -> ClickHouse
+                                             or dead-letter directory
 ```
 
 - ClickHouse never sees the original text, and neither does the [dead-letter directory](delivery.md#dead-letter-directory): batches are encoded after masking, and malformed lines saved as `malformed-*.rejected` are masked as plain text.

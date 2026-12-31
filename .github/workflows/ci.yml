@@ -2,141 +2,159 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
-    branches: ["main"]
   workflow_dispatch:
+  workflow_call:   # release.yml runs all of this on the tagged commit first
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  BLOOD_VERSION: "0.0.28"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check-test-lint-build:
-    name: Blood check, test, lint & release build
-    runs-on: ubuntu-24.04
+  unit:
+    name: Check, lint, unit tests (${{ matrix.arch }})
+    strategy: &arches
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Cache Blood toolchain (${{ env.BLOOD_VERSION }})
-        id: cache-blood
-        uses: actions/cache@v4
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ~/.blood
-          key: blood-${{ env.BLOOD_VERSION }}-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
-        if: steps.cache-blood.outputs.cache-hit != 'true'
-        run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
-
-      - name: Add Blood to PATH & verify version
-        run: |
-          echo "${HOME}/.blood/bin" >> "$GITHUB_PATH"
-          "${HOME}/.blood/bin/blood" --version
-          clang --version | head -n 1
-
-      - name: Typecheck (blood check)
-        run: blood check
-
-      - name: Unit & fuzz tests (blood test)
-        run: blood test
-
-      - name: Lint (blood lint, fail on findings)
-        run: blood lint
-
-      - name: Build portable release binaries (BLOOD_CPU=generic)
-        run: |
-          mkdir -p bin
-          BLOOD_CPU=generic blood build chvein.main --release --lto=full -o bin/chvein-generic
-          strip -s bin/chvein-generic
-          BLOOD_CPU=generic blood build chvein.main --release --opt=s --lto=full -o bin/chvein-small
-          strip -s bin/chvein-small
-          ls -lh bin/chvein-generic bin/chvein-small
-
-      - name: Enforce binary size budget (+10% guard) & report
-        run: ./scripts/check-size-budget.sh ./bin
-
-      - name: Upload chvein-generic artifact for Smoke & E2E
-        uses: actions/upload-artifact@v4
+          persist-credentials: false
+      - &blood
+        uses: ./.github/actions/setup-blood
         with:
-          name: chvein-generic-linux-x86_64
-          path: bin/chvein-generic
+          cache: ${{ !startsWith(github.ref, 'refs/tags/') }}   # releases do not trust a cache
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy: *arches
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *blood
+      - run: scripts/build-release.sh
+      - name: Binary size budget
+        if: matrix.arch == 'x86_64'   # the baseline is x86_64
+        run: scripts/check-size-budget.sh bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chvein-${{ matrix.arch }}
+          path: bin/
           retention-days: 3
+          if-no-files-found: error
 
-  smoke-and-e2e:
-    name: Live ClickHouse Smoke & E2E
-    needs: check-test-lint-build
-    runs-on: ubuntu-24.04
+  live:
+    name: Live ClickHouse tests (${{ matrix.arch }})
+    needs: build
+    strategy: *arches
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     services:
       clickhouse:
         image: clickhouse/clickhouse-server:26.11
-        ports:
-          - 8123:8123
-          - 9000:9000
+        ports: ["8123:8123", "9000:9000"]
         env:
-          CLICKHOUSE_DB: default
-          CLICKHOUSE_USER: default
-          CLICKHOUSE_PASSWORD: ""
-          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+          CLICKHOUSE_SKIP_USER_SETUP: 1
         options: >-
-          --health-cmd "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"
-          --health-interval 3s
-          --health-timeout 3s
-          --health-retries 20
+          --health-cmd "clickhouse-client --query 'SELECT 1'"
+          --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Download chvein-generic binary
-        uses: actions/download-artifact@v8
+      - *checkout
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          name: chvein-generic-linux-x86_64
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chvein-${{ matrix.arch }}
           path: bin
+      - run: |
+          command -v /usr/bin/time >/dev/null || { sudo apt-get update; sudo apt-get install -y --no-install-recommends time; }
+          pip install --quiet -r test/live/requirements.txt
+          chmod +x bin/*
+      - run: scripts/live-tests.sh
 
-      - name: Wait for ClickHouse & run smoke tests
-        env:
-          CHVEIN_BIN: ./bin/chvein-generic
-          CHVEIN_TEST_CH_URL: http://127.0.0.1:8123
-        run: |
-          chmod +x bin/chvein-generic scripts/smoke.sh
-          for _ in $(seq 1 30); do
-            curl -fsS "${CHVEIN_TEST_CH_URL}/ping" && break
-            sleep 1
-          done
-          ./scripts/smoke.sh
-
-      - name: Run full live ClickHouse E2E suite (8/8)
-        env:
-          CHVEIN_BIN: ./bin/chvein-generic
-          CHVEIN_TEST_CH_URL: http://127.0.0.1:8123
-        run: python3 bench/e2e_live_clickhouse.py
-
-  site-check:
-    name: Website typecheck & build
+  image:
+    name: Container image and demo
+    needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chvein-x86_64
+          path: bin
+      - name: Build the image from the tested binary
+        run: |
+          install -Dm 0755 bin/chvein-generic dist/linux-amd64/chvein
+          docker build --build-arg BINARY=prebuilt -t ghcr.io/aryainguz/chvein:ci .
+          docker run --rm ghcr.io/aryainguz/chvein:ci --version
+      - name: The demo delivers logs, masked
+        env:
+          CHVEIN_VERSION: ci
+        run: scripts/demo-test.sh
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+  configs:
+    name: Workflows, manifests, scripts, generated files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - name: Install actionlint and kubeconform
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -fsSL -o a.tgz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fsSL -o k.tgz https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          sha256sum -c <<'EOF'
+          8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  a.tgz
+          9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  k.tgz
+          EOF
+          tar -xzf a.tgz actionlint && tar -xzf k.tgz kubeconform
+          echo "$PWD" >> "$GITHUB_PATH"
+      - run: actionlint
+      - run: shellcheck scripts/*.sh
+      - run: kubeconform -strict -summary deploy/k8s-daemonset.yaml
+      - name: Compose files
+        run: |
+          docker compose -f deploy/docker-compose.yml config -q
+          docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.build.yml config -q
+          docker compose -f bench/compose.yml --profile bench config -q
+          CLICKHOUSE_HOST=example.com CLICKHOUSE_PASSWORD=x docker compose -f deploy/clickhouse-cloud/compose.yml config -q
+      - name: systemd unit
+        run: |
+          sudo install -m 0755 /bin/true /usr/local/bin/chvein   # verify only wants the file to exist
+          systemd-analyze verify deploy/chvein.service
+      - name: Numbers in README, docs and site match the CSVs
+        run: python3 bench/render.py --check
+      - name: All links name the same release
+        run: scripts/set-version.sh --check
+
+  site:
+    name: Website
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-          cache: "npm"
+          cache: npm
           cache-dependency-path: site/package-lock.json
-
-      - name: Install site dependencies
+      - run: npm ci
         working-directory: site
-        run: npm ci
-
-      - name: Typecheck & build site
+      - run: npm run build
         working-directory: site
-        run: npm run build

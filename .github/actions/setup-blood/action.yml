@@ -1,0 +1,19 @@
+name: Set up Blood
+description: Install the pinned Blood toolchain, verified by checksum
+inputs:
+  cache:
+    description: Reuse a cached toolchain. Off for releases, which must not depend on a cache.
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.blood
+        key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-blood.sh') }}
+    - shell: bash
+      run: |
+        command -v clang ld.lld >/dev/null || { sudo apt-get update; sudo apt-get install -y --no-install-recommends clang lld; }
+        scripts/install-blood.sh
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

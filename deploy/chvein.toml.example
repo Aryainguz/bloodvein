@@ -29,6 +29,7 @@ format = "rowbinary"        # rowbinary, json
 compression = "lz4"         # lz4, gzip, none
 gzip_level = 6
 schema = "clickstack"       # clickstack (16 columns), compact (11 columns)
+raw_text = false            # true: keep lines that are not JSON as plain text
 
 [filter]
 min_status = 0

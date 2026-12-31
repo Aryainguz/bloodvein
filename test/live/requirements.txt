@@ -1,0 +1,3 @@
+# Used by test_otlp.py; the other live tests need only the standard library.
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2

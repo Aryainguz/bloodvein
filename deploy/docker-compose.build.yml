@@ -1,6 +1,5 @@
-# Override for deploy/docker-compose.yml: compile chvein from this checkout.
+# Override for docker-compose.yml: never pull chvein, always compile this checkout.
 services:
   chvein:
     image: chvein:local
-    build:
-      context: ..
+    pull_policy: build

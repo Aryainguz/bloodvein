@@ -60,8 +60,7 @@ Only `chvein serve` uses this section.
 | `compression` | `"lz4"` | `--compression NAME` | `CHVEIN_COMPRESSION` | `lz4`, `gzip` or `none` |
 | `gzip_level` | `6` | `--gzip-level N` | | 1 to 9 |
 | `schema` | `"clickstack"` | `--schema NAME` | `CHVEIN_SCHEMA` | [Table layout](formats.md#table-layouts): `clickstack` or `compact` |
-
-`--raw-text` keeps input lines that are not JSON as [plain text](formats.md#plain-text).
+| `raw_text` | `false` | `--raw-text` | | Keep input lines that are not JSON as [plain text](formats.md#plain-text) |
 
 ### `[filter]`
 

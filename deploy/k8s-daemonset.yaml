@@ -59,7 +59,7 @@ spec:
     spec:
       containers:
         - name: chvein
-          image: ghcr.io/aryainguz/chchvein:latest
+          image: ghcr.io/aryainguz/chvein:latest
           args: ["serve", "--config", "/etc/chvein/chvein.toml"]
           ports:
             - name: otlp-http

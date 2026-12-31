@@ -98,6 +98,7 @@ pub struct Batcher {
     pub pending_rows: u64,
     pub last_flush_ns: u64,
     pub batch_seq: u64,
+    pub flush_latencies_us: Vec<u64>,
 }
 
 pub fn Batcher.new(
@@ -112,6 +113,7 @@ pub fn Batcher.new(
         pending_rows: 0,
         last_flush_ns: std.sys.Clock.now(),
         batch_seq: 0,
+        flush_latencies_us: [],
     }
 }
 
@@ -160,5 +162,29 @@ pub fn Batcher.flush(
     b.pending_rows = 0
     b.last_flush_ns = std.sys.Clock.now()
 
-    send_with_retry(batch, b.retry, seq, mut stats)?
+    let t0 = std.sys.Clock.now()
+    let ok = send_with_retry(batch, b.retry, seq, mut stats)?
+    let t1 = std.sys.Clock.now()
+    let elapsed_us = if t1 >= t0 { (t1 - t0) / 1000 } else { 0 }
+    b.flush_latencies_us.push(elapsed_us)
+    ok
+}
+
+// Compute nearest-rank percentile (pct_x10: 500 = p50, 990 = p99, 999 = p99.9).
+pub fn percentile_us(samples: Vec<u64>, pct_x10: u64) -> u64 {
+    let n = samples.len()
+    if n == 0 {
+        return 0
+    }
+    let sorted = samples.clone()
+    sorted.sort()
+    let idx = ((n - 1) * pct_x10) / 1000
+    sorted[idx]
+}
+
+pub fn Batcher.latency_summary_us(b: Batcher) -> (u64, u64, u64) {
+    let p50 = percentile_us(b.flush_latencies_us, 500)
+    let p99 = percentile_us(b.flush_latencies_us, 990)
+    let p999 = percentile_us(b.flush_latencies_us, 999)
+    (p50, p99, p999)
 }

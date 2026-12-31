@@ -1,0 +1,60 @@
+namespace vein.sink
+
+test "percentile_us computes p50, p99, and p999 accurately" {
+    let samples: Vec<u64> = []
+    for i in 1..=100 {
+        samples.push(i * 10)
+    }
+    assert percentile_us(samples, 500) == 500
+    assert percentile_us(samples, 990) == 990
+    assert percentile_us(samples, 999) == 990
+    assert percentile_us([], 990) == 0
+}
+
+test "DLQ replay recovers persisted batches and cleans up only on success" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, FakeSink(10, 503) } {
+        let bcfg = vein.model.BatchConfig {
+            max_rows: 1, max_bytes: 65536, flush_interval_ms: 1000,
+            format: vein.model.WireFormat.JsonEachRow,
+            compression: vein.model.Compression.None, gzip_level: 6,
+        }
+        let rcfg = vein.model.RetryConfig {
+            max_retries: 1, base_backoff_ms: 10, max_backoff_ms: 50,
+            dlq_path: "/dlq_replay/out",
+        }
+        let batcher = Batcher.new(bcfg, move rcfg)
+        let stats = vein.model.empty_stats()
+        batcher.buf.push_str("{\"msg\":\"saved-in-dlq\"}\n")
+        batcher.pending_rows = 1
+        let ok = batcher.flush(mut stats)?
+        assert !ok
+        assert std.sys.Fs.exists("/dlq_replay/out.batch-1.dlq")?
+
+        // Replay while ClickHouse is still returning 503 -> file must remain intact
+        let still_down = replay_dlq_dir(
+            "/dlq_replay",
+            vein.model.WireFormat.JsonEachRow,
+            vein.model.Compression.None,
+            vein.model.RetryConfig { max_retries: 1, base_backoff_ms: 10, max_backoff_ms: 50, dlq_path: "" },
+            mut stats,
+        )?
+        assert still_down.replayed == 0
+        assert still_down.failed == 1
+        assert std.sys.Fs.exists("/dlq_replay/out.batch-1.dlq")?
+
+        // Now provide a healthy sink over the same MemFs and replay -> succeeds & deletes file
+        provide { FakeSink(0, 200) } {
+            let recovered = replay_dlq_dir(
+                "/dlq_replay",
+                vein.model.WireFormat.JsonEachRow,
+                vein.model.Compression.None,
+                vein.model.default_retry_config(),
+                mut stats,
+            )?
+            assert recovered.replayed == 1
+            assert recovered.failed == 0
+            assert recovered.bytes_replayed > 0
+            assert !std.sys.Fs.exists("/dlq_replay/out.batch-1.dlq")?
+        }
+    }
+}

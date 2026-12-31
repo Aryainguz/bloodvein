@@ -2,7 +2,7 @@
 
 All numbers below are **measured end-to-end against a live ClickHouse `27.1.1.2884` MergeTree server** (`127.0.0.1:18123` HTTP, `127.0.0.1:19000` native TCP) on the same host, with **3 repeated runs per configuration** (median + min/max spread) and **100% row-count verification** via `SELECT count() FROM default.otel_logs` after every run.
 
-![vein Live ClickHouse Benchmark](../docs/benchmarks.svg)
+![chvein Live ClickHouse Benchmark](../docs/benchmarks.svg)
 
 ---
 
@@ -16,7 +16,7 @@ All numbers below are **measured end-to-end against a live ClickHouse `27.1.1.28
 | ClickHouse | `27.1.1.2884` official static binary (`MergeTree` engine) |
 | Blood toolchain | `blood 0.0.28 (#de7e0ab5)` |
 | Competitors | **Vector `0.64.0`** (Rust, official release), **OpenTelemetry Collector Contrib `0.167.0`** (Go, official release), custom **Go `1.27.3`** baseline, custom **Rust `1.85.1`** native baseline |
-| Workload | Synthetic realistic NDJSON API logs (`bench/gen_logs.py`), ~218 B/line, filter predicate `status >= 400 OR latency_ms >= 500 OR severity >= ERROR` (~56.7% pass-through) + 5-field PII redaction (`user_email`, `card_number`, `ssn`, `password`, `api_key`) |
+| Workload | Synthetic realistic NDJSON API logs (`bench/gen_logs.mjs`), ~218 B/line, filter predicate `status >= 400 OR latency_ms >= 500 OR severity >= ERROR` (~56.7% pass-through) + 5-field PII redaction (`user_email`, `card_number`, `ssn`, `password`, `api_key`) |
 
 Raw CSV files committed in `bench/`:
 - `bench/results_live_matrix.csv` — 10k, 100k, 1M, 5M dataset matrix
@@ -173,13 +173,14 @@ Realistic OTLP protobuf log records (gzipped `application/x-protobuf` HTTP POST 
 ## Reproducing
 
 ```bash
-# 1. Start local ClickHouse on 127.0.0.1:18123 and create default.otel_logs (see schema/clickhouse.sql)
+# 1. Start local ClickHouse on 127.0.0.1:18123 and create default.otel_logs (compact schema: bin/chvein-native init --endpoint http://127.0.0.1:18123 --schema compact)
 # 2. Generate datasets
-python3 bench/gen_logs.py 1000000 bench/logs_1m.ndjson
+node bench/gen_logs.mjs bench/logs_1m.ndjson 1000000
 # 3. Run E2E verification suite (6/6 live ClickHouse tests)
 python3 bench/e2e_live_clickhouse.py
 # 4. Run live multi-size matrix, batch sweep, and Phase 3 worker-scaling + 100k/1M OTLP protobuf benchmarks
 python3 bench/run_live_matrix.py
 python3 bench/run_batch_sweep.py
+python3 bench/run_live_collectors.py
 python3 bench/run_phase3_bench.py
 ```

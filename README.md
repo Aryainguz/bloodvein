@@ -21,7 +21,7 @@
 
 † *OTel Collector Contrib ran `filelog` → `batch` → `clickhouse` (native TCP + LZ4) **without** filter or redaction processors, so it inserted all 1,000,000 rows while chvein and Vector filtered down to 567,405 and redacted PII. Its binary size is the full contrib distribution; a custom build with the OpenTelemetry Collector Builder would be much smaller. The Go and Rust baselines are small hand-written shippers using idiomatic stdlib/serde_json + flate2 defaults, not tuned SIMD builds.*
 
-> On the like-for-like path (same input, same filter + redaction, same JSON + Gzip6, same 50k batch), vein is **~1.56× faster than the Go and Rust baselines** and uses **~half the CPU**. Switching chvein to RowBinary + LZ4 makes it **~2× faster** with **23 MiB** peak RAM. Against Vector 0.64 (which does the same filter + redaction) chvein is **~2.3× faster** on that JSON + Gzip path (**~2.9×** with RowBinary + LZ4) with **~11× less RAM**.
+> On the like-for-like path (same input, same filter + redaction, same JSON + Gzip6, same 50k batch), chvein is **~1.56× faster than the Go and Rust baselines** and uses **~half the CPU**. Switching chvein to RowBinary + LZ4 makes it **~2× faster** with **23 MiB** peak RAM. Against Vector 0.64 (which does the same filter + redaction) chvein is **~2.3× faster** on that JSON + Gzip path (**~2.9×** with RowBinary + LZ4) with **~11× less RAM**.
 
 ### Live OTLP/HTTP Protobuf + Gzip (100k & 1M Logs → ClickStack `otel_logs`)
 
@@ -38,7 +38,7 @@ Driven by identical 8-thread HTTP/1.1 keep-alive senders (`1,000` logs/req, `50k
 
 *With `SO_REUSEPORT` sharded HTTP listeners, lock-free per-shard OTLP protobuf decode/encode, and 4-way pipelined ClickHouse flushers, `chvein serve` beats OTelCol Contrib on wall-time at both **100k (1.52× faster)** and **1M (1.35× faster, 1.43M rows/s)** — even with full PII redaction enabled (**1.42× / 1.31× faster**) — while using **3.9×–4.7× less CPU**, **7.6×–8.4× less RAM**, and a **150× smaller binary**. †OTelCol ran without PII redaction; its binary is the full contrib distribution. Full 3-run median tables (10k → 5M logs), batch sweeps, `--workers` scaling, and raw CSVs are in [`bench/RESULTS.md`](bench/RESULTS.md).*
 
-![vein Live ClickHouse Benchmark](docs/benchmarks.svg)
+![chvein Live ClickHouse Benchmark](docs/benchmarks.svg)
 
 ---
 
@@ -61,7 +61,7 @@ Driven by identical 8-thread HTTP/1.1 keep-alive senders (`1,000` logs/req, `50k
                     │                                              │
                     ▼                                              ▼
       ┌─────────────────────────────┐                 ┌──────────────────────────┐
-      │   VeinHttpHandler (pure)    │                 │  Background Tail Poller  │
+      │   Sharded HTTP handler      │                 │  Background Tail Poller  │
       │  /v1/logs /healthz /readyz  │                 │  + Atomic Checkpoints    │
       │  /metrics  429 backpressure │                 └────────────┬─────────────┘
       └─────────────┬───────────────┘                              │
@@ -110,7 +110,7 @@ docker compose -f deploy/docker-compose.yml up -d
 # Optional: include HyperDX UI on http://localhost:8080
 docker compose -f deploy/docker-compose.yml --profile hyperdx up -d
 
-# 3. Point any OpenTelemetry SDK at vein:
+# 3. Point any OpenTelemetry SDK at chvein:
 export OTEL_EXPORTER_OTLP_ENDPOINT="http://127.0.0.1:4318"
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
 
@@ -184,7 +184,28 @@ Exposed at `GET /metrics` (`text/plain; version=0.0.4; charset=utf-8`):
 
 ## Configuration Reference (CLI, TOML & Env)
 
-See [`deploy/chvein.toml.example`](deploy/chvein.toml.example) for the complete annotated TOML config. Environment variables (`CHVEIN_CLICKHOUSE_*`, `CHVEIN_LISTEN_HOST`, `CHVEIN_LISTEN_PORT`, `CHVEIN_SCHEMA`, `CHVEIN_DLQ_PATH`, `CHVEIN_CHECKPOINT_PATH`, `CHVEIN_WORKERS`, `CHVEIN_CONFIG`) override TOML values.
+See [`deploy/chvein.toml.example`](deploy/chvein.toml.example) for the complete annotated TOML config. Environment variables override values in that file:
+
+| Variable | Purpose |
+|---|---|
+| `CHVEIN_CONFIG` | Path to the TOML config file for `serve` and `check-config` |
+| `CHVEIN_LISTEN_HOST`, `CHVEIN_LISTEN_PORT` | OTLP/HTTP and metrics bind address (defaults: `0.0.0.0`, `4318`) |
+| `CHVEIN_CLICKHOUSE_ENDPOINT` | ClickHouse HTTP endpoint (default `http://127.0.0.1:8123`); plain `http://` only |
+| `CHVEIN_CLICKHOUSE_DATABASE`, `CHVEIN_CLICKHOUSE_TABLE` | Target database and table (defaults: `default`, `otel_logs`); letters, digits and `_` only |
+| `CHVEIN_CLICKHOUSE_USER`, `CHVEIN_CLICKHOUSE_PASSWORD` | ClickHouse credentials (default user: `default`); store the password in `/etc/chvein/secrets.env` (`chmod 600`) or a Kubernetes Secret |
+| `CHVEIN_SCHEMA` | `clickstack` (16-column HyperDX) or `compact` (11-column) |
+| `CHVEIN_DLQ_PATH` | Directory for batches that fail after all retries |
+| `CHVEIN_CHECKPOINT_PATH` | Checkpoint file for file-tailing offsets |
+| `CHVEIN_WORKERS`, `CHVEIN_FORMAT`, `CHVEIN_COMPRESSION` | Worker count, wire format (`rowbinary` or `json`) and compression when running without a TOML config file |
+
+Deprecated `VEIN_*` equivalents are accepted as a fallback for one release.
+
+For least-privilege access, run `chvein init` with an administrative account, then configure the gateway with a user that can only insert rows:
+
+```sql
+CREATE USER IF NOT EXISTS chvein_writer IDENTIFIED BY '<strong-password>';
+GRANT INSERT ON default.otel_logs TO chvein_writer;
+```
 
 | Subcommand | Purpose |
 |---|---|

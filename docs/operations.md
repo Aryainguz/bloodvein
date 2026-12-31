@@ -46,7 +46,7 @@ The image runs as user 65532 and keeps checkpoints and undelivered batches in `/
 | Endpoint | Answer |
 |---|---|
 | `GET /healthz` | `200` while the process runs. Use it as the liveness probe. |
-| `GET /readyz` | `200` while sending logs makes sense, also during a short ClickHouse outage, then with `"status":"degraded"`. `503` during shutdown, and when the queue is full and nothing gets through. |
+| `GET /readyz` | `200` while sending logs makes sense, also during a short ClickHouse outage, then with `"status":"degraded"`. `503` only during shutdown, and when the queue is full and nothing was delivered for 10 seconds. |
 
 ## Metrics
 

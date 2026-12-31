@@ -1,6 +1,6 @@
 # Delivery and reliability
 
-In short: chvein retries for as long as ClickHouse is down, refuses new logs rather than dropping accepted ones, and counts everything it could not deliver. Its queue is in memory, so a crash or `kill -9` loses what was in it.
+In short: chvein retries for as long as ClickHouse is down, refuses new logs rather than dropping accepted ones, and counts everything it could not deliver. Its queue is in memory, so a crash or `kill -9` loses what was in it. Some logs can arrive twice.
 
 ## What a response means
 
@@ -27,7 +27,9 @@ A batch goes to ClickHouse when it has 50,000 rows or 32 MiB, or after one secon
 
 Meanwhile the queue fills up. At 1,000,000 rows or 64 MiB of encoded logs, new requests get `429` and file tailing pauses. Raise `max_queue_bytes` to ride out longer outages.
 
-Rows that ClickHouse refuses go to the dead-letter directory. Without one they are gone, counted in `chvein_rows_lost_total` and logged as `rows_lost`.
+Rows that ClickHouse refuses go to the dead-letter directory. Without one they are gone: counted in `chvein_rows_lost_total` and logged as `rows_lost`.
+
+If an insert times out (`timeout_ms`, 10 seconds) although ClickHouse accepted it, chvein cannot know that and sends it again. **Those logs are then stored twice.** Delivery is at least once, not exactly once.
 
 `chvein ship` and `chvein otlp` are meant for scripts, so they give up after `max_retries` (12, about 30 seconds), write the batch to the dead-letter directory if there is one, and exit with code 1.
 
@@ -52,11 +54,13 @@ With `--checkpoint FILE`, `serve --tail` and `ship FILE` remember how far each f
 
 - The position only moves past lines that ClickHouse accepted or that are safely in the dead-letter directory.
 - If rows are lost, the checkpoint stops moving and `chvein_checkpoint_halted` becomes 1. A restart then reads those lines again.
-- After a crash, the last batches may be sent twice. Delivery from files is **at least once**, not exactly once.
+- After a crash, the last batches are read and sent again, so some lines may be stored twice.
 
 ## Shutdown
 
-On `SIGTERM` or Ctrl+C, `serve` stops accepting requests and sends what is queued. After `drain_timeout_ms` (10 seconds) it writes the rest to the dead-letter directory and exits. Give your service manager more time than that; the bundled systemd and Kubernetes files do.
+On `SIGTERM` or Ctrl+C, `serve` stops accepting requests and sends what is queued. That takes at most `drain_timeout_ms` (10 seconds). What is left then goes to the dead-letter directory. Without one, or if it cannot be written, chvein logs exactly how many rows were lost (`rows_lost_at_shutdown`) and exits with code 1.
+
+Give your service manager more time than `drain_timeout_ms` before it kills the process. The bundled systemd and Kubernetes files do.
 
 ## What can still be lost
 

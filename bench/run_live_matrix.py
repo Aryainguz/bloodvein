@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Multi-size live ClickHouse 27.1 benchmark matrix (10k, 100k, 1M, 5M logs)."""
-import os, subprocess, time, statistics, json, csv, urllib.request, re
+import os, subprocess, time, statistics, csv, urllib.request, re
 
 CH_URL = "http://127.0.0.1:18123"
 DATASETS = [

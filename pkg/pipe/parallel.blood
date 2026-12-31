@@ -1,4 +1,4 @@
-namespace vein.pipe
+namespace chvein.pipe
 
 @derive(Copy)
 pub struct ByteRange {
@@ -55,10 +55,10 @@ pub fn split_ranges_newline(data: [u8], workers: u64) -> Vec<ByteRange> {
 // Process a contiguous newline-aligned byte slice directly without copying input lines.
 pub fn process_slice(
     data: [u8],
-    filter_cfg: vein.model.FilterConfig,
-    policy: vein.model.RedactPolicy,
-    format: vein.model.WireFormat,
-    schema: vein.model.SchemaMode,
+    filter_cfg: chvein.model.FilterConfig,
+    policy: chvein.model.RedactPolicy,
+    format: chvein.model.WireFormat,
+    schema: chvein.model.SchemaMode,
 ) -> ChunkOutput {
     let compiled = compile_filter(filter_cfg) catch {
         regex.Refused { .. } => return ChunkOutput {
@@ -73,7 +73,7 @@ pub fn process_slice(
         }
     }
     let out = std.bytes.Bytes.with_capacity(data.len())
-    let stats = vein.model.empty_stats()
+    let stats = chvein.model.empty_stats()
     let pos: u64 = 0
     let n = data.len()
     while pos < n {
@@ -106,12 +106,12 @@ pub fn process_slice(
 pub fn process_buffer_parallel(
     data: [u8],
     workers: u64,
-    filter_cfg: vein.model.FilterConfig,
-    policy: vein.model.RedactPolicy,
-    format: vein.model.WireFormat,
-    schema: vein.model.SchemaMode,
+    filter_cfg: chvein.model.FilterConfig,
+    policy: chvein.model.RedactPolicy,
+    format: chvein.model.WireFormat,
+    schema: chvein.model.SchemaMode,
     mut out: std.bytes.Bytes,
-    mut stats: vein.model.PipeStats,
+    mut stats: chvein.model.PipeStats,
 ) -> u64 needs { std.tasks.Tasks } {
     let effective_workers = if workers == 0 { std.tasks.Tasks.width() } else { workers }
     let ranges = split_ranges_newline(data, effective_workers)

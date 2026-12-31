@@ -1,6 +1,6 @@
-namespace vein.tail
+namespace chvein.tail
 
-// Prometheus metrics registry for `vein serve`.
+// Prometheus metrics registry for `chvein serve`.
 pub struct MetricsRegistry {
     pub rows_in: u64,
     pub rows_out: u64,
@@ -61,53 +61,53 @@ pub fn MetricsRegistry.observe_flush_us(mut m: MetricsRegistry, us: u64) {
 
 pub fn MetricsRegistry.render_prometheus(m: MetricsRegistry) -> str {
     let out = ""
-    out.push("# HELP vein_rows_in_total Total log records received (OTLP + file tail).\n")
-    out.push("# TYPE vein_rows_in_total counter\n")
-    out.push("vein_rows_in_total ${m.rows_in}\n")
-    out.push("# HELP vein_rows_out_total Total log records encoded and queued for ClickHouse.\n")
-    out.push("# TYPE vein_rows_out_total counter\n")
-    out.push("vein_rows_out_total ${m.rows_out}\n")
-    out.push("# HELP vein_rows_dropped_total Total log records dropped by filter predicates.\n")
-    out.push("# TYPE vein_rows_dropped_total counter\n")
-    out.push("vein_rows_dropped_total ${m.rows_dropped}\n")
-    out.push("# HELP vein_rows_redacted_total Total log records processed through PII redaction.\n")
-    out.push("# TYPE vein_rows_redacted_total counter\n")
-    out.push("vein_rows_redacted_total ${m.rows_redacted}\n")
-    out.push("# HELP vein_rows_malformed_total Total malformed log lines skipped.\n")
-    out.push("# TYPE vein_rows_malformed_total counter\n")
-    out.push("vein_rows_malformed_total ${m.rows_malformed}\n")
-    out.push("# HELP vein_batches_flushed_total Total batches successfully committed to ClickHouse.\n")
-    out.push("# TYPE vein_batches_flushed_total counter\n")
-    out.push("vein_batches_flushed_total ${m.batches_flushed}\n")
-    out.push("# HELP vein_retries_total Total ClickHouse HTTP batch retries.\n")
-    out.push("# TYPE vein_retries_total counter\n")
-    out.push("vein_retries_total ${m.retries}\n")
-    out.push("# HELP vein_dlq_batches_total Total batches spilled to dead-letter queue.\n")
-    out.push("# TYPE vein_dlq_batches_total counter\n")
-    out.push("vein_dlq_batches_total ${m.dlq_batches}\n")
-    out.push("# HELP vein_queue_depth Current buffered rows waiting to flush to ClickHouse.\n")
-    out.push("# TYPE vein_queue_depth gauge\n")
-    out.push("vein_queue_depth ${m.queue_depth}\n")
-    out.push("# HELP vein_http_requests_total Total HTTP requests handled by vein serve.\n")
-    out.push("# TYPE vein_http_requests_total counter\n")
-    out.push("vein_http_requests_total{endpoint=\"/v1/logs\",status=\"200\"} ${m.http_otlp_ok}\n")
-    out.push("vein_http_requests_total{endpoint=\"/v1/logs\",status=\"400\"} ${m.http_otlp_bad}\n")
-    out.push("vein_http_requests_total{endpoint=\"/v1/logs\",status=\"413\"} ${m.http_otlp_too_large}\n")
-    out.push("vein_http_requests_total{endpoint=\"/v1/logs\",status=\"429\"} ${m.http_otlp_backpressure}\n")
-    out.push("vein_http_requests_total{endpoint=\"other\",status=\"all\"} ${m.http_other}\n")
-    out.push("# HELP vein_flush_latency_seconds ClickHouse batch flush latency in seconds.\n")
-    out.push("# TYPE vein_flush_latency_seconds histogram\n")
+    out.push("# HELP chvein_rows_in_total Total log records received (OTLP + file tail).\n")
+    out.push("# TYPE chvein_rows_in_total counter\n")
+    out.push("chvein_rows_in_total ${m.rows_in}\n")
+    out.push("# HELP chvein_rows_out_total Total log records encoded and queued for ClickHouse.\n")
+    out.push("# TYPE chvein_rows_out_total counter\n")
+    out.push("chvein_rows_out_total ${m.rows_out}\n")
+    out.push("# HELP chvein_rows_dropped_total Total log records dropped by filter predicates.\n")
+    out.push("# TYPE chvein_rows_dropped_total counter\n")
+    out.push("chvein_rows_dropped_total ${m.rows_dropped}\n")
+    out.push("# HELP chvein_rows_redacted_total Total log records processed through PII redaction.\n")
+    out.push("# TYPE chvein_rows_redacted_total counter\n")
+    out.push("chvein_rows_redacted_total ${m.rows_redacted}\n")
+    out.push("# HELP chvein_rows_malformed_total Total malformed log lines skipped.\n")
+    out.push("# TYPE chvein_rows_malformed_total counter\n")
+    out.push("chvein_rows_malformed_total ${m.rows_malformed}\n")
+    out.push("# HELP chvein_batches_flushed_total Total batches successfully committed to ClickHouse.\n")
+    out.push("# TYPE chvein_batches_flushed_total counter\n")
+    out.push("chvein_batches_flushed_total ${m.batches_flushed}\n")
+    out.push("# HELP chvein_retries_total Total ClickHouse HTTP batch retries.\n")
+    out.push("# TYPE chvein_retries_total counter\n")
+    out.push("chvein_retries_total ${m.retries}\n")
+    out.push("# HELP chvein_dlq_batches_total Total batches spilled to dead-letter queue.\n")
+    out.push("# TYPE chvein_dlq_batches_total counter\n")
+    out.push("chvein_dlq_batches_total ${m.dlq_batches}\n")
+    out.push("# HELP chvein_queue_depth Current buffered rows waiting to flush to ClickHouse.\n")
+    out.push("# TYPE chvein_queue_depth gauge\n")
+    out.push("chvein_queue_depth ${m.queue_depth}\n")
+    out.push("# HELP chvein_http_requests_total Total HTTP requests handled by chvein serve.\n")
+    out.push("# TYPE chvein_http_requests_total counter\n")
+    out.push("chvein_http_requests_total{endpoint=\"/v1/logs\",status=\"200\"} ${m.http_otlp_ok}\n")
+    out.push("chvein_http_requests_total{endpoint=\"/v1/logs\",status=\"400\"} ${m.http_otlp_bad}\n")
+    out.push("chvein_http_requests_total{endpoint=\"/v1/logs\",status=\"413\"} ${m.http_otlp_too_large}\n")
+    out.push("chvein_http_requests_total{endpoint=\"/v1/logs\",status=\"429\"} ${m.http_otlp_backpressure}\n")
+    out.push("chvein_http_requests_total{endpoint=\"other\",status=\"all\"} ${m.http_other}\n")
+    out.push("# HELP chvein_flush_latency_seconds ClickHouse batch flush latency in seconds.\n")
+    out.push("# TYPE chvein_flush_latency_seconds histogram\n")
     let labels: [str; 10] = ["0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1.0", "2.5", "+Inf"]
     let i: u64 = 0
     while i < 10 {
         let lbl = labels[i]
         let cnt = m.hist_b[i]
-        out.push("vein_flush_latency_seconds_bucket{le=\"$lbl\"} $cnt\n")
+        out.push("chvein_flush_latency_seconds_bucket{le=\"$lbl\"} $cnt\n")
         i += 1
     }
     let secs = m.hist_sum_us / 1000000
     let rem_us = m.hist_sum_us % 1000000
-    out.push("vein_flush_latency_seconds_sum $secs.")
+    out.push("chvein_flush_latency_seconds_sum $secs.")
     let div: u64 = 100000
     while div >= 1 {
         let d = (rem_us / div) % 10
@@ -115,6 +115,6 @@ pub fn MetricsRegistry.render_prometheus(m: MetricsRegistry) -> str {
         div = div / 10
     }
     out.push("\n")
-    out.push("vein_flush_latency_seconds_count ${m.hist_count}\n")
+    out.push("chvein_flush_latency_seconds_count ${m.hist_count}\n")
     out
 }

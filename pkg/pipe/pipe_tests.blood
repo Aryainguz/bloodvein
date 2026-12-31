@@ -1,9 +1,9 @@
-namespace vein.pipe
+namespace chvein.pipe
 
 test "parse, redact, and map to ClickStackLog" {
     let line = "{\"ts\":1767150000000,\"level\":\"error\",\"service\":\"api-gateway\",\"trace_id\":\"abc123\",\"status\":503,\"latency_ms\":820,\"user_email\":\"alice@corp.io\",\"path\":\"/v1/pay\",\"msg\":\"auth failed for bob@corp.io with Bearer eyJhbGciOiJIUzI1NiJ9 and sk-1234567890abcdef\"}"
     let b = std.bytes.of_str(line)
-    let policy = vein.model.default_redact_policy()
+    let policy = chvein.model.default_redact_policy()
     let log = parse_ndjson_line(b.view_of(), policy)?
 
     assert log.Timestamp == 1767150000000
@@ -20,7 +20,7 @@ test "parse, redact, and map to ClickStackLog" {
 }
 
 test "compiled filter AND/OR and regex exclude" {
-    let cfg = vein.model.FilterConfig {
+    let cfg = chvein.model.FilterConfig {
         min_status: 400,
         min_latency_ms: 500,
         min_severity: 17,
@@ -29,19 +29,19 @@ test "compiled filter AND/OR and regex exclude" {
         match_any: true,
     }
     let f = compile_filter(cfg)?
-    let ok_log = vein.model.ClickStackLog {
+    let ok_log = chvein.model.ClickStackLog {
         Timestamp: 1, SeverityText: "INFO", SeverityNumber: 9,
         ServiceName: "api", TraceId: "t1", SpanId: "",
         StatusCode: 200, LatencyMs: 40, Path: "/v1/items",
         Body: "ok", LogAttributes: "{}",
     }
-    let slow_log = vein.model.ClickStackLog {
+    let slow_log = chvein.model.ClickStackLog {
         Timestamp: 2, SeverityText: "INFO", SeverityNumber: 9,
         ServiceName: "api", TraceId: "t2", SpanId: "",
         StatusCode: 200, LatencyMs: 750, Path: "/v1/items",
         Body: "slow query", LogAttributes: "{}",
     }
-    let health_err = vein.model.ClickStackLog {
+    let health_err = chvein.model.ClickStackLog {
         Timestamp: 3, SeverityText: "ERROR", SeverityNumber: 17,
         ServiceName: "api", TraceId: "t3", SpanId: "",
         StatusCode: 500, LatencyMs: 900, Path: "/healthz",
@@ -61,7 +61,7 @@ test "RowBinary varuint and wire layout" {
     assert v[0] == 172
     assert v[1] == 2
 
-    let log = vein.model.ClickStackLog {
+    let log = chvein.model.ClickStackLog {
         Timestamp: 42, SeverityText: "INFO", SeverityNumber: 9,
         ServiceName: "svc", TraceId: "t", SpanId: "",
         StatusCode: 200, LatencyMs: 12, Path: "/",
@@ -81,21 +81,21 @@ test "RowBinary varuint and wire layout" {
 }
 
 test "process_line counts malformed and dropped accurately" {
-    let cfg = vein.model.FilterConfig {
+    let cfg = chvein.model.FilterConfig {
         min_status: 400, min_latency_ms: 500, min_severity: 17,
         include_pattern: "", exclude_pattern: "", match_any: true,
     }
     let f = compile_filter(cfg)?
-    let policy = vein.model.default_redact_policy()
+    let policy = chvein.model.default_redact_policy()
     let out = std.bytes.Bytes.new()
-    let stats = vein.model.empty_stats()
+    let stats = chvein.model.empty_stats()
 
     let bad = std.bytes.of_str("not json")
-    assert !process_line(bad.view_of(), f, policy, vein.model.WireFormat.JsonEachRow, mut out, mut stats)
+    assert !process_line(bad.view_of(), f, policy, chvein.model.WireFormat.JsonEachRow, mut out, mut stats)
     assert stats.lines_malformed == 1
 
     let good = std.bytes.of_str("{\"ts\":1,\"level\":\"error\",\"service\":\"s\",\"trace_id\":\"t\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.co\",\"path\":\"/\",\"msg\":\"boom\"}")
-    assert process_line(good.view_of(), f, policy, vein.model.WireFormat.JsonEachRow, mut out, mut stats)
+    assert process_line(good.view_of(), f, policy, chvein.model.WireFormat.JsonEachRow, mut out, mut stats)
     assert stats.lines_matched == 1
     assert out.len() > 0
 }

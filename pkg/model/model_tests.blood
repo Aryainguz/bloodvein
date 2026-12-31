@@ -1,4 +1,4 @@
-namespace vein.model
+namespace chvein.model
 
 test "severity parsing and otel numbering" {
     assert parse_severity("error") == Severity.Error

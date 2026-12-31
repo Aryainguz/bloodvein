@@ -1,8 +1,8 @@
 Package {
-    name: "vein.sink"
+    name: "chvein.sink"
     deps: [
-        Dep { name: "vein.model" }
-        Dep { name: "vein.pipe" }
+        Dep { name: "chvein.model" }
+        Dep { name: "chvein.pipe" }
         Dep { name: "lz4", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

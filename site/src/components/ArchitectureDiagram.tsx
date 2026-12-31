@@ -1,158 +1,136 @@
 import React from 'react';
 
 export const ArchitectureDiagram: React.FC = () => (
-  <div className="data-panel" style={{ padding: 20 }}>
+  <div style={{ overflowX: 'auto', padding: '12px 0' }}>
     <svg
-      viewBox="0 0 1120 300"
+      viewBox="0 0 1120 276"
       width="100%"
       role="img"
-      aria-label="vein sharded multi-core ingest and 4-way pipelined ClickHouse architecture diagram"
+      aria-label="chvein sharded multi-core ingest and 4-way pipelined ClickHouse architecture"
       style={{ display: 'block', minWidth: 680 }}
     >
       <defs>
-        <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="#687280" />
+        <marker id="ch-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#7a7a7a" />
         </marker>
-        <marker id="arrow-y" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <marker id="ch-arr-y" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 0 1 L 10 5 L 0 9 z" fill="#FAFF69" />
         </marker>
       </defs>
 
       {/* Sources */}
-      <g transform="translate(12, 24)">
-        <rect width="205" height="96" rx="7" fill="#161a20" stroke="#323a46" />
-        <text x="14" y="24" fill="#FAFF69" fontSize="11" fontFamily="JetBrains Mono, monospace" fontWeight="600">
-          OTLP/HTTP :4318/v1/logs
+      <g transform="translate(8, 20)">
+        <rect width="210" height="96" rx="6" fill="#181818" stroke="rgba(255,255,255,0.14)" />
+        <text x="16" y="28" fill="#FAFF69" fontSize="11.5" fontFamily="JetBrains Mono, monospace" fontWeight="600">
+          :4318/v1/logs
         </text>
-        <text x="14" y="46" fill="#eaedf1" fontSize="12" fontFamily="Inter, sans-serif" fontWeight="600">
-          Protobuf & JSON (+ gzip)
+        <text x="16" y="50" fill="#ffffff" fontSize="14" fontFamily="Inter, sans-serif" fontWeight="600">
+          OTLP/HTTP Protobuf &amp; JSON
         </text>
-        <text x="14" y="66" fill="#929ca9" fontSize="11" fontFamily="JetBrains Mono, monospace">
-          gzip-bomb cap: 16 MiB
-        </text>
-        <text x="14" y="83" fill="#929ca9" fontSize="11" fontFamily="JetBrains Mono, monospace">
-          /healthz · /readyz · /metrics
+        <text x="16" y="72" fill="#9a9a9a" fontSize="12" fontFamily="Inter, sans-serif">
+          Bounded gzip (16 MiB cap)
         </text>
       </g>
 
-      <g transform="translate(12, 168)">
-        <rect width="205" height="96" rx="7" fill="#161a20" stroke="#323a46" />
-        <text x="14" y="24" fill="#60a5fa" fontSize="11" fontFamily="JetBrains Mono, monospace" fontWeight="600">
-          NDJSON LIVE TAIL / CLI
+      <g transform="translate(8, 156)">
+        <rect width="210" height="96" rx="6" fill="#181818" stroke="rgba(255,255,255,0.14)" />
+        <text x="16" y="28" fill="#b3b3b3" fontSize="11.5" fontFamily="JetBrains Mono, monospace" fontWeight="600">
+          chvein ship / --tail
         </text>
-        <text x="14" y="46" fill="#eaedf1" fontSize="12" fontFamily="Inter, sans-serif" fontWeight="600">
-          Files, Rotation & stdin
+        <text x="16" y="50" fill="#ffffff" fontSize="14" fontFamily="Inter, sans-serif" fontWeight="600">
+          NDJSON Files &amp; stdin
         </text>
-        <text x="14" y="66" fill="#929ca9" fontSize="11" fontFamily="JetBrains Mono, monospace">
-          --workers N byte-range split
-        </text>
-        <text x="14" y="83" fill="#929ca9" fontSize="11" fontFamily="JetBrains Mono, monospace">
-          atomic byte-offset .ckpt
+        <text x="16" y="72" fill="#9a9a9a" fontSize="12" fontFamily="Inter, sans-serif">
+          Byte-range split + atomic .ckpt
         </text>
       </g>
 
-      {/* Arrows 1 -> 2 */}
-      <line x1="217" y1="72" x2="262" y2="72" stroke="#FAFF69" strokeWidth="1.6" markerEnd="url(#arrow-y)" />
-      <line x1="217" y1="216" x2="262" y2="216" stroke="#687280" strokeWidth="1.6" markerEnd="url(#arrow)" />
+      <line x1="218" y1="68" x2="266" y2="68" stroke="#FAFF69" strokeWidth="1.5" markerEnd="url(#ch-arr-y)" />
+      <line x1="218" y1="204" x2="266" y2="204" stroke="#7a7a7a" strokeWidth="1.5" markerEnd="url(#ch-arr)" />
 
-      {/* Stage 2: Lock-free Shard Workers */}
-      <g transform="translate(268, 16)">
-        <rect width="256" height="260" rx="8" fill="#111418" stroke="#FAFF69" strokeOpacity="0.45" />
-        <text x="14" y="26" fill="#FAFF69" fontSize="11" fontFamily="JetBrains Mono, monospace" fontWeight="700">
-          LOCK-FREE SHARDS (SO_REUSEPORT ×8)
+      {/* Lock-free Shards */}
+      <g transform="translate(274, 14)">
+        <rect width="268" height="246" rx="6" fill="#181818" stroke="rgba(250,255,105,0.45)" />
+        <text x="18" y="30" fill="#FAFF69" fontSize="12" fontFamily="JetBrains Mono, monospace" fontWeight="600">
+          SO_REUSEPORT SHARDS (×8)
         </text>
-        <text x="14" y="46" fill="#929ca9" fontSize="11" fontFamily="JetBrains Mono, monospace">
-          Zero mutex held during CPU work
-        </text>
-
-        <rect x="14" y="62" width="228" height="44" rx="5" fill="#161a20" stroke="#252b34" />
-        <text x="24" y="81" fill="#eaedf1" fontSize="11.5" fontFamily="JetBrains Mono, monospace" fontWeight="600">
-          1. Gzip Inflate + Protobuf / JSON
-        </text>
-        <text x="24" y="97" fill="#929ca9" fontSize="10.5" fontFamily="JetBrains Mono, monospace">
-          zero-dep hand-written wire decoder
+        <text x="18" y="50" fill="#9a9a9a" fontSize="12" fontFamily="Inter, sans-serif">
+          All CPU work runs off the mutex
         </text>
 
-        <rect x="14" y="116" width="228" height="44" rx="5" fill="#161a20" stroke="#252b34" />
-        <text x="24" y="135" fill="#eaedf1" fontSize="11.5" fontFamily="JetBrains Mono, monospace" fontWeight="600">
-          2. Filter + In-Place PII Redact
+        <line x1="18" y1="68" x2="250" y2="68" stroke="rgba(255,255,255,0.08)" />
+        <text x="18" y="92" fill="#ffffff" fontSize="13" fontFamily="Inter, sans-serif" fontWeight="500">
+          1. Gzip inflate + zero-dep decode
         </text>
-        <text x="24" y="151" fill="#929ca9" fontSize="10.5" fontFamily="JetBrains Mono, monospace">
-          status/latency/sev · email/bearer/key
+        <text x="18" y="110" fill="#7a7a7a" fontSize="12" fontFamily="Inter, sans-serif">
+          Protobuf wire parser or NDJSON
         </text>
 
-        <rect x="14" y="170" width="228" height="44" rx="5" fill="#161a20" stroke="#252b34" />
-        <text x="24" y="189" fill="#eaedf1" fontSize="11.5" fontFamily="JetBrains Mono, monospace" fontWeight="600">
-          3. RowBinary / JSONEachRow Encode
+        <text x="18" y="142" fill="#ffffff" fontSize="13" fontFamily="Inter, sans-serif" fontWeight="500">
+          2. Filter &amp; in-place PII redaction
         </text>
-        <text x="24" y="205" fill="#929ca9" fontSize="10.5" fontFamily="JetBrains Mono, monospace">
+        <text x="18" y="160" fill="#7a7a7a" fontSize="12" fontFamily="Inter, sans-serif">
+          Drop noise · scrub emails, tokens, keys
+        </text>
+
+        <text x="18" y="192" fill="#ffffff" fontSize="13" fontFamily="Inter, sans-serif" fontWeight="500">
+          3. RowBinary / JSONEachRow encode
+        </text>
+        <text x="18" y="210" fill="#7a7a7a" fontSize="12" fontFamily="Inter, sans-serif">
           ClickStack 16-col DateTime64(9) + Maps
         </text>
-
-        <text x="14" y="242" fill="#687280" fontSize="10.5" fontFamily="JetBrains Mono, monospace">
-          Backpressure: HTTP 429 / 413 on limit
-        </text>
       </g>
 
-      {/* Arrow 2 -> 3 */}
-      <line x1="524" y1="146" x2="566" y2="146" stroke="#FAFF69" strokeWidth="1.6" markerEnd="url(#arrow-y)" />
+      <line x1="542" y1="137" x2="588" y2="137" stroke="#FAFF69" strokeWidth="1.5" markerEnd="url(#ch-arr-y)" />
 
-      {/* Stage 3: Bounded Channel + 4-Way Flushers */}
-      <g transform="translate(572, 24)">
-        <rect width="265" height="244" rx="8" fill="#161a20" stroke="#323a46" />
-        <text x="14" y="26" fill="#eaedf1" fontSize="11" fontFamily="JetBrains Mono, monospace" fontWeight="700">
-          BOUNDED CHANNEL(8) + 4 FLUSHERS
+      {/* 4-Way Flushers */}
+      <g transform="translate(596, 20)">
+        <rect width="256" height="234" rx="6" fill="#181818" stroke="rgba(255,255,255,0.14)" />
+        <text x="18" y="30" fill="#ffffff" fontSize="12" fontFamily="JetBrains Mono, monospace" fontWeight="600">
+          CHANNEL(8) + 4 FLUSHERS
         </text>
-        <text x="14" y="45" fill="#929ca9" fontSize="11" fontFamily="JetBrains Mono, monospace">
-          Zero-sleep dispatch at batch.max_rows
+        <text x="18" y="50" fill="#9a9a9a" fontSize="12" fontFamily="Inter, sans-serif">
+          Immediate dispatch at batch.max_rows
         </text>
 
-        {[0, 1, 2, 3].map((idx) => (
-          <g key={idx} transform={`translate(14, ${62 + idx * 34})`}>
-            <rect width="237" height="26" rx="4" fill="#111418" stroke="#252b34" />
-            <text x="10" y="17" fill="#FAFF69" fontSize="11" fontFamily="JetBrains Mono, monospace">
-              flusher_{idx + 1}
+        {[0, 1, 2, 3].map((i) => (
+          <g key={i} transform={`translate(18, ${68 + i * 32})`}>
+            <rect width="220" height="24" rx="4" fill="#111111" stroke="rgba(255,255,255,0.09)" />
+            <text x="10" y="16" fill="#FAFF69" fontSize="11" fontFamily="JetBrains Mono, monospace">
+              worker_{i + 1}
             </text>
-            <text x="92" y="17" fill="#929ca9" fontSize="10.5" fontFamily="JetBrains Mono, monospace">
+            <text x="82" y="16" fill="#b3b3b3" fontSize="11" fontFamily="JetBrains Mono, monospace">
               LZ4/Gzip + HTTP POST
             </text>
           </g>
         ))}
 
-        <text x="14" y="218" fill="#929ca9" fontSize="10.5" fontFamily="JetBrains Mono, monospace">
-          Retry backoff · .dlq spillover
-        </text>
-        <text x="14" y="233" fill="#929ca9" fontSize="10.5" fontFamily="JetBrains Mono, monospace">
-          SIGTERM/SIGINT graceful drain
+        <text x="18" y="216" fill="#7a7a7a" fontSize="11.5" fontFamily="Inter, sans-serif">
+          Retry backoff · .dlq spillover · SIGTERM drain
         </text>
       </g>
 
-      {/* Arrow 3 -> 4 */}
-      <line x1="837" y1="146" x2="880" y2="146" stroke="#FAFF69" strokeWidth="1.6" markerEnd="url(#arrow-y)" />
+      <line x1="852" y1="137" x2="896" y2="137" stroke="#FAFF69" strokeWidth="1.5" markerEnd="url(#ch-arr-y)" />
 
-      {/* Stage 4: ClickHouse */}
-      <g transform="translate(886, 48)">
-        <rect width="222" height="196" rx="8" fill="#161a20" stroke="#FAFF69" strokeOpacity="0.6" />
-        <text x="16" y="30" fill="#FAFF69" fontSize="12" fontFamily="JetBrains Mono, monospace" fontWeight="700">
+      {/* ClickHouse */}
+      <g transform="translate(904, 42)">
+        <rect width="208" height="190" rx="6" fill="#181818" stroke="#FAFF69" strokeOpacity="0.65" />
+        <text x="18" y="32" fill="#FAFF69" fontSize="12" fontFamily="JetBrains Mono, monospace" fontWeight="700">
           CLICKHOUSE 27.1+
         </text>
-        <text x="16" y="52" fill="#eaedf1" fontSize="13" fontFamily="Inter, sans-serif" fontWeight="600">
-          ClickStack / HyperDX
+        <text x="18" y="56" fill="#ffffff" fontSize="15" fontFamily="Inter, sans-serif" fontWeight="600">
+          ClickStack otel_logs
         </text>
-        <text x="16" y="76" fill="#929ca9" fontSize="11" fontFamily="JetBrains Mono, monospace">
-          table: otel_logs (16-col)
+        <text x="18" y="84" fill="#9a9a9a" fontSize="12.5" fontFamily="Inter, sans-serif">
+          16-col MergeTree schema
         </text>
-        <text x="16" y="96" fill="#929ca9" fontSize="11" fontFamily="JetBrains Mono, monospace">
-          engine: MergeTree
+        <text x="18" y="106" fill="#9a9a9a" fontSize="12.5" fontFamily="Inter, sans-serif">
+          ZSTD(3) + bloom indexes
         </text>
-        <text x="16" y="116" fill="#929ca9" fontSize="11" fontFamily="JetBrains Mono, monospace">
-          codec: ZSTD(3) + bloom
+        <text x="18" y="128" fill="#9a9a9a" fontSize="12.5" fontFamily="Inter, sans-serif">
+          HyperDX ready out of box
         </text>
-        <text x="16" y="136" fill="#929ca9" fontSize="11" fontFamily="JetBrains Mono, monospace">
-          order: (5min, Service, Ts)
-        </text>
-        <rect x="16" y="152" width="190" height="26" rx="4" fill="rgba(250,255,105,0.12)" stroke="rgba(250,255,105,0.35)" />
-        <text x="111" y="169" textAnchor="middle" fill="#FAFF69" fontSize="11" fontFamily="JetBrains Mono, monospace" fontWeight="600">
+        <text x="18" y="166" fill="#FAFF69" fontSize="13" fontFamily="JetBrains Mono, monospace" fontWeight="600">
           1.43M rows/s verified
         </text>
       </g>

@@ -1,4 +1,4 @@
-namespace vein.pipe
+namespace chvein.pipe
 
 test "parallel pipeline produces byte-for-byte identical ordered output across 1, 2, 4, and 8 workers" {
     provide { std.tasks.PoolTasks } {
@@ -10,7 +10,7 @@ test "parallel pipeline produces byte-for-byte identical ordered output across 1
             buf.push_str(line)
             i += 1
         }
-        let fcfg = vein.model.FilterConfig {
+        let fcfg = chvein.model.FilterConfig {
             min_status: 400,
             min_latency_ms: 0,
             min_severity: 0,
@@ -18,19 +18,19 @@ test "parallel pipeline produces byte-for-byte identical ordered output across 1
             exclude_pattern: "",
             match_any: false,
         }
-        let policy = vein.model.default_redact_policy()
+        let policy = chvein.model.default_redact_policy()
 
         let out1 = std.bytes.Bytes.new()
-        let s1 = vein.model.empty_stats()
-        let m1 = process_buffer_parallel(buf.view_of(), 1, fcfg, policy, vein.model.WireFormat.RowBinary, vein.model.SchemaMode.ClickStack, mut out1, mut s1)
+        let s1 = chvein.model.empty_stats()
+        let m1 = process_buffer_parallel(buf.view_of(), 1, fcfg, policy, chvein.model.WireFormat.RowBinary, chvein.model.SchemaMode.ClickStack, mut out1, mut s1)
         assert m1 == 200
         assert s1.lines_read == 400
         assert s1.lines_dropped == 200
 
         for w in [2u64, 4, 8] {
             let outw = std.bytes.Bytes.new()
-            let sw = vein.model.empty_stats()
-            let mw = process_buffer_parallel(buf.view_of(), w, fcfg, policy, vein.model.WireFormat.RowBinary, vein.model.SchemaMode.ClickStack, mut outw, mut sw)
+            let sw = chvein.model.empty_stats()
+            let mw = process_buffer_parallel(buf.view_of(), w, fcfg, policy, chvein.model.WireFormat.RowBinary, chvein.model.SchemaMode.ClickStack, mut outw, mut sw)
             assert mw == m1
             assert sw == s1
             assert outw.len() == out1.len()

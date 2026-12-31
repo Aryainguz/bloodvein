@@ -1,4 +1,4 @@
-namespace vein.pipe
+namespace chvein.pipe
 
 priv fn is_email_char(b: u8) -> bool {
     (b >= 97 && b <= 122) ||
@@ -107,7 +107,7 @@ priv fn redact_prefix_token(s: str, prefix: str, keep_prefix: bool, min_tail: u6
     out.to_str() ?? s.clone()
 }
 
-pub fn redact_text(input: str, policy: vein.model.RedactPolicy) -> str {
+pub fn redact_text(input: str, policy: chvein.model.RedactPolicy) -> str {
     let cur = input.clone()
     if policy.redact_emails {
         cur = redact_emails(cur, policy.replacement)

@@ -1,4 +1,4 @@
-namespace vein
+namespace chvein
 
 test "parse_cli handles subcommands, flags, and defaults" {
     provide { std.sys.Env.Test } {
@@ -21,8 +21,8 @@ test "parse_cli handles subcommands, flags, and defaults" {
         assert cfg.ch.endpoint == "http://ch.internal:8123"
         assert cfg.ch.database == "logs"
         assert cfg.ch.table == "events"
-        assert cfg.batch.format == vein.model.WireFormat.RowBinary
-        assert cfg.batch.compression == vein.model.Compression.Lz4
+        assert cfg.batch.format == chvein.model.WireFormat.RowBinary
+        assert cfg.batch.compression == chvein.model.Compression.Lz4
         assert cfg.filter.min_status == 400
         assert cfg.filter.min_latency_ms == 500
         assert cfg.filter.match_any

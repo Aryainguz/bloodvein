@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""True end-to-end integration test suite for vein against a live ClickHouse server."""
+"""True end-to-end integration test suite for chvein against a live ClickHouse server."""
 import os, subprocess, tempfile, shutil, urllib.request, json
 
-CH_URL = os.environ.get("VEIN_TEST_CH_URL", os.environ.get("CLICKHOUSE_URL", "http://127.0.0.1:18123"))
-VEIN = os.environ.get("VEIN_BIN", os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin", "vein-native")))
+CH_URL = os.environ.get("CHVEIN_TEST_CH_URL", os.environ.get("CLICKHOUSE_URL", "http://127.0.0.1:18123"))
+VEIN = os.environ.get("CHVEIN_BIN", os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin", "chvein-native")))
 
 def ch_post(sql):
     req = urllib.request.Request(CH_URL + "/", data=sql.encode(), method="POST")
@@ -22,7 +22,7 @@ def run(cmd, stdin_data=None, check=True):
         raise RuntimeError(f"Command failed ({p.returncode}): {cmd}\nSTDOUT: {p.stdout}\nSTDERR: {p.stderr}")
     return p
 
-tmp = tempfile.mkdtemp(prefix="vein_e2e_")
+tmp = tempfile.mkdtemp(prefix="chvein_e2e_")
 try:
     # Ensure table exists
     ch_post("""CREATE TABLE IF NOT EXISTS default.otel_logs (
@@ -115,7 +115,7 @@ try:
     assert ch_count() == 151
     print("[PASS] 5. checkpoint restart + partial trailing line: 151/151 rows, 0 drops, 0 duplicates in ClickHouse")
 
-    # 6. DLQ persistence on outage + vein dlq-replay into live ClickHouse
+    # 6. DLQ persistence on outage + chvein dlq-replay into live ClickHouse
     ch_truncate()
     dlq_dir = os.path.join(tmp, "dlq")
     os.makedirs(dlq_dir, exist_ok=True)
@@ -126,7 +126,7 @@ try:
     run([VEIN, "dlq-replay", dlq_dir, "--endpoint", CH_URL, "--format", "json", "--compression", "gzip"])
     assert ch_count() == 4, f"expected 4 replayed rows in ClickHouse, got {ch_count()}"
     assert len([x for x in os.listdir(dlq_dir) if x.endswith(".dlq")]) == 0, "DLQ file not cleaned up after replay!"
-    print("[PASS] 6. DLQ spillover + vein dlq-replay: 4/4 rows recovered into ClickHouse and DLQ cleaned")
+    print("[PASS] 6. DLQ spillover + chvein dlq-replay: 4/4 rows recovered into ClickHouse and DLQ cleaned")
 
     print("\nALL 6 LIVE CLICKHOUSE E2E INTEGRATION TESTS PASSED!")
 finally:

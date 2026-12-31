@@ -1,4 +1,4 @@
-namespace vein.sink
+namespace chvein.sink
 
 test "clickstack_otel_logs_ddl contains all 16 canonical HyperDX/ClickStack columns" {
     let ddl = clickstack_otel_logs_ddl("observability", "otel_logs")
@@ -14,7 +14,7 @@ test "clickstack_otel_logs_ddl contains all 16 canonical HyperDX/ClickStack colu
 }
 
 test "encode_otel_row_binary and encode_otel_json_each_row encode ClickStack rows" {
-    let log = vein.model.ClickStackLog {
+    let log = chvein.model.ClickStackLog {
         Timestamp: 1700000000,
         SeverityText: "ERROR",
         SeverityNumber: 17,
@@ -27,18 +27,18 @@ test "encode_otel_row_binary and encode_otel_json_each_row encode ClickStack row
         Body: "upstream timeout",
         LogAttributes: "{\"user_email\":\"[REDACTED]\"}",
     }
-    let row = vein.model.to_otel_log_row(log)
+    let row = chvein.model.to_otel_log_row(log)
     assert row.Timestamp == 1700000000000000000
     assert row.ServiceName == "checkout"
     assert row.ResourceAttributes.len() == 1
     assert row.LogAttributes.len() == 4
 
     let rb = std.bytes.Bytes.new()
-    vein.pipe.encode_otel_row_binary(row, mut rb)
+    chvein.pipe.encode_otel_row_binary(row, mut rb)
     assert rb.len() > 80
 
     let js = std.bytes.Bytes.new()
-    vein.pipe.encode_otel_json_each_row(row, mut js)
+    chvein.pipe.encode_otel_json_each_row(row, mut js)
     let text = js.to_str()?
     assert text.contains("\"Timestamp\":\"1700000000.000000000\"")
     assert text.contains("\"ServiceName\":\"checkout\"")

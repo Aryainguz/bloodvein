@@ -40,7 +40,8 @@ pub fn CompiledFilter.matches(f: CompiledFilter, log: chvein.model.ClickStackLog
 
     let has_status = f.min_status > 0
     let has_latency = f.min_latency_ms > 0
-    let has_sev = f.min_severity > 0
+    // TRACE (1) is the lowest level, so it must also keep records without a severity (0).
+    let has_sev = f.min_severity > 1
     let has_inc = f.include_rx.is_some()
 
     if !has_status && !has_latency && !has_sev && !has_inc {

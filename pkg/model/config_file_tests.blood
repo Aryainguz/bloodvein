@@ -58,3 +58,54 @@ test "TOML diagnostics distinguish syntax errors and unknown sections" {
     assert toml_error("[unknown]").contains("unknown TOML section '[unknown]'")
     assert toml_error("[unknown]\nkey = 1").contains("unknown TOML section '[unknown]'")
 }
+
+test "TOML strings: escapes, literal strings, comments and arrays" {
+    let cfg = parse_toml_config("[clickhouse]\npassword = \"a\\\"b\\\\#c\" # comment\nuser = 'x#y' # it's\n[filter]\nexclude_pattern = '\\d+ \"q\"'\n[tail]\nfiles = [ \"/a,b\", '/c]d', ] # x\n[redact]\nextra_keys = []\nallow_keys = [\"csrf_token\"]\n")?
+    assert cfg.ch.password == "a\"b\\#c"
+    assert cfg.ch.user == "x#y"
+    assert cfg.filter.exclude_pattern == "\\d+ \"q\""
+    assert cfg.tail_files == ["/a,b", "/c]d"]
+    assert cfg.policy.extra_keys.len() == 0
+    assert cfg.policy.allow_keys == ["csrf_token"]
+
+    for bad in ["host = \"\\d\"", "host = \"a\" b", "host = \"a", "host = a", "auth_token = 5"] {
+        assert toml_error("[server]\n$bad").len() > 0
+    }
+    for bad in ["[\"a\" \"b\"]", "[a]", "\"a\"", "[\"a\"", "[,]"] {
+        assert toml_error("[tail]\nfiles = $bad").contains("tail.files")
+    }
+    assert toml_error("[batch]\ngzip_level = 257").contains("gzip_level")
+}
+
+test "check-config output reads back as the same configuration" {
+    let cfg = default_serve_config()
+    cfg.ch.user = "o\"brien\\"
+    cfg.filter.exclude_pattern = "\\d+\t"
+    cfg.filter.min_severity = 13
+    cfg.policy.redact_emails = false
+    cfg.policy.extra_keys = ["employee_id", "iban"]
+    cfg.tail_files = ["/a,b"]
+    cfg.batch.format = WireFormat.JsonEachRow
+    let text = render_config(cfg)
+    assert render_config(parse_toml_config(text)?) == text
+}
+
+priv fn is_refused(toml: str) -> bool {
+    (try { validate_serve_config(parse_toml_config(toml)?)? }).is_err()
+}
+
+test "values that could not work are refused" {
+    assert !is_refused("")
+    for toml in [
+        "[clickhouse]\nendpoint = 'http://u:p@h:8123'",
+        "[clickhouse]\nendpoint = 'http://h:8123/?x=1'",
+        "[server]\nauth_token = 'two words'",
+        "[server]\nauth_token = 'caf\u{e9}'",
+        "[batch]\nflush_interval_ms = 18446744073709551615",
+        "[retry]\nmax_backoff_ms = 18446744073709551615",
+        "[redact]\nextra_keys = ['']",
+        "[redact]\nallow_keys = ['a b']",
+    ] {
+        assert is_refused(toml)
+    }
+}

@@ -1,6 +1,7 @@
 namespace chvein.tail
 
 const FLUSH_CHANNEL_CAP: u64 = 32
+const UNAUTHORIZED_BODY: str = "{\"error\":\"missing or wrong bearer token\"}\n"
 
 // Structured JSON self-logging to stderr (never pollutes stdout).
 pub fn log_event(level: str, msg: str, detail: str) needs { std.sys.Clock, std.sys.Stdio } {
@@ -170,6 +171,10 @@ pub fn dispatch_service_request(
         return (200, "text/plain; version=0.0.4; charset=utf-8", std.bytes.of_str(text))
     }
     if method == http.Method.Post && path == "/v1/logs" {
+        if !is_authorized(st.cfg.auth_token, headers_raw) {
+            st.metrics.http_otlp_bad += 1
+            return (401, "application/json", std.bytes.of_str(UNAUTHORIZED_BODY))
+        }
         if is_backpressured(st, st.cfg.max_queue_rows) {
             st.metrics.http_otlp_backpressure += 1
             return (429, "application/json", std.bytes.of_str("{\"error\":\"ingest queue full, retry later\"}\n"))
@@ -306,6 +311,7 @@ priv linear struct ShardedChveinHandler {
     pub schema: chvein.model.SchemaMode,
     pub max_body_bytes: u64,
     pub max_queue_rows: u64,
+    pub auth_token: str,
 }
 
 // Wall-clock time from the "Date: ...\r\n" line that http hands every handler, which cannot
@@ -339,6 +345,12 @@ impl http.Handler for ShardedChveinHandler {
         let body_slice = if b_end <= rx.len() { rx[b_off..b_end] } else { rx[0..0] }
 
         if req.head.method == http.Method.Post && path_str == "/v1/logs" {
+            if !is_authorized(h.auth_token, hdr_slice) {
+                std.sync.Shared.with_mutex(h.state, |mut st: ServiceState| { st.metrics.http_otlp_bad += 1 })
+                let msg = std.bytes.of_str(UNAUTHORIZED_BODY)
+                http.write_bytes_response(mut tx, 401, "application/json", msg.view_of(), date, close)
+                return
+            }
             let local = decode_and_encode_otlp_local(
                 hdr_slice, body_slice, date_header_ns(date), h.max_body_bytes,
                 h.filter, h.policy, h.format, h.schema,
@@ -441,7 +453,9 @@ pub fn run_serve_with_signals(
         .Err(std.sync.SendError.Full { item: w }) => { std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => log_event("warn", "signal_close_error", "channel full") } },
         .Err(std.sync.SendError.Closed { item: w }) => { std.sys.Signals.close(move w) catch { std.sys.IoError { .. } => log_event("warn", "signal_close_error", "channel closed") } },
     }
-    let addr = parse_ipv4_addr(cfg.host)
+    let addr = parse_listen_host(cfg.host) catch {
+        e => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: chvein.model.describe_config_error(e) },
+    }
     let port = cfg.port
     let max_body = cfg.max_body_bytes
     let max_queue = cfg.max_queue_rows
@@ -450,6 +464,7 @@ pub fn run_serve_with_signals(
     let ckpt_path = cfg.checkpoint_path.clone()
     let fcfg_copy = cfg.filter.clone()
     let policy_copy = cfg.policy.clone()
+    let auth_token = cfg.auth_token.clone()
     let auto_w = std.tasks.Tasks.width()
     let num_shards: u64 = if cfg.workers > 0 {
         if cfg.workers > 8 { 8 } else { cfg.workers }
@@ -460,7 +475,10 @@ pub fn run_serve_with_signals(
     let shards = http.listen_shards(addr, port, num_shards)?
     defer shards.close()
 
-    log_event("info", "chvein_serve_started", "listen=${cfg.host}:$port shards=$num_shards table=${cfg.ch.database}.${cfg.ch.table} schema=${chvein.model.schema_mode_name(cfg.batch.schema)}")
+    log_event("info", "chvein_serve_started", "listen=${format_ipv4(addr)}:$port shards=$num_shards table=${cfg.ch.database}.${cfg.ch.table} schema=${chvein.model.schema_mode_name(cfg.batch.schema)}")
+    if !is_loopback(addr) && auth_token.len() == 0 {
+        log_event("warn", "ingest_open_to_network", "listening beyond this machine without authentication: anyone who can reach the port can write logs; set CHVEIN_AUTH_TOKEN or [server] auth_token, or listen on 127.0.0.1")
+    }
 
     let state = ServiceState.new(move cfg, move filter)?
     let shared = std.sync.Shared.new_mutex(move state)
@@ -555,10 +573,11 @@ pub fn run_serve_with_signals(
                         schema: bcfg.schema,
                         max_body_bytes: max_body,
                         max_queue_rows: max_queue,
+                        auth_token: auth_token.clone(),
                     }
                 },
                 |move h: ShardedChveinHandler| {
-                    let ShardedChveinHandler { state: hs, batch_tx: htx, filter: _, policy: _, format: _, schema: _, max_body_bytes: _, max_queue_rows: _ } = h
+                    let ShardedChveinHandler { state: hs, batch_tx: htx, filter: _, policy: _, format: _, schema: _, max_body_bytes: _, max_queue_rows: _, auth_token: _ } = h
                     std.sync.Shared.release_mutex(move hs)
                     std.sync.Sink.release(move htx)
                 },

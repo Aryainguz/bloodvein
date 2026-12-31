@@ -260,11 +260,9 @@ priv fn push_proto_list(
         let (key, vs, ve) = decode_key_value(buf, s, e)?
         std.json.push_str(mut out, key)
         out.push_byte(58)
-        if is_sensitive_key(key, policy) {
-            std.json.push_str(mut out, policy.replacement)
-        } else {
-            push_proto_value(buf, vs, ve, depth, policy, mut out)?
-        }
+        let at = out.len()
+        push_proto_value(buf, vs, ve, depth, policy, mut out)?
+        mask_nested(key, at, policy, mut out)
     }
     out.push_byte(if is_map { 125 } else { 93 })
 }

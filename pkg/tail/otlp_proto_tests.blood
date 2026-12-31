@@ -410,6 +410,35 @@ test "OTLP values nest to the same bounded depth in both encodings" {
     assert (try json_record_row("{\"body\":$deep}")).is_err()
 }
 
+test "OTLP masks secrets by key at any depth and keeps counts" {
+    let arr = "{\"arrayValue\":{\"values\":[{\"stringValue\":\"leak1\"}]}}"
+    let deep = "{\"kvlistValue\":{\"values\":[{\"key\":\"client_secret\",\"value\":{\"stringValue\":\"leak2\"}},{\"key\":\"ok\",\"value\":{\"stringValue\":\"fine\"}}]}}"
+    let entries = "{\"key\":\"tokens\",\"value\":$arr},{\"key\":\"passwords\",\"value\":{\"stringValue\":\"leak3\"}},{\"key\":\"input_tokens\",\"value\":{\"intValue\":12}},{\"key\":\"pin\",\"value\":{\"intValue\":7}},{\"key\":\"in\",\"value\":$deep}"
+    let map = "{\"kvlistValue\":{\"values\":[$entries]}}"
+    let row = json_record_row("{\"body\":$map,\"attributes\":[{\"key\":\"ctx\",\"value\":$map},{\"key\":\"tokens\",\"value\":$arr}]}")?
+    assert !row.contains("leak")
+    let want = r#"{\"tokens\":\"[REDACTED]\",\"passwords\":\"[REDACTED]\",\"input_tokens\":12,\"pin\":7,\"in\":{\"client_secret\":\"[REDACTED]\",\"ok\":\"fine\"}}"#
+    assert row.contains("\"Body\":\"$want\"")
+    assert row.contains("\"LogAttributes\":{\"ctx\":\"$want\",\"tokens\":\"[REDACTED]\"}")
+
+    // The same through protobuf: a map of a list, a string and a count.
+    let item = std.bytes.Bytes.new()
+    pb_len_field(mut item, 1, pb_text("leak1").view_of())
+    let list = std.bytes.Bytes.new()
+    pb_len_field(mut list, 5, item.view_of())
+    let kvs = std.bytes.Bytes.new()
+    pb_len_field(mut kvs, 1, pb_kv("tokens", list.view_of()).view_of())
+    pb_len_field(mut kvs, 1, pb_kv("passwords", pb_text("leak3").view_of()).view_of())
+    pb_len_field(mut kvs, 1, pb_kv("input_tokens", pb_int(12).view_of()).view_of())
+    let body = std.bytes.Bytes.new()
+    pb_len_field(mut body, 6, kvs.view_of())
+    let lr = std.bytes.Bytes.new()
+    pb_len_field(mut lr, 5, body.view_of())
+    let pb_row = json_rows(pb_request(lr.view_of()).view_of(), true)?
+    assert !pb_row.contains("leak")
+    assert pb_row.contains(r#"{\"tokens\":\"[REDACTED]\",\"passwords\":\"[REDACTED]\",\"input_tokens\":12}"#)
+}
+
 test "OTLP invalid UTF-8 is replaced and control characters survive" {
     let bad: Vec<u8> = [10, 4, 97, 255, 27, 98]
     let lr = std.bytes.Bytes.new()

@@ -20,17 +20,7 @@ pub fn RejectedLines.add(
     if r.dir.len() == 0 {
         return
     }
-    let text = std.text.from_utf8_slice(line) catch {
-        std.Malformed { .. } => {
-            r.buf.push_bytes(line)
-            r.buf.push_byte(10)
-            if r.buf.len() >= 1048576 {
-                r.flush()?
-            }
-            return
-        }
-    }
-    r.buf.push_str(chvein.pipe.redact_text(text, policy))
+    chvein.pipe.redact_bytes(line, policy, mut r.buf)
     r.buf.push_byte(10)
     if r.buf.len() >= 1048576 {
         r.flush()?

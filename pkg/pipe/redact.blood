@@ -1,242 +1,680 @@
 namespace chvein.pipe
 
+// Secret and PII masking for log bodies, paths and attributes.
+//
+// Text is scanned once, left to right. Only a few trigger bytes start any work, and the output
+// buffer is allocated at the first hit, so a clean string costs one pass and no allocation.
+//
+//   byte                 looks for
+//   '@'                  e-mail address
+//   ':' '='              value of a secret-named key (password=x, "token":"x", Cookie: a=b), and the
+//                        password in scheme://user:password@host
+//   b e s r g x A        word starting with a known shape (Bearer/Basic, JWT, sk-, ghp_, xoxb-, AKIA...)
+//
+// The [redact] settings map to: emails -> addresses and e-mail-named attributes; bearer_tokens ->
+// Bearer/Basic credentials, JWTs, authorization and cookie values; api_keys -> secret-named keys, key
+// prefixes and URL passwords; extra_keys -> always masked; allow_keys -> never masked.
+//
+// NOT covered. This is pattern matching, not a guarantee:
+//   - a secret with no telling key name, prefix or shape ("login with hunter2", a bare hex string)
+//   - keys separated from the value by a space or markup: "--password x", "IDENTIFIED BY 'x'",
+//     "<password>x</password>", "api key: x"
+//   - unquoted values past the first space, quote or one of , ; & } ] : "password=a,b" leaves ",b"
+//   - arrays and objects under a secret key ("tokens":["x"]); the keys inside an object are checked
+//   - "token: word" and "secret: word" in prose, when the value is a lower-case word under 20 letters
+//   - all-digit values of plural keys (input_tokens=512), and true/false/null values
+//   - session.id, sig=, pwd=/some/path, percent- or base64-encoded secrets, card or ID numbers
+//     without a telling key, private key blocks (PEM), names, phone numbers and IP addresses
+//   - addresses without a dotted domain (root@localhost) or with non-ASCII letters next to the '@'
+//   - service names, trace IDs, severity and attribute keys: only bodies, paths and attribute values
+//     are scanned
+
+// Key names whose value is a secret. `api_key` also matches apiKey, API-KEY and x.api.key.
+// These are distinctive enough to match glued to a prefix too (dbpassword, PGPASSWORD).
+const PASSWORD_KEYS: [str; 6] = ["password", "passwd", "passphrase", "passcode", "pwd", "cvv"]
+const TOKEN_KEYS: [str; 7] = ["token", "secret", "credential", "api_key", "access_key", "secret_key", "private_key"]
+// These must start at a word boundary: discard_number is not a card number.
+const WHOLE_WORD_KEYS: [str; 17] = [
+    "ssn", "cvc", "jwt", "card_number", "credit_card", "db_pass", "user_pass", "smtp_pass", "mysql_pass",
+    "encryption_key", "signing_key", "master_key", "account_key", "auth_key", "amz_signature", "goog_signature", "social_security_number",
+]
+const HEADER_KEYS: [str; 2] = ["authorization", "cookie"]
+const EMAIL_KEYS: [str; 2] = ["email", "email_address"]
+// Words that may follow the secret name without changing what the value is (password_hash, token_new).
+const KEY_SUFFIXES: [str; 7] = ["value", "hash", "old", "new", "current", "confirm", "confirmation"]
+
+@derive(Copy, Eq)
+priv enum KeyKind {
+    Plain,
+    Allowed,
+    Email,
+    Password,
+    Token,
+    Header,
+    Extra,
+}
+
+// The name is plural (tokens), so an all-digit value is a count.
+@derive(Copy)
+priv struct KeyInfo {
+    kind: KeyKind,
+    plural: bool,
+}
+
+// Mask v[from..to] and go on scanning at next. from == to masks nothing.
+@derive(Copy)
+priv struct Hit {
+    from: u64,
+    to: u64,
+    next: u64,
+}
+
+priv fn skip_to(next: u64) -> Option<Hit> {
+    .Some(Hit { from: next, to: next, next: next })
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    std.text.is_ascii_alnum(b)
+}
+
 priv fn is_email_char(b: u8) -> bool {
-    (b >= 97 && b <= 122) ||
-    (b >= 65 && b <= 90) ||
-    (b >= 48 && b <= 57) ||
-    b == 46 || b == 95 || b == 45 || b == 43
+    is_alnum(b) || b == '.' || b == '_' || b == '-' || b == '+'
 }
 
 priv fn is_token_char(b: u8) -> bool {
-    (b >= 97 && b <= 122) ||
-    (b >= 65 && b <= 90) ||
-    (b >= 48 && b <= 57) ||
-    b == 46 || b == 95 || b == 45
+    is_alnum(b) || b == '_' || b == '-'
 }
 
-priv fn is_kv_val_char(b: u8) -> bool {
-    b > 32 && b != 34 && b != 39 && b != 44 && b != 59 && b != 38 && b != 125 && b != 93
+// token68 characters of an Authorization header, without the trailing '=' padding.
+priv fn is_credential_char(b: u8) -> bool {
+    is_token_char(b) || b == '.' || b == '~' || b == '+' || b == '/'
 }
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65 && b <= 90 { b + 32 } else { b }
+priv fn is_key_char(b: u8) -> bool {
+    is_token_char(b) || b == '.'
 }
 
-// Single-pass email redactor: avoids regex overhead on the hot path.
-pub fn redact_emails(s: str, replacement: str) -> str {
-    if !s.contains("@") {
-        return s.clone()
-    }
-    let bytes = std.bytes.of_str(s)
-    let v = bytes.view_of()
-    let n = v.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        if is_email_char(v[i]) {
-            let start = i
-            while i < n && is_email_char(v[i]) {
-                i += 1
-            }
-            if i < n && v[i] == 64 {
-                let at_pos = i
-                i += 1
-                let dom_start = i
-                let has_dot = false
-                while i < n && is_email_char(v[i]) {
-                    if v[i] == 46 {
-                        has_dot = true
-                    }
-                    i += 1
-                }
-                if i > dom_start + 2 && has_dot && at_pos > start {
-                    out.push_str(replacement)
-                } else {
-                    out.push_bytes(v[start..i])
-                }
-            } else {
-                out.push_bytes(v[start..i])
-            }
-        } else {
-            out.push_byte(v[i])
-            i += 1
-        }
-    }
-    out.to_str() ?? s.clone()
+priv fn is_value_char(b: u8) -> bool {
+    b > 32 && b != '"' && b != '\'' && b != ',' && b != ';' && b != '&' && b != '}' && b != ']'
 }
 
-priv fn redact_prefix_token(s: str, prefix: str, keep_prefix: bool, min_tail: u64, replacement: str) -> str {
-    if !s.contains(prefix) {
-        return s.clone()
-    }
-    let bytes = std.bytes.of_str(s)
-    let v = bytes.view_of()
-    let n = v.len()
-    let pbytes = std.bytes.of_str(prefix)
-    let pv = pbytes.view_of()
-    let plen = pv.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        let hit = false
-        if i + plen <= n {
-            let k: u64 = 0
-            let eq = true
-            while k < plen {
-                if v[i + k] != pv[k] {
-                    eq = false
-                    break
-                }
-                k += 1
-            }
-            hit = eq
-        }
-        if hit {
-            let tok_start = i + plen
-            let j = tok_start
-            while j < n && is_token_char(v[j]) {
-                j += 1
-            }
-            if j >= tok_start + min_tail {
-                if keep_prefix {
-                    out.push_str(prefix)
-                }
-                out.push_str(replacement)
-                i = j
-            } else {
-                out.push_byte(v[i])
-                i += 1
-            }
-        } else {
-            out.push_byte(v[i])
-            i += 1
-        }
-    }
-    out.to_str() ?? s.clone()
+priv fn is_blank(b: u8) -> bool {
+    b == ' ' || b == '\t'
 }
 
-priv fn match_secret_key_before_eq(v: [u8], eq_pos: u64) -> Option<u64> {
-    // Walk backwards from eq_pos over [a-zA-Z0-9_]
-    let start = eq_pos
-    while start > 0 {
-        let b = v[start - 1]
-        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 {
-            start -= 1
-        } else {
-            break
+priv fn is_quote(b: u8) -> bool {
+    b == '"' || b == '\''
+}
+
+priv fn is_word_sep(b: u8) -> bool {
+    b == '_' || b == '-' || b == '.'
+}
+
+priv fn has_prefix_ci(v: [u8], at: u64, lit: str) -> bool {
+    at + lit.len() <= v.len() && std.bytes.eq_ignore_ascii_case(v, at, at + lit.len(), lit)
+}
+
+priv fn all_digits(v: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        if !std.text.is_ascii_digit(v[i]) { return false }
+        i += 1
+    }
+    to > from
+}
+
+priv fn is_literal(v: [u8], from: u64, to: u64) -> bool {
+    let len = to - from
+    len <= 5 && (std.bytes.eq_ignore_ascii_case(v, from, to, "true") || std.bytes.eq_ignore_ascii_case(v, from, to, "false")
+        || std.bytes.eq_ignore_ascii_case(v, from, to, "null") || std.bytes.eq_ignore_ascii_case(v, from, to, "none")
+        || std.bytes.eq_ignore_ascii_case(v, from, to, "nil"))
+}
+
+// A key word starts at `at`: at the key's start, after a separator, or at a camelCase hump.
+priv fn is_word_start(v: [u8], ks: u64, ke: u64, at: u64) -> bool {
+    if at == ks || is_word_sep(v[at - 1]) { return true }
+    std.text.is_ascii_upper(v[at])
+        && (!std.text.is_ascii_upper(v[at - 1]) || (at + 1 < ke && std.text.is_ascii_lower(v[at + 1])))
+}
+
+// Where `name` starts if the key v[ks..ke] ends with it, ignoring case and word separators.
+priv fn find_key_suffix(v: [u8], ks: u64, ke: u64, name: str) -> Option<u64> {
+    let nm: [u8] = name
+    let i = ke
+    let j = nm.len()
+    while j > 0 {
+        if is_word_sep(nm[j - 1]) {
+            j -= 1
+            continue
+        }
+        while i > ks && is_word_sep(v[i - 1]) {
+            i -= 1
+        }
+        if i == ks || std.text.ascii_lower(v[i - 1]) != std.text.ascii_lower(nm[j - 1]) {
+            return .None
+        }
+        i -= 1
+        j -= 1
+    }
+    .Some(i)
+}
+
+priv fn ends_with_word(v: [u8], ks: u64, ke: u64, name: str) -> bool {
+    if find_key_suffix(v, ks, ke, name) is .Some(at) { is_word_start(v, ks, ke, at) } else { false }
+}
+
+// allow_keys must name the whole key, so allowing "token" does not also allow "access_token".
+priv fn is_allowed_key(v: [u8], ks: u64, ke: u64, policy: chvein.model.RedactPolicy) -> bool {
+    for name in policy.allow_keys {
+        let .Some(found) = find_key_suffix(v, ks, ke, name) else { continue }
+        let at = found
+        while at > ks && is_word_sep(v[at - 1]) {
+            at -= 1
+        }
+        if at == ks { return true }
+    }
+    false
+}
+
+// Decide by the last words of the key, so token_type, secret.name and password_policy stay readable.
+priv fn builtin_key_kind(v: [u8], ks: u64, ke: u64) -> KeyKind {
+    for name in PASSWORD_KEYS { if find_key_suffix(v, ks, ke, name).is_some() { return KeyKind.Password } }
+    for name in TOKEN_KEYS { if find_key_suffix(v, ks, ke, name).is_some() { return KeyKind.Token } }
+    for name in HEADER_KEYS { if find_key_suffix(v, ks, ke, name).is_some() { return KeyKind.Header } }
+    for name in WHOLE_WORD_KEYS { if ends_with_word(v, ks, ke, name) { return KeyKind.Token } }
+    for name in EMAIL_KEYS { if find_key_suffix(v, ks, ke, name).is_some() { return KeyKind.Email } }
+    KeyKind.Plain
+}
+
+priv fn classify_key(v: [u8], ks: u64, key_end: u64, policy: chvein.model.RedactPolicy) -> KeyInfo {
+    if policy.allow_keys.len() > 0 && is_allowed_key(v, ks, key_end, policy) {
+        return KeyInfo { kind: KeyKind.Allowed, plural: false }
+    }
+    for name in policy.extra_keys {
+        if ends_with_word(v, ks, key_end, name) {
+            return KeyInfo { kind: KeyKind.Extra, plural: false }
         }
     }
-    let klen = eq_pos - start
-    if klen < 5 || klen > 12 {
-        return .None
+    let ke = key_end
+    while ke > ks && (std.text.is_ascii_digit(v[ke - 1]) || is_word_sep(v[ke - 1])) {
+        ke -= 1
     }
-    // Compare lowercase key against: token(5), secret(6), apikey(6), passwd(6), api_key(7), password(8), access_token(12)
-    let first = ascii_lower_byte(v[start])
-    if klen == 5 && first == 116 {
-        // token
-        if ascii_lower_byte(v[start+1]) == 111 && ascii_lower_byte(v[start+2]) == 107 && ascii_lower_byte(v[start+3]) == 101 && ascii_lower_byte(v[start+4]) == 110 {
-            return .Some(start)
+    for word in KEY_SUFFIXES {
+        if find_key_suffix(v, ks, ke, word) is .Some(at) {
+            if at > ks && is_word_start(v, ks, ke, at) {
+                ke = at
+                break
+            }
         }
-    } else if klen == 6 && first == 115 {
-        // secret
-        if ascii_lower_byte(v[start+1]) == 101 && ascii_lower_byte(v[start+2]) == 99 && ascii_lower_byte(v[start+3]) == 114 && ascii_lower_byte(v[start+4]) == 101 && ascii_lower_byte(v[start+5]) == 116 {
-            return .Some(start)
-        }
-    } else if klen == 6 && first == 97 {
-        // apikey
-        if ascii_lower_byte(v[start+1]) == 112 && ascii_lower_byte(v[start+2]) == 105 && ascii_lower_byte(v[start+3]) == 107 && ascii_lower_byte(v[start+4]) == 101 && ascii_lower_byte(v[start+5]) == 121 {
-            return .Some(start)
-        }
-    } else if klen == 6 && first == 112 {
-        // passwd
-        if ascii_lower_byte(v[start+1]) == 97 && ascii_lower_byte(v[start+2]) == 115 && ascii_lower_byte(v[start+3]) == 115 && ascii_lower_byte(v[start+4]) == 119 && ascii_lower_byte(v[start+5]) == 100 {
-            return .Some(start)
-        }
-    } else if klen == 7 && first == 97 {
-        // api_key
-        if ascii_lower_byte(v[start+1]) == 112 && ascii_lower_byte(v[start+2]) == 105 && ascii_lower_byte(v[start+3]) == 95 && ascii_lower_byte(v[start+4]) == 107 && ascii_lower_byte(v[start+5]) == 101 && ascii_lower_byte(v[start+6]) == 121 {
-            return .Some(start)
-        }
-    } else if klen == 8 && first == 112 {
-        // password
-        if ascii_lower_byte(v[start+1]) == 97 && ascii_lower_byte(v[start+2]) == 115 && ascii_lower_byte(v[start+3]) == 115 && ascii_lower_byte(v[start+4]) == 119 && ascii_lower_byte(v[start+5]) == 111 && ascii_lower_byte(v[start+6]) == 114 && ascii_lower_byte(v[start+7]) == 100 {
-            return .Some(start)
-        }
-    } else if klen == 12 && first == 97 {
-        // access_token
-        if ascii_lower_byte(v[start+1]) == 99 && ascii_lower_byte(v[start+2]) == 99 && ascii_lower_byte(v[start+3]) == 101 && ascii_lower_byte(v[start+4]) == 115 && ascii_lower_byte(v[start+5]) == 115 && ascii_lower_byte(v[start+6]) == 95 && ascii_lower_byte(v[start+7]) == 116 && ascii_lower_byte(v[start+8]) == 111 && ascii_lower_byte(v[start+9]) == 107 && ascii_lower_byte(v[start+10]) == 101 && ascii_lower_byte(v[start+11]) == 110 {
-            return .Some(start)
+    }
+    // db_pass is not a plural.
+    let plural = ke > ks + 1 && std.text.ascii_lower(v[ke - 1]) == 's' && std.text.ascii_lower(v[ke - 2]) != 's'
+    if plural { ke -= 1 }
+    if ke < ks + 3 {
+        return KeyInfo { kind: KeyKind.Plain, plural: plural }
+    }
+    let kind = builtin_key_kind(v, ks, ke)
+    let on = match kind {
+        KeyKind.Email => policy.redact_emails,
+        KeyKind.Header => policy.redact_bearer_tokens,
+        KeyKind.Password | KeyKind.Token => policy.redact_api_keys,
+        KeyKind.Plain | KeyKind.Allowed | KeyKind.Extra => true,
+    }
+    KeyInfo { kind: if on { kind } else { KeyKind.Plain }, plural: plural }
+}
+
+// Values that say nothing secret even under a secret-named key.
+priv fn is_harmless_value(v: [u8], from: u64, to: u64, key: KeyInfo) -> bool {
+    if from >= to || is_literal(v, from, to) { return true }
+    key.plural && all_digits(v, from, to)
+}
+
+// "unexpected token: identifier" and "secret: my-app-tls not found" are prose. Only the bare nouns
+// are doubtful; client_secret or x-api-key in front of a ':' always name a value.
+priv fn is_prose_key(v: [u8], ks: u64, ke: u64) -> bool {
+    for word in ["token", "secret", "credential", "credentials", "authorization", "cookie"] {
+        if std.bytes.eq_ignore_ascii_case(v, ks, ke, word) { return true }
+    }
+    false
+}
+
+priv fn is_plain_word(v: [u8], from: u64, to: u64) -> bool {
+    if to - from >= 20 { return false }
+    let i = from
+    while i < to {
+        if !std.text.is_ascii_lower(v[i]) && v[i] != '-' && v[i] != '.' { return false }
+        i += 1
+    }
+    true
+}
+
+// If an authentication scheme starts at `at`, return where its credentials start.
+priv fn skip_auth_scheme(v: [u8], at: u64) -> Option<u64> {
+    for scheme in ["bearer", "basic", "digest", "token", "negotiate", "apikey", "aws4-hmac-sha256"] {
+        let end = at + scheme.len()
+        if end < v.len() && is_blank(v[end]) && has_prefix_ci(v, at, scheme) {
+            while end < v.len() && is_blank(v[end]) {
+                end += 1
+            }
+            return .Some(end)
         }
     }
     .None
 }
 
-// Single-pass key=value secret redactor: scans once for '=' and checks the preceding key name.
-priv fn redact_kv_secrets(s: str, replacement: str) -> str {
-    let bytes = std.bytes.of_str(s)
-    let v = bytes.view_of()
+priv fn line_end(v: [u8], from: u64) -> u64 {
+    let i = from
+    while i < v.len() && v[i] != '\n' && v[i] != '\r' {
+        i += 1
+    }
+    i
+}
+
+// End of the unquoted value at `from`. Cookie lists and multi-part auth schemes go beyond one word.
+priv fn unquoted_value_end(v: [u8], from: u64, scheme: u8, is_cookie: bool) -> u64 {
     let n = v.len()
-    let out = std.bytes.Bytes.with_capacity(n)
+    // Digest and AWS4-HMAC-SHA256 credentials are comma-separated parameter lists.
+    if scheme == 'd' || scheme == 'D' || scheme == 'A' {
+        return line_end(v, from)
+    }
+    let i = from
+    while true {
+        while i < n && is_value_char(v[i]) {
+            i += 1
+        }
+        if !is_cookie || i + 2 >= n || v[i] != ';' || v[i + 1] != ' ' || !is_value_char(v[i + 2]) {
+            return i
+        }
+        i += 2
+    }
+    i
+}
+
+// End of a quoted value opened by `depth` backslashes and `quote`. In a string that was JSON-escaped
+// again the quotes are \" and a quote inside the value is \\\", hence the modulo. An unclosed quote
+// (a truncated line) hides everything up to the end.
+priv fn quoted_value_end(v: [u8], from: u64, quote: u8, depth: u64) -> u64 {
+    let slashes: u64 = 0
+    let i = from
+    while i < v.len() {
+        if v[i] == '\\' {
+            slashes += 1
+        } else {
+            if v[i] == quote && slashes % (2 * (depth + 1)) == depth {
+                return i - depth
+            }
+            slashes = 0
+        }
+        i += 1
+    }
+    i
+}
+
+// The password in scheme://user:password@host. `at` is the ':' of "://".
+priv fn url_password(v: [u8], at: u64) -> Option<Hit> {
+    let from = at + 3
+    let end = from
+    let colon: Option<u64> = .None
+    let last_at: Option<u64> = .None
+    while end < v.len() && is_value_char(v[end]) && v[end] != '/' && v[end] != '?' && v[end] != '#' && v[end] != '<' {
+        if v[end] == '@' { last_at = .Some(end) }
+        end += 1
+    }
+    let .Some(host) = last_at else { return skip_to(from) }
+    // A user name that is itself an address (smtp://bob@corp.com:pw@host) is hidden too.
+    let i = from
+    let user_has_at = false
+    while i < host && colon.is_none() {
+        if v[i] == ':' { colon = .Some(i) }
+        if v[i] == '@' { user_has_at = true }
+        i += 1
+    }
+    let .Some(c) = colon else { return skip_to(from) }
+    if c + 1 == host { return skip_to(from) }
+    .Some(Hit { from: if user_has_at { from } else { c + 1 }, to: host, next: host + 1 })
+}
+
+// The value that belongs to the key in front of the ':' or '=' at `sep`.
+priv fn keyed_value(v: [u8], lo: u64, sep: u64, policy: chvein.model.RedactPolicy) -> Option<Hit> {
+    let n = v.len()
+    if v[sep] == ':' && sep + 2 < n && v[sep + 1] == '/' && v[sep + 2] == '/' {
+        return if policy.redact_api_keys { url_password(v, sep) } else { .None }
+    }
+    // Key, read backwards: password= "password": \"password\": user[password]= password =
+    let ke = sep
+    while ke > lo && is_blank(v[ke - 1]) {
+        ke -= 1
+    }
+    let key_quoted = ke > lo && is_quote(v[ke - 1])
+    if key_quoted {
+        ke -= 1
+        while ke > lo && v[ke - 1] == '\\' {
+            ke -= 1
+        }
+    } else if ke > lo && v[ke - 1] == ']' {
+        ke -= 1
+    }
+    let ks = ke
+    while ks > lo && is_key_char(v[ks - 1]) {
+        ks -= 1
+    }
+    if ke < ks + 3 { return .None }
+    let key = classify_key(v, ks, ke, policy)
+    if key.kind == KeyKind.Plain || key.kind == KeyKind.Email { return .None }
+
+    // Value: after "=>", ":=" and blanks. "::" and "==" are code, not assignments.
+    let p = sep + 1
+    if p < n && ((v[sep] == '=' && v[p] == '>') || (v[sep] == ':' && v[p] == '=')) { p += 1 }
+    if p < n && v[p] == v[sep] { return .None }
+    let first = p
+    while p < n && is_blank(v[p]) {
+        p += 1
+    }
+    let spaced = p > first
+    let depth: u64 = 0
+    while p + depth < n && v[p + depth] == '\\' {
+        depth += 1
+    }
+    if p + depth < n && is_quote(v[p + depth]) {
+        let from = p + depth + 1
+        let to = quoted_value_end(v, from, v[p + depth], depth)
+        if key.kind == KeyKind.Allowed || is_harmless_value(v, from, to, key) { return skip_to(to) }
+        return .Some(Hit { from: from, to: to, next: to })
+    }
+
+    let from = p
+    let scheme: u8 = 0
+    if skip_auth_scheme(v, p) is .Some(cred) {
+        scheme = v[p]
+        from = cred
+    }
+    if from >= n { return .None }
+    // These come before the search for the value's end: a line of repeated "token:[" would otherwise
+    // rescan its own tail every time.
+    if key.kind != KeyKind.Allowed {
+        // Nested values, and text that is masked already.
+        if v[sep] == ':' && (v[from] == '{' || v[from] == '[') { return .None }
+        if policy.replacement.len() > 0 && std.bytes.starts_with(v[from..n], policy.replacement) { return .None }
+        // arn:aws:secretsmanager:eu-west-1:1:secret:name is a path, not a key with a value.
+        if v[sep] == ':' && !key_quoted && !spaced && ks > 0 && v[ks - 1] == ':' { return .None }
+        // PWD and OLDPWD hold the working directory.
+        if v[from] == '/' && find_key_suffix(v, ks, ke, "pwd").is_some() { return .None }
+    }
+    let to = unquoted_value_end(v, from, scheme, find_key_suffix(v, ks, ke, "cookie").is_some())
+    if key.kind == KeyKind.Allowed || is_harmless_value(v, from, to, key) { return skip_to(to) }
+    let prose = v[sep] == ':' && spaced && !key_quoted && scheme == 0 && key.kind != KeyKind.Extra && is_prose_key(v, ks, ke)
+    if prose && is_plain_word(v, from, to) { return .None }
+    .Some(Hit { from: from, to: to, next: to })
+}
+
+// The address around the '@' at `at`.
+priv fn email_around(v: [u8], lo: u64, at: u64) -> Option<Hit> {
+    let from = at
+    while from > lo && is_email_char(v[from - 1]) {
+        from -= 1
+    }
+    while from < at && v[from] == '.' {
+        from += 1
+    }
+    if from == at { return .None }
+    let to = at + 1
+    while to < v.len() && is_email_char(v[to]) {
+        to += 1
+    }
+    while to > at + 1 && !is_alnum(v[to - 1]) {
+        to -= 1
+    }
+    // The last label must be alphabetic: express@4.18.2 is a package, not an address.
+    let tld = to
+    while tld > at + 1 && std.text.is_ascii_alpha(v[tld - 1]) {
+        tld -= 1
+    }
+    if to < tld + 2 || tld < at + 3 || v[tld - 1] != '.' { return skip_to(to) }
+    // pkg@4.17.21.tgz and icon@2x.png are files; bob@163.com is a real provider.
+    let dots: u64 = 0
+    let numeric = true
+    let i = at + 1
+    while i < tld - 1 {
+        if v[i] == '.' { dots += 1 } else if !std.text.is_ascii_digit(v[i]) { numeric = false }
+        i += 1
+    }
+    if numeric && dots > 0 { return skip_to(to) }
+    if tld == at + 4 && std.text.is_ascii_digit(v[at + 1]) && v[at + 2] == 'x' { return skip_to(to) }
+    // git@github.com:org/repo and ssh://user@host name a login, not a mailbox.
+    if at - from == 3 && std.bytes.eq_ignore_ascii_case(v, from, at, "git") { return skip_to(to) }
+    if from >= 3 && v[from - 1] == '/' && v[from - 2] == '/' && v[from - 3] == ':' { return skip_to(to) }
+    .Some(Hit { from: from, to: to, next: to })
+}
+
+priv fn run_end(v: [u8], from: u64) -> u64 {
+    let i = from
+    while i < v.len() && is_token_char(v[i]) {
+        i += 1
+    }
+    i
+}
+
+// Random-looking: has a digit, and is long or has 12 letters and digits in a row. Tells
+// sk-1234567890abcdef from sk-learn-pipeline-v2.
+priv fn looks_random(v: [u8], from: u64, to: u64) -> bool {
+    let digits = false
+    let run: u64 = 0
+    let run_digit = false
+    let i = from
+    while i < to {
+        if is_alnum(v[i]) {
+            run += 1
+            if std.text.is_ascii_digit(v[i]) {
+                digits = true
+                run_digit = true
+            }
+            if run >= 12 && run_digit { return true }
+        } else {
+            run = 0
+            run_digit = false
+        }
+        i += 1
+    }
+    digits && to - from >= 40
+}
+
+// `prefix` followed by at least `min` token characters, at least one a digit unless it is long.
+priv fn prefixed_token(v: [u8], at: u64, prefix: str, min: u64) -> Option<Hit> {
+    if !std.bytes.starts_with(v[at..v.len()], prefix) { return .None }
+    let from = at + prefix.len()
+    let to = run_end(v, from)
+    if to < from + min { return skip_to(to) }
+    if to < from + 16 {
+        let i = from
+        while i < to && !std.text.is_ascii_digit(v[i]) {
+            i += 1
+        }
+        if i == to { return skip_to(to) }
+    }
+    .Some(Hit { from: at, to: to, next: to })
+}
+
+// AWS access key ID: AKIA or ASIA and 16 upper-case letters or digits.
+priv fn aws_key_id(v: [u8], at: u64) -> Option<Hit> {
+    let end = at + 20
+    if end > v.len() || (end < v.len() && is_alnum(v[end])) { return .None }
+    let i = at + 4
+    while i < end {
+        if !std.text.is_ascii_upper(v[i]) && !std.text.is_ascii_digit(v[i]) { return .None }
+        i += 1
+    }
+    .Some(Hit { from: at, to: end, next: end })
+}
+
+// header.payload[.signature], where header and payload are base64url JSON objects ("eyJ").
+priv fn jwt(v: [u8], at: u64) -> Option<Hit> {
+    if !std.bytes.starts_with(v[at..v.len()], "eyJ") { return .None }
+    let dot = run_end(v, at)
+    if dot < at + 8 || dot + 1 >= v.len() || v[dot] != '.' { return skip_to(dot) }
+    let to = run_end(v, dot + 1)
+    let has_sig = to < v.len() && v[to] == '.'
+    if to < dot + 4 || (!has_sig && !std.bytes.starts_with(v[dot + 1..v.len()], "eyJ")) { return skip_to(to) }
+    while to + 1 < v.len() && v[to] == '.' && is_token_char(v[to + 1]) {
+        to = run_end(v, to + 1)
+    }
+    .Some(Hit { from: at, to: to, next: to })
+}
+
+// "Bearer <token>" and "Basic <base64>" in any case. The scheme stays readable.
+priv fn auth_credential(v: [u8], at: u64) -> Option<Hit> {
+    let is_bearer = has_prefix_ci(v, at, "bearer ")
+    if !is_bearer && !has_prefix_ci(v, at, "basic ") { return .None }
+    let from = at + (if is_bearer { 7 } else { 6 })
+    while from < v.len() && v[from] == ' ' {
+        from += 1
+    }
+    let to = from
+    let digit = false
+    let humps = false
+    while to < v.len() && is_credential_char(v[to]) {
+        if std.text.is_ascii_digit(v[to]) { digit = true }
+        if to > from && std.text.is_ascii_upper(v[to]) { humps = true }
+        to += 1
+    }
+    let pad = to
+    while pad < v.len() && v[pad] == '=' {
+        pad += 1
+    }
+    // Bearer error_description="..." is a challenge parameter.
+    if pad > to && pad < v.len() && is_quote(v[pad]) { return .None }
+    while to > from && pad == to && v[to - 1] == '.' {
+        to -= 1
+        pad = to
+    }
+    let len = pad - from
+    // "basic authentication failed", "Bearer credentials missing": words, not credentials.
+    let random = digit || humps || pad > to
+    let secret = if is_bearer { (len >= 6 && random) || (len >= 8 && !is_auth_word(v, from, to)) } else { len >= 8 && random }
+    if !secret { return .None }
+    .Some(Hit { from: from, to: pad, next: pad })
+}
+
+priv fn is_auth_word(v: [u8], from: u64, to: u64) -> bool {
+    for w in ["authentication", "authorization", "authenticated", "authorized", "credential", "credentials", "validation", "required", "challenge", "provided"] {
+        if std.bytes.eq_ignore_ascii_case(v, from, to, w) { return true }
+    }
+    false
+}
+
+priv fn known_token(v: [u8], at: u64, policy: chvein.model.RedactPolicy) -> Option<Hit> {
+    let b = v[at]
+    if b == 'b' || b == 'B' {
+        return if policy.redact_bearer_tokens { auth_credential(v, at) } else { .None }
+    }
+    if b == 'e' {
+        return if policy.redact_bearer_tokens { jwt(v, at) } else { .None }
+    }
+    if !policy.redact_api_keys || at + 8 > v.len() { return .None }
+    let c = v[at + 1]
+    if b == 's' && c == 'k' {
+        if v[at + 2] == '-' {
+            let to = run_end(v, at + 3)
+            return if to >= at + 15 && looks_random(v, at + 3, to) { .Some(Hit { from: at, to: to, next: to }) } else { skip_to(to) }
+        }
+        let live = prefixed_token(v, at, "sk_live_", 5)
+        return if live.is_some() { live } else { prefixed_token(v, at, "sk_test_", 5) }
+    }
+    if b == 'r' && c == 'k' {
+        let live = prefixed_token(v, at, "rk_live_", 5)
+        return if live.is_some() { live } else { prefixed_token(v, at, "rk_test_", 5) }
+    }
+    if b == 'g' && c == 'h' && v[at + 3] == '_' && (v[at + 2] == 'p' || v[at + 2] == 'o' || v[at + 2] == 'u' || v[at + 2] == 's' || v[at + 2] == 'r') {
+        return prefixed_token(v, at, "gh", 14)
+    }
+    if b == 'g' && c == 'i' { return prefixed_token(v, at, "github_pat_", 12) }
+    if b == 'g' && c == 'l' { return prefixed_token(v, at, "glpat-", 12) }
+    if b == 'x' && c == 'o' && v[at + 2] == 'x' && v[at + 4] == '-' { return prefixed_token(v, at, "xox", 10) }
+    if b == 'A' && c == 'I' { return prefixed_token(v, at, "AIza", 20) }
+    if b == 'A' && v[at + 2] == 'I' && v[at + 3] == 'A' && (c == 'K' || c == 'S') { return aws_key_id(v, at) }
+    .None
+}
+
+// A word starts at `at`. "\nsk-..." inside a JSON-escaped string counts as well.
+priv fn starts_word(v: [u8], at: u64) -> bool {
+    if at == 0 { return true }
+    let prev = v[at - 1]
+    if !is_alnum(prev) { return true }
+    at >= 2 && v[at - 2] == '\\' && (prev == 'n' || prev == 't' || prev == 'r')
+}
+
+// Append the masked form of `v` to `out`. If nothing matched, append nothing and return false.
+priv fn mask_into(v: [u8], policy: chvein.model.RedactPolicy, mut out: std.bytes.Bytes) -> bool {
+    let n = v.len()
+    // v[..done] is already in `out`, or needs no change if there was no hit yet.
+    let done: u64 = 0
+    let lo: u64 = 0
     let changed = false
     let i: u64 = 0
     while i < n {
-        if v[i] == 61 && i + 1 < n {
-            if match_secret_key_before_eq(v, i) is .Some(_) {
-                let val_start = i + 1
-                let j = val_start
-                while j < n && is_kv_val_char(v[j]) {
-                    j += 1
-                }
-                if j > val_start {
-                    out.push_byte(61)
-                    out.push_str(replacement)
-                    changed = true
-                    i = j
-                    continue
-                }
-            }
+        let hit: Option<Hit> = match v[i] {
+            ':' | '=' => keyed_value(v, lo, i, policy),
+            '@' => if policy.redact_emails { email_around(v, lo, i) } else { .None },
+            'b' | 'B' | 'e' | 's' | 'r' | 'g' | 'x' | 'A' => if starts_word(v, i) { known_token(v, i, policy) } else { .None },
+            _ => .None,
         }
-        out.push_byte(v[i])
-        i += 1
+        let .Some(h) = hit else {
+            i += 1
+            continue
+        }
+        if h.to > h.from {
+            if !changed {
+                out.reserve(n + policy.replacement.len())
+                changed = true
+            }
+            out.push_bytes(v[done..h.from])
+            out.push_str(policy.replacement)
+            done = h.to
+            lo = h.to
+        }
+        i = if h.next > i { h.next } else { i + 1 }
     }
-    if !changed {
-        return s.clone()
-    }
-    out.to_str() ?? s.clone()
+    if changed { out.push_bytes(v[done..n]) }
+    changed
+}
+
+priv fn is_off(policy: chvein.model.RedactPolicy) -> bool {
+    !policy.redact_emails && !policy.redact_bearer_tokens && !policy.redact_api_keys && policy.extra_keys.len() == 0
+}
+
+// Mask secrets in free text. Hands a clean string back as it came, without copying.
+pub fn redact_owned(move input: str, policy: chvein.model.RedactPolicy) -> str {
+    if is_off(policy) { return input }
+    let out = std.bytes.Bytes.new()
+    if !mask_into(input, policy, mut out) { return input }
+    // Cuts are always at ASCII bytes, so this cannot fail; if it did, hide everything.
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => policy.replacement.clone() }
 }
 
 pub fn redact_text(input: str, policy: chvein.model.RedactPolicy) -> str {
-    let cur = input.clone()
-    if policy.redact_emails {
-        cur = redact_emails(cur, policy.replacement)
-    }
-    if policy.redact_bearer_tokens {
-        cur = redact_prefix_token(cur, "Bearer ", true, 8, policy.replacement)
-    }
-    if policy.redact_api_keys {
-        cur = redact_prefix_token(cur, "sk-", false, 12, policy.replacement)
-        cur = redact_prefix_token(cur, "ghp_", false, 12, policy.replacement)
-        if cur.contains("=") {
-            cur = redact_kv_secrets(cur, policy.replacement)
-        }
-    }
-    cur
+    redact_owned(input.clone(), policy)
 }
 
-priv fn is_sensitive_attr_key(key: str) -> bool {
-    let lower = std.text.ascii_lower_str(key)
-    lower.contains("email") || lower.contains("password") || lower.contains("token")
-        || lower.contains("secret") || lower.contains("api_key") || lower.contains("apikey")
-        || lower.contains("ssn") || lower.contains("card")
+// The same for bytes that may not be UTF-8, such as malformed input lines. Appends to `out`.
+pub fn redact_bytes(input: [u8], policy: chvein.model.RedactPolicy, mut out: std.bytes.Bytes) {
+    if is_off(policy) || !mask_into(input, policy, mut out) {
+        out.push_bytes(input)
+    }
 }
 
-// Redact one attribute value: sensitive keys are masked whole, other values go through redact_text.
+// Whether everything stored under `key` is masked, for callers that hold a structured value.
+pub fn is_secret_key(key: str, policy: chvein.model.RedactPolicy) -> bool {
+    let kind = classify_key(key, 0, key.len(), policy).kind
+    kind != KeyKind.Plain && kind != KeyKind.Allowed
+}
+
+// Mask one attribute value: whole if the key names a secret, else like any other text.
 pub fn redact_attr_value(key: str, value: str, policy: chvein.model.RedactPolicy) -> str {
-    if !(policy.redact_emails || policy.redact_bearer_tokens || policy.redact_api_keys) {
-        return value.clone()
-    }
-    if is_sensitive_attr_key(key) && value.len() > 0 {
-        return policy.replacement.clone()
+    if value.len() == 0 || is_off(policy) { return value.clone() }
+    let info = classify_key(key, 0, key.len(), policy)
+    if info.kind == KeyKind.Allowed { return value.clone() }
+    if info.kind != KeyKind.Plain {
+        let is_dir = value.starts_with("/") && find_key_suffix(key, 0, key.len(), "pwd").is_some()
+        return if is_dir || is_harmless_value(value, 0, value.len(), info) { value.clone() } else { policy.replacement.clone() }
     }
     redact_text(value, policy)
 }

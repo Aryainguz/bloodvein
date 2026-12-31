@@ -65,7 +65,7 @@ test "parse, redact, and map to ClickStackLog" {
     let parsed = parse_line(line, policy)?
     let log = parsed.log
 
-    assert log.Timestamp == 1767150000000
+    assert log.Timestamp == 1767150000000000000
     assert log.SeverityText == "ERROR"
     assert log.SeverityNumber == 17
     assert log.ServiceName == "api-gateway"
@@ -215,7 +215,7 @@ test "NDJSON optional fields use defaults and records without content are reject
         assert log.Body == "hello"
 
         let other = parse_line("{\"ts\":1767150000000,\"level\":\"error\",\"msg\":\"partial\",\"extra\":true}", policy)?
-        assert other.log.Timestamp == 1767150000000
+        assert other.log.Timestamp == 1767150000000000000
         assert other.log.SeverityText == "ERROR"
         assert attr(other, "extra") == "true"
 

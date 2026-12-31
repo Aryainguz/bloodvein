@@ -44,13 +44,6 @@ priv struct JsonField {
     pub raw: [u8],
 }
 
-// `raw` is the number as written; the compact schema stores integers unchanged.
-@derive(Copy)
-priv struct LogTime {
-    pub raw: i64,
-    pub ns: i64,
-}
-
 // Docker splits longer output into json-file records of this many bytes, all but the last without a newline.
 const DOCKER_SPLIT_BYTES: u64 = 16384
 
@@ -109,7 +102,7 @@ priv fn parse_json_object(
     }
 }
 
-priv fn complete_record(move raw: RawLog, t: LogTime, policy: chvein.model.RedactPolicy) -> ParsedLog {
+priv fn complete_record(move raw: RawLog, ts_ns: i64, policy: chvein.model.RedactPolicy) -> ParsedLog {
     let sev = chvein.model.parse_severity(raw.level)
     let attrs: Vec<chvein.model.KvPair> = [chvein.model.KvPair {
         key: "user_email",
@@ -117,7 +110,7 @@ priv fn complete_record(move raw: RawLog, t: LogTime, policy: chvein.model.Redac
     }]
     ParsedLog {
         log: chvein.model.ClickStackLog {
-            Timestamp: t.raw,
+            Timestamp: ts_ns,
             SeverityText: chvein.model.severity_text(sev),
             SeverityNumber: chvein.model.severity_number(sev),
             ServiceName: raw.service,
@@ -129,7 +122,7 @@ priv fn complete_record(move raw: RawLog, t: LogTime, policy: chvein.model.Redac
             Body: redact_text(raw.msg, policy),
             LogAttributes: "",
         },
-        ts_ns: t.ns,
+        ts_ns: ts_ns,
         attrs: attrs,
     }
 }
@@ -238,7 +231,7 @@ priv fn docker_frame(fields: Vec<JsonField>, policy: chvein.model.RedactPolicy) 
         }
         if f.key == "time" {
             if parse_time(f)? is .Some(t) {
-                ts_ns = .Some(t.ns)
+                ts_ns = .Some(t)
                 continue
             }
         } else if f.key != "attrs" {
@@ -344,7 +337,7 @@ priv fn object_record(
     let time = NO_PICK
     let level = NO_PICK
     let service = NO_PICK
-    let when: Option<LogTime> = .None
+    let when: Option<i64> = .None
     let sev = chvein.model.Severity.Info
     let service_name = ""
     let trace_id = ""
@@ -444,13 +437,10 @@ priv fn object_record(
             attrs.push(attribute(fields[i], policy)?)
         }
     }
-    let t = when ?? {
-        let ns = outer_ts ?? std.sys.Clock.wall().ns
-        LogTime { raw: ns, ns: ns }
-    }
+    let ts_ns = when ?? outer_ts ?? std.sys.Clock.wall().ns
     .Some(ParsedLog {
         log: chvein.model.ClickStackLog {
-            Timestamp: t.raw,
+            Timestamp: ts_ns,
             SeverityText: chvein.model.severity_text(sev),
             SeverityNumber: chvein.model.severity_number(sev),
             ServiceName: service_name,
@@ -462,7 +452,7 @@ priv fn object_record(
             Body: body,
             LogAttributes: "",
         },
-        ts_ns: t.ns,
+        ts_ns: ts_ns,
         attrs: attrs,
     })
 }
@@ -565,7 +555,7 @@ priv fn parse_whole(f: JsonField) -> Option<(i64, bool)> fails { std.json.Bad } 
     .Some(((if x < 0.0 { x - 0.5 } else { x + 0.5 }).to_i64(), false))
 }
 
-priv fn parse_time(f: JsonField) -> Option<LogTime> fails { std.json.Bad } {
+priv fn parse_time(f: JsonField) -> Option<i64> fails { std.json.Bad } {
     if f.kind != std.json.Kind.Str && f.kind != std.json.Kind.Number {
         return .None
     }
@@ -576,14 +566,14 @@ priv fn parse_time(f: JsonField) -> Option<LogTime> fails { std.json.Bad } {
     if f.kind == std.json.Kind.Str { date_time(text) } else { .None }
 }
 
-priv fn epoch_time(ts: i64) -> Option<LogTime> {
+priv fn epoch_time(ts: i64) -> Option<i64> {
     // The model answers 0 for a time it cannot represent.
     let ns = chvein.model.normalize_timestamp_ns(ts)
-    if ns > 0 { .Some(LogTime { raw: ts, ns: ns }) } else { .None }
+    if ns > 0 { .Some(ns) } else { .None }
 }
 
 // A Unix time in any unit, with an optional fraction read digit by digit (an f64 loses microseconds).
-priv fn decimal_time(text: str) -> Option<LogTime> {
+priv fn decimal_time(text: str) -> Option<i64> {
     let b: [u8] = text
     let n = b.len()
     let dot = std.bytes.find_byte(b, 0, n, 46)
@@ -606,16 +596,15 @@ priv fn decimal_time(text: str) -> Option<LogTime> {
         let at = dot + k
         frac = frac * 10 + (if at < n { (b[at] - 48).to_i64() } else { 0 })
     }
-    let part = (frac * (t.ns / whole)) / 1000000000
-    if part > std.i64.MAX - t.ns {
+    let part = (frac * (t / whole)) / 1000000000
+    if part > std.i64.MAX - t {
         return .None
     }
-    let ns = t.ns + part
-    .Some(LogTime { raw: ns, ns: ns })
+    .Some(t + part)
 }
 
 // Seconds written like 1.7671704e9.
-priv fn exponent_time(text: str) -> Option<LogTime> {
+priv fn exponent_time(text: str) -> Option<i64> {
     if text.len() == 0 || text.byte(0) < 48 || text.byte(0) > 57 {
         return .None
     }
@@ -623,13 +612,12 @@ priv fn exponent_time(text: str) -> Option<LogTime> {
     if !(x > 0.0 && x < 9223372036.0) {
         return .None
     }
-    let ns = (x * 1000000000.0).to_i64()
-    .Some(LogTime { raw: ns, ns: ns })
+    .Some((x * 1000000000.0).to_i64())
 }
 
 // RFC 3339, and the close relatives loggers write: a space for the T, a comma before the
 // fraction (logback), +0000 or no offset at all (read as UTC), and nginx's $time_local.
-priv fn date_time(text: str) -> Option<LogTime> {
+priv fn date_time(text: str) -> Option<i64> {
     let b: [u8] = text
     let n = b.len()
     // Slicing below must not cut a multi-byte character.
@@ -663,5 +651,5 @@ priv fn date_time(text: str) -> Option<LogTime> {
     let t = std.time.parse_rfc3339("${text[0..10]}T${text[11..19]}$fraction$offset") catch {
         std.Malformed { .. } => return .None,
     }
-    .Some(LogTime { raw: t.ns, ns: t.ns })
+    .Some(t.ns)
 }

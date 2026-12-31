@@ -586,7 +586,7 @@ pub fn poll_tail_files_shared(
     }
 }
 
-priv linear struct ShardedVeinHandler {
+priv linear struct ShardedChveinHandler {
     pub state: std.sync.Shared<std.sync.Mutex<ServiceState>>,
     pub batch_tx: std.sync.Sink<ServeBatch>,
     pub filter: chvein.pipe.CompiledFilter,
@@ -597,7 +597,7 @@ priv linear struct ShardedVeinHandler {
     pub max_queue_rows: u64,
 }
 
-impl http.Handler for ShardedVeinHandler {
+impl http.Handler for ShardedChveinHandler {
     fn check_head(mut h: Self, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
         if head.content_length > h.max_body_bytes {
             let msg = std.bytes.of_str("{\"error\":\"payload too large\"}\n")
@@ -843,13 +843,13 @@ pub fn run_serve_with_signals(
 
         let borrowed = shards.borrowed()
         let srv_res = try {
-            http.serve_sharded_until<ShardedVeinHandler>(
+            http.serve_sharded_until<ShardedChveinHandler>(
                 borrowed.view_of(),
                 stop_atom,
                 25,
-                |_shard_id: u64| -> ShardedVeinHandler {
+                |_shard_id: u64| -> ShardedChveinHandler {
                     let cf = chvein.pipe.compile_filter_or_default(fcfg_copy)
-                    ShardedVeinHandler {
+                    ShardedChveinHandler {
                         state: shared.share(),
                         batch_tx: std.sync.Channel.sink(batch_ch),
                         filter: cf,
@@ -860,8 +860,8 @@ pub fn run_serve_with_signals(
                         max_queue_rows: max_queue,
                     }
                 },
-                |move h: ShardedVeinHandler| {
-                    let ShardedVeinHandler { state: hs, batch_tx: htx, filter: _, policy: _, format: _, schema: _, max_body_bytes: _, max_queue_rows: _ } = h
+                |move h: ShardedChveinHandler| {
+                    let ShardedChveinHandler { state: hs, batch_tx: htx, filter: _, policy: _, format: _, schema: _, max_body_bytes: _, max_queue_rows: _ } = h
                     std.sync.Shared.release_mutex(move hs)
                     std.sync.Sink.release(move htx)
                 },

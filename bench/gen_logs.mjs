@@ -1,5 +1,7 @@
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
-const out = process.argv[2] || "/workspace/vein/bench/logs_1m.ndjson";
+const out = process.argv[2] || join(dirname(fileURLToPath(import.meta.url)), "logs_1m.ndjson");
 const N = Number(process.argv[3] || 1000000);
 const services = ["api-gateway", "auth-svc", "billing-svc", "clickstack-ingest", "search-svc", "checkout-svc", "notif-svc", "worker-pool"];
 const paths = ["/api/v1/events", "/api/v1/query", "/api/v1/users/me", "/api/v1/checkout", "/api/v1/ingest/otlp", "/healthz", "/api/v1/search", "/api/v1/webhooks"];

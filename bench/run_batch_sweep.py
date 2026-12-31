@@ -33,7 +33,7 @@ for batch in [10_000, 50_000, 100_000]:
         for _ in range(3):
             ch_exec(f"TRUNCATE TABLE {_BENCH_DB}.otel_logs")
             w, c, r, out = run_measured([
-                _os.path.join(_ROOT_DIR, "bin", "chchvein-native"), "ship", _os.path.join(_BENCH_DIR, "logs_1m.ndjson"),
+                _os.path.join(_ROOT_DIR, "bin", "chvein-native"), "ship", _os.path.join(_BENCH_DIR, "logs_1m.ndjson"),
                 "--endpoint", CH, "--database", _BENCH_DB, "--table", "otel_logs", "--schema", "compact",
                 "--batch-rows", str(batch), "--batch-bytes", "67108864",
                 "--format", fmt, "--compression", comp,

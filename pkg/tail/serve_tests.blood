@@ -69,7 +69,7 @@ test "chvein serve live file tailer follows appends and file rotation without lo
     provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, chvein.sink.FakeSink(0, 200) } {
         std.sys.Fs.make_dir_all("/var/log")?
         let log_path = "/var/log/app.ndjson"
-        let ckpt_path = "/var/lib/vein/state.ckpt"
+        let ckpt_path = "/var/lib/chvein/state.ckpt"
         let cfg = chvein.model.default_serve_config()
         cfg.tail_files = [log_path.clone()]
         cfg.checkpoint_path = ckpt_path

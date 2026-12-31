@@ -41,7 +41,7 @@ for mode in ["dry-run", "live-ch"]:
             if mode == "live-ch":
                 ch(f"TRUNCATE TABLE {_BENCH_DB}.otel_logs")
             cmd = [
-                _os.path.join(_ROOT_DIR, "bin", "chchvein-native"), "ship", _os.path.join(_BENCH_DIR, "logs_1m.ndjson"),
+                _os.path.join(_ROOT_DIR, "bin", "chvein-native"), "ship", _os.path.join(_BENCH_DIR, "logs_1m.ndjson"),
                 "--endpoint", CH, "--database", _BENCH_DB, "--table", "otel_logs", "--schema", "compact",
                 "--format", "rowbinary", "--compression", "lz4",
                 "--batch-rows", "100000", "--batch-bytes", "67108864",
@@ -255,30 +255,30 @@ for scale_label, num_reqs in [("100k", 100), ("1M", 1000)]:
 
     otlp_results.append(bench_otlp_collector(
         "chvein serve (RowBinary+LZ4, PII redact)",
-        "bench_otlp_vein", 14318,
+        "bench_otlp_chvein", 14318,
         [
-            _os.path.join(_ROOT_DIR, "bin", "chchvein-native"), "serve",
+            _os.path.join(_ROOT_DIR, "bin", "chvein-native"), "serve",
             "--listen", "127.0.0.1:14318",
             "--endpoint", CH, "--database", _BENCH_DB, "--table", "bench_otlp_chvein",
             "--schema", "clickstack", "--format", "rowbinary", "--compression", "lz4",
             "--batch-rows", "50000", "--batch-bytes", "33554432", "--flush-ms", "200", "--create-table",
         ],
-        _os.path.join(_ROOT_DIR, "bin", "chchvein-native"),
+        _os.path.join(_ROOT_DIR, "bin", "chvein-native"),
         payloads, total_rows,
         health_url="http://127.0.0.1:14318/healthz",
     ))
 
     otlp_results.append(bench_otlp_collector(
         "chvein serve (RowBinary+LZ4, no-redact)",
-        "bench_otlp_vein_nr", 14319,
+        "bench_otlp_chvein_nr", 14319,
         [
-            _os.path.join(_ROOT_DIR, "bin", "chchvein-native"), "serve",
+            _os.path.join(_ROOT_DIR, "bin", "chvein-native"), "serve",
             "--listen", "127.0.0.1:14319",
             "--endpoint", CH, "--database", _BENCH_DB, "--table", "bench_otlp_chvein_nr",
             "--schema", "clickstack", "--format", "rowbinary", "--compression", "lz4",
             "--batch-rows", "50000", "--batch-bytes", "33554432", "--flush-ms", "200", "--create-table", "--no-redact",
         ],
-        _os.path.join(_ROOT_DIR, "bin", "chchvein-native"),
+        _os.path.join(_ROOT_DIR, "bin", "chvein-native"),
         payloads, total_rows,
         health_url="http://127.0.0.1:14319/healthz",
     ))

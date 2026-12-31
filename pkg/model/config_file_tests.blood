@@ -1,7 +1,7 @@
 namespace chvein.model
 
 test "parse_toml_config parses full chvein.toml and validates cleanly" {
-    let toml = "[server]\nhost = \"127.0.0.1\"\nport = 4318\nmax_queue_rows = 100000\ncreate_table = true\n\n[clickhouse]\nendpoint = \"http://127.0.0.1:18123\"\ndatabase = \"default\"\ntable = \"otel_logs\"\n\n[batch]\nmax_rows = 50000\nformat = \"rowbinary\"\ncompression = \"lz4\"\nschema = \"clickstack\"\n\n[filter]\nmin_status = 400\nmin_severity = \"error\"\nmatch_any = true\n\n[tail]\nfiles = [\"/var/log/a.ndjson\", \"/var/log/b.ndjson\"]\ncheckpoint_path = \"/tmp/vein.ckpt\"\n"
+    let toml = "[server]\nhost = \"127.0.0.1\"\nport = 4318\nmax_queue_rows = 100000\ncreate_table = true\n\n[clickhouse]\nendpoint = \"http://127.0.0.1:18123\"\ndatabase = \"default\"\ntable = \"otel_logs\"\n\n[batch]\nmax_rows = 50000\nformat = \"rowbinary\"\ncompression = \"lz4\"\nschema = \"clickstack\"\n\n[filter]\nmin_status = 400\nmin_severity = \"error\"\nmatch_any = true\n\n[tail]\nfiles = [\"/var/log/a.ndjson\", \"/var/log/b.ndjson\"]\ncheckpoint_path = \"/tmp/chvein.ckpt\"\n"
     let cfg = parse_toml_config(toml)?
     validate_serve_config(cfg)?
     assert cfg.host == "127.0.0.1"

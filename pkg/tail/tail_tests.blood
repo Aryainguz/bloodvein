@@ -3,7 +3,7 @@ namespace chvein.tail
 test "file tailer checkpoints offset and never double-ships on restart" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, chvein.sink.FakeSink(0, 200) } {
         let log_path = "/var/log/app.ndjson"
-        let ckpt = "/var/lib/vein/offsets.json"
+        let ckpt = "/var/lib/chvein/offsets.json"
         let l1 = "{\"ts\":1,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t1\",\"status\":500,\"latency_ms\":100,\"user_email\":\"a@b.io\",\"path\":\"/a\",\"msg\":\"err1\"}\n"
         let l2 = "{\"ts\":2,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t2\",\"status\":502,\"latency_ms\":200,\"user_email\":\"c@d.io\",\"path\":\"/b\",\"msg\":\"err2\"}\n"
         std.sys.Fs.make_dir_all("/var/log")?
@@ -38,7 +38,7 @@ test "file tailer checkpoints offset and never double-ships on restart" {
 test "file rotation and truncation resets offset cleanly without losing new logs" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, chvein.sink.FakeSink(0, 200) } {
         let log_path = "/var/log/rot.ndjson"
-        let ckpt = "/var/lib/vein/rot.json"
+        let ckpt = "/var/lib/chvein/rot.json"
         let l1 = "{\"ts\":1,\"level\":\"error\",\"service\":\"api\",\"trace_id\":\"t1\",\"status\":500,\"latency_ms\":100,\"user_email\":\"a@b.io\",\"path\":\"/a\",\"msg\":\"first\"}\n"
         std.sys.Fs.make_dir_all("/var/log")?
         std.sys.Fs.write(log_path, std.bytes.of_str("$l1$l1$l1"))?
@@ -65,7 +65,7 @@ test "file rotation and truncation resets offset cleanly without losing new logs
 test "mid-batch 503 outage recovers with zero data loss across multi-batch file" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, chvein.sink.FakeSink(2, 503) } {
         let log_path = "/var/log/burst.ndjson"
-        let ckpt = "/var/lib/vein/burst.json"
+        let ckpt = "/var/lib/chvein/burst.json"
         let line = "{\"ts\":10,\"level\":\"error\",\"service\":\"pay\",\"trace_id\":\"tr\",\"status\":500,\"latency_ms\":600,\"user_email\":\"u@x.io\",\"path\":\"/pay\",\"msg\":\"fail\"}\n"
         std.sys.Fs.make_dir_all("/var/log")?
         std.sys.Fs.write(log_path, std.bytes.of_str("$line$line$line$line"))?
@@ -89,7 +89,7 @@ test "mid-batch 503 outage recovers with zero data loss across multi-batch file"
 test "graceful SIGINT shutdown drains cleanly without panicking" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Signals.Test, chvein.sink.FakeSink(0, 200) } {
         let log_path = "/var/log/sig.ndjson"
-        let ckpt = "/var/lib/vein/sig.json"
+        let ckpt = "/var/lib/chvein/sig.json"
         let line = "{\"ts\":1,\"level\":\"error\",\"service\":\"s\",\"trace_id\":\"t\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.io\",\"path\":\"/\",\"msg\":\"m\"}\n"
         std.sys.Fs.make_dir_all("/var/log")?
         std.sys.Fs.write(log_path, std.bytes.of_str("$line$line"))?

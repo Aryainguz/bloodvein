@@ -433,7 +433,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* Signature Yellow Band — Why vein */}
+        {/* Signature Yellow Band — Why chvein */}
         <section className="ch-yellow-band" aria-label="Core architecture highlights">
           <div className="ch-container">
             <div className="ch-yellow-inner">

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Phase 3 Live ClickHouse 27.1 Benchmarks:
 1. Multi-core worker scaling (1, 2, 4, 8 workers) on 1M NDJSON logs (dry-run + live ClickHouse).
-2. Live OTLP/HTTP Protobuf + Gzip ingestion (100,000 logs into ClickStack otel_logs):
-   vein serve vs OpenTelemetry Collector Contrib 0.167.0 vs Vector 0.64.0 (ClickStack swap demo).
+2. Live OTLP/HTTP Protobuf + Gzip ingestion (100,000 and 1,000,000 logs into ClickStack otel_logs):
+   vein serve (sharded SO_REUSEPORT + pipelined flushers) vs OpenTelemetry Collector Contrib 0.167.0,
+   driven by identical 8-thread HTTP/1.1 keep-alive senders, 3-run median, row-count verified.
 """
-import concurrent.futures, csv, gzip, os, signal, statistics, struct, subprocess, time, urllib.request
+import concurrent.futures, csv, gzip, http.client, os, queue, signal, socket, statistics, struct, subprocess, time, urllib.request
 
 CH = "http://127.0.0.1:18123"
 
@@ -24,7 +25,7 @@ def run_measured(cmd):
     return (t1 - t0) * 1000.0, ru.ru_utime + ru.ru_stime, ru.ru_maxrss / 1024.0, out
 
 # --- PART 1: MULTI-CORE WORKER SCALING (1, 2, 4, 8) ---
-print("=== PART 1: MULTI-CORE WORKER SCALING (1M NDJSON, 208.23 MiB, 3-run median) ===")
+print("=== PART 1: MULTI-CORE WORKER SCALING (1M NDJSON, 208.23 MiB, 3-run median) ===", flush=True)
 scaling_rows = []
 for mode in ["dry-run", "live-ch"]:
     for w in [1, 2, 4, 8]:
@@ -57,16 +58,14 @@ for mode in ["dry-run", "live-ch"]:
             "peak_rss_mib": round(statistics.median(rsss), 1),
         }
         scaling_rows.append(rec)
-        print(f"  {mode:7s} workers={w}: med={rec['median_ms']:6.1f}ms ({rec['min_ms']}/{rec['max_ms']}) | {rec['rows_per_sec']:>9,} rows/s | {rec['mib_per_sec']:5.1f} MiB/s | CPU={rec['cpu_sec']}s | RSS={rec['peak_rss_mib']} MiB")
+        print(f"  {mode:7s} workers={w}: med={rec['median_ms']:6.1f}ms ({rec['min_ms']}/{rec['max_ms']}) | {rec['rows_per_sec']:>9,} rows/s | {rec['mib_per_sec']:5.1f} MiB/s | CPU={rec['cpu_sec']}s | RSS={rec['peak_rss_mib']} MiB", flush=True)
 
 with open("/workspace/vein/bench/results_worker_scaling.csv", "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(scaling_rows[0].keys()))
     w.writeheader()
     w.writerows(scaling_rows)
 
-# --- PART 2: LIVE OTLP/HTTP PROTOBUF + GZIP BENCHMARK (CLICKSTACK SWAP DEMO) ---
-print("\n=== PART 2: LIVE OTLP/HTTP PROTOBUF+GZIP INGESTION (100,000 LOGS -> CLICKSTACK otel_logs, 3-run median) ===")
-
+# --- PART 2: LIVE OTLP/HTTP PROTOBUF + GZIP BENCHMARK (100k AND 1M) ---
 def pb_varint(v):
     out = bytearray()
     while True:
@@ -101,27 +100,46 @@ def build_otlp_batch(batch_idx, rows_per_batch=1000):
     rl = pb_len(1, res) + pb_len(2, sl)
     return gzip.compress(pb_len(1, rl), compresslevel=1)
 
-NUM_BATCHES = 100
-ROWS_PER_BATCH = 1000
-TOTAL_OTLP_ROWS = NUM_BATCHES * ROWS_PER_BATCH
-print(f"Pre-generating {NUM_BATCHES} gzipped OTLP protobuf batches ({TOTAL_OTLP_ROWS:,} logs)...")
-otlp_batches = [build_otlp_batch(i, ROWS_PER_BATCH) for i in range(NUM_BATCHES)]
-total_wire_mib = sum(len(b) for b in otlp_batches) / (1024 * 1024)
-print(f"Compressed OTLP protobuf wire size: {total_wire_mib:.2f} MiB")
+print("\nPre-generating 100 unique gzipped OTLP protobuf templates (1,000 logs/req)...", flush=True)
+TEMPLATE_BATCHES = [build_otlp_batch(i, 1000) for i in range(100)]
 
-def send_all_otlp(url, batches, concurrency=4):
-    def post_one(payload):
-        req = urllib.request.Request(
-            url, data=payload, method="POST",
-            headers={"Content-Type": "application/x-protobuf", "Content-Encoding": "gzip"},
-        )
-        with urllib.request.urlopen(req, timeout=30) as r:
-            assert r.status in (200, 202), r.status
-            r.read()
+def send_all_otlp_keepalive(port, payloads, concurrency=8):
+    q = queue.Queue()
+    for p in payloads:
+        q.put(p)
+    headers = {
+        "Content-Type": "application/x-protobuf",
+        "Content-Encoding": "gzip",
+        "Connection": "keep-alive",
+    }
+    def worker():
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            while True:
+                try:
+                    payload = q.get_nowait()
+                except queue.Empty:
+                    return
+                for attempt in range(3):
+                    try:
+                        conn.request("POST", "/v1/logs", body=payload, headers=headers)
+                        resp = conn.getresponse()
+                        resp.read()
+                        assert resp.status in (200, 202), f"HTTP {resp.status}"
+                        break
+                    except (http.client.HTTPException, OSError):
+                        conn.close()
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+                        if attempt == 2:
+                            raise
+        finally:
+            conn.close()
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
-        list(ex.map(post_one, batches))
+        futs = [ex.submit(worker) for _ in range(concurrency)]
+        for f in futs:
+            f.result()
 
-def wait_ch_rows(table, expected, timeout_s=30.0):
+def wait_ch_rows(table, expected, timeout_s=60.0):
     deadline = time.perf_counter() + timeout_s
     while time.perf_counter() < deadline:
         try:
@@ -130,24 +148,22 @@ def wait_ch_rows(table, expected, timeout_s=30.0):
                 return c
         except Exception:
             pass
-        time.sleep(0.05)
+        time.sleep(0.01)
     return int(ch(f"SELECT count() FROM default.{table}"))
 
-def bench_otlp_collector(name, table, port, start_cmd, bin_path, health_url=None, stop_sig=signal.SIGTERM):
-    walls, cpus, rsss = [], [], []
+def bench_otlp_collector(name, table, port, start_cmd, bin_path, payloads, total_rows, health_url=None, stop_sig=signal.SIGTERM):
+    walls, send_ms_list, cpus, rsss = [], [], [], []
     last_cnt = 0
     for run in range(3):
         ch(f"DROP TABLE IF EXISTS default.{table}")
         proc = subprocess.Popen(start_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            # Wait for port ready
-            for _ in range(100):
+            for _ in range(150):
                 try:
                     if health_url:
                         with urllib.request.urlopen(health_url, timeout=0.5) as r:
                             if r.status == 200: break
                     else:
-                        import socket
                         with socket.create_connection(("127.0.0.1", port), timeout=0.2):
                             break
                 except Exception:
@@ -156,18 +172,19 @@ def bench_otlp_collector(name, table, port, start_cmd, bin_path, health_url=None
                 raise RuntimeError(f"{name} did not listen on :{port}")
 
             t0 = time.perf_counter()
-            send_all_otlp(f"http://127.0.0.1:{port}/v1/logs", otlp_batches, concurrency=4)
-            # Wait for ClickHouse to have all rows (or flush on SIGTERM)
-            last_cnt = wait_ch_rows(table, TOTAL_OTLP_ROWS, timeout_s=20.0)
+            send_all_otlp_keepalive(port, payloads, concurrency=8)
+            t_sent = time.perf_counter()
+            last_cnt = wait_ch_rows(table, total_rows, timeout_s=45.0)
             t1 = time.perf_counter()
 
             proc.send_signal(stop_sig)
             _, status, ru = os.wait4(proc.pid, 0)
-            if last_cnt < TOTAL_OTLP_ROWS:
-                last_cnt = wait_ch_rows(table, TOTAL_OTLP_ROWS, timeout_s=5.0)
+            if last_cnt < total_rows:
+                last_cnt = wait_ch_rows(table, total_rows, timeout_s=10.0)
                 t1 = time.perf_counter()
-            assert last_cnt == TOTAL_OTLP_ROWS, f"{name}: expected {TOTAL_OTLP_ROWS}, got {last_cnt}"
+            assert last_cnt == total_rows, f"{name}: expected {total_rows}, got {last_cnt}"
             walls.append((t1 - t0) * 1000.0)
+            send_ms_list.append((t_sent - t0) * 1000.0)
             cpus.append(ru.ru_utime + ru.ru_stime)
             rsss.append(ru.ru_maxrss / 1024.0)
         finally:
@@ -177,52 +194,22 @@ def bench_otlp_collector(name, table, port, start_cmd, bin_path, health_url=None
                 except Exception: pass
     ch(f"DROP TABLE IF EXISTS default.{table}")
     med_w = statistics.median(walls)
+    med_s = statistics.median(send_ms_list)
     rec = {
+        "scale": f"{total_rows // 1000}k" if total_rows < 1_000_000 else f"{total_rows // 1_000_000}M",
         "collector": name,
-        "rows": TOTAL_OTLP_ROWS,
+        "rows": total_rows,
         "median_ms": round(med_w, 1), "min_ms": round(min(walls), 1), "max_ms": round(max(walls), 1),
-        "rows_per_sec": int(TOTAL_OTLP_ROWS / (med_w / 1000.0)),
+        "send_ms": round(med_s, 1),
+        "rows_per_sec": int(total_rows / (med_w / 1000.0)),
         "cpu_sec": round(statistics.median(cpus), 2),
         "peak_rss_mib": round(statistics.median(rsss), 1),
         "bin_mib": round(os.path.getsize(bin_path) / (1024 * 1024), 2),
         "ch_rows_verified": last_cnt,
     }
-    print(f"  {name:44s}: med={rec['median_ms']:6.1f}ms ({rec['min_ms']}/{rec['max_ms']}) | {rec['rows_per_sec']:>8,} rows/s | CPU={rec['cpu_sec']}s | RSS={rec['peak_rss_mib']} MiB | Bin={rec['bin_mib']} MiB | CH={last_cnt:,}")
+    print(f"  [{rec['scale']}] {name:44s}: med={rec['median_ms']:6.1f}ms (send={rec['send_ms']:5.1f}ms) | {rec['rows_per_sec']:>9,} rows/s | CPU={rec['cpu_sec']:5.2f}s | RSS={rec['peak_rss_mib']:5.1f} MiB | CH={last_cnt:,}", flush=True)
     return rec
 
-otlp_results = []
-
-# 1. vein serve (ClickStack 16-col RowBinary+LZ4 + PII redaction)
-otlp_results.append(bench_otlp_collector(
-    "vein serve (RowBinary+LZ4, PII redact)",
-    "bench_otlp_vein", 14318,
-    [
-        "/workspace/vein/bin/vein-native", "serve",
-        "--listen", "127.0.0.1:14318",
-        "--endpoint", CH, "--table", "bench_otlp_vein",
-        "--schema", "clickstack", "--format", "rowbinary", "--compression", "lz4",
-        "--batch-rows", "50000", "--batch-bytes", "33554432", "--flush-ms", "200", "--create-table",
-    ],
-    "/workspace/vein/bin/vein-native",
-    health_url="http://127.0.0.1:14318/healthz",
-))
-
-# 2. vein serve (--no-redact, parity with OTelCol no-redact)
-otlp_results.append(bench_otlp_collector(
-    "vein serve (RowBinary+LZ4, no-redact)",
-    "bench_otlp_vein_nr", 14319,
-    [
-        "/workspace/vein/bin/vein-native", "serve",
-        "--listen", "127.0.0.1:14319",
-        "--endpoint", CH, "--table", "bench_otlp_vein_nr",
-        "--schema", "clickstack", "--format", "rowbinary", "--compression", "lz4",
-        "--batch-rows", "50000", "--batch-bytes", "33554432", "--flush-ms", "200", "--create-table", "--no-redact",
-    ],
-    "/workspace/vein/bin/vein-native",
-    health_url="http://127.0.0.1:14319/healthz",
-))
-
-# 3. Official OpenTelemetry Collector Contrib 0.167.0 (otlp HTTP -> batch -> clickhouse TCP+LZ4)
 otel_cfg = "/tmp/otel_otlp_bench.yaml"
 with open(otel_cfg, "w") as f:
     f.write("""receivers:
@@ -250,15 +237,54 @@ service:
       processors: [batch]
       exporters: [clickhouse]
 """)
-otlp_results.append(bench_otlp_collector(
-    "OTelCol Contrib 0.167.0 (otlp->ch TCP+LZ4)",
-    "bench_otlp_otel", 14320,
-    ["/tmp/bench-tools/otelcol-contrib", "--config", otel_cfg],
-    "/tmp/bench-tools/otelcol-contrib",
-))
+
+otlp_results = []
+for scale_label, num_reqs in [("100k", 100), ("1M", 1000)]:
+    payloads = [TEMPLATE_BATCHES[i % len(TEMPLATE_BATCHES)] for i in range(num_reqs)]
+    total_rows = num_reqs * 1000
+    wire_mib = sum(len(b) for b in payloads) / (1024 * 1024)
+    print(f"\n=== PART 2 ({scale_label}): LIVE OTLP/HTTP PROTOBUF+GZIP ({total_rows:,} LOGS, {wire_mib:.2f} MiB wire, 8 keep-alive senders, 3-run median) ===", flush=True)
+
+    otlp_results.append(bench_otlp_collector(
+        "vein serve (RowBinary+LZ4, PII redact)",
+        "bench_otlp_vein", 14318,
+        [
+            "/workspace/vein/bin/vein-native", "serve",
+            "--listen", "127.0.0.1:14318",
+            "--endpoint", CH, "--table", "bench_otlp_vein",
+            "--schema", "clickstack", "--format", "rowbinary", "--compression", "lz4",
+            "--batch-rows", "50000", "--batch-bytes", "33554432", "--flush-ms", "200", "--create-table",
+        ],
+        "/workspace/vein/bin/vein-native",
+        payloads, total_rows,
+        health_url="http://127.0.0.1:14318/healthz",
+    ))
+
+    otlp_results.append(bench_otlp_collector(
+        "vein serve (RowBinary+LZ4, no-redact)",
+        "bench_otlp_vein_nr", 14319,
+        [
+            "/workspace/vein/bin/vein-native", "serve",
+            "--listen", "127.0.0.1:14319",
+            "--endpoint", CH, "--table", "bench_otlp_vein_nr",
+            "--schema", "clickstack", "--format", "rowbinary", "--compression", "lz4",
+            "--batch-rows", "50000", "--batch-bytes", "33554432", "--flush-ms", "200", "--create-table", "--no-redact",
+        ],
+        "/workspace/vein/bin/vein-native",
+        payloads, total_rows,
+        health_url="http://127.0.0.1:14319/healthz",
+    ))
+
+    otlp_results.append(bench_otlp_collector(
+        "OTelCol Contrib 0.167.0 (otlp->ch TCP+LZ4)",
+        "bench_otlp_otel", 14320,
+        ["/tmp/bench-tools/otelcol-contrib", "--config", otel_cfg],
+        "/tmp/bench-tools/otelcol-contrib",
+        payloads, total_rows,
+    ))
 
 with open("/workspace/vein/bench/results_otlp_protobuf.csv", "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(otlp_results[0].keys()))
     w.writeheader()
     w.writerows(otlp_results)
-print("Saved results_worker_scaling.csv and results_otlp_protobuf.csv")
+print("\nSaved results_worker_scaling.csv and results_otlp_protobuf.csv")

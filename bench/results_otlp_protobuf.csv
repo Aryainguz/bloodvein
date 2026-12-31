@@ -1,4 +1,7 @@
-collector,rows,median_ms,min_ms,max_ms,rows_per_sec,cpu_sec,peak_rss_mib,bin_mib,ch_rows_verified
-"vein serve (RowBinary+LZ4, PII redact)",100000,596.9,547.2,604.8,167520,0.15,32.4,2.47,100000
-"vein serve (RowBinary+LZ4, no-redact)",100000,557.5,505.7,569.2,179377,0.12,35.4,2.47,100000
-OTelCol Contrib 0.167.0 (otlp->ch TCP+LZ4),100000,319.5,264.9,371.2,312981,0.75,407.6,390.78,100000
+scale,collector,rows,median_ms,min_ms,max_ms,send_ms,rows_per_sec,cpu_sec,peak_rss_mib,bin_mib,ch_rows_verified
+100k,"vein serve (RowBinary+LZ4, PII redact)",100000,163.1,153.8,173.3,41.3,612934,0.17,47.4,2.6,100000
+100k,"vein serve (RowBinary+LZ4, no-redact)",100000,152.0,148.3,167.9,39.4,657856,0.15,50.4,2.6,100000
+100k,OTelCol Contrib 0.167.0 (otlp->ch TCP+LZ4),100000,231.2,216.2,238.5,35.1,432599,0.7,425.6,390.78,100000
+1M,"vein serve (RowBinary+LZ4, PII redact)",1000000,715.7,689.7,717.7,414.3,1397202,1.57,166.6,2.6,1000000
+1M,"vein serve (RowBinary+LZ4, no-redact)",1000000,696.9,660.6,770.2,353.2,1434914,1.23,190.3,2.6,1000000
+1M,OTelCol Contrib 0.167.0 (otlp->ch TCP+LZ4),1000000,940.6,920.8,1019.4,751.2,1063128,4.76,1443.7,390.78,1000000

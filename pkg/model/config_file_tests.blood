@@ -1,0 +1,30 @@
+namespace vein.model
+
+test "parse_toml_config parses full vein.toml and validates cleanly" {
+    let toml = "[server]\nhost = \"127.0.0.1\"\nport = 4318\nmax_queue_rows = 100000\ncreate_table = true\n\n[clickhouse]\nendpoint = \"http://127.0.0.1:18123\"\ndatabase = \"default\"\ntable = \"otel_logs\"\n\n[batch]\nmax_rows = 50000\nformat = \"rowbinary\"\ncompression = \"lz4\"\nschema = \"clickstack\"\n\n[filter]\nmin_status = 400\nmin_severity = \"error\"\nmatch_any = true\n\n[tail]\nfiles = [\"/var/log/a.ndjson\", \"/var/log/b.ndjson\"]\ncheckpoint_path = \"/tmp/vein.ckpt\"\n"
+    let cfg = parse_toml_config(toml)?
+    validate_serve_config(cfg)?
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 4318
+    assert cfg.create_table
+    assert cfg.ch.endpoint == "http://127.0.0.1:18123"
+    assert cfg.batch.schema == SchemaMode.ClickStack
+    assert cfg.batch.format == WireFormat.RowBinary
+    assert cfg.batch.compression == Compression.Lz4
+    assert cfg.filter.min_status == 400
+    assert cfg.filter.min_severity == 17
+    assert cfg.filter.match_any
+    assert cfg.tail_files.len() == 2
+    assert cfg.tail_files[0] == "/var/log/a.ndjson"
+}
+
+test "parse_toml_config rejects unknown keys and invalid https endpoint fail-fast" {
+    let bad_key = "[server]\nunknown_opt = 123\n"
+    let r1 = try { parse_toml_config(bad_key)? }
+    assert r1.is_err()
+
+    let bad_ep = "[clickhouse]\nendpoint = \"https://ch.internal:8443\"\n"
+    let cfg = parse_toml_config(bad_ep)?
+    let r2 = try { validate_serve_config(cfg)? }
+    assert r2.is_err()
+}

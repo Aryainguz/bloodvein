@@ -19,6 +19,10 @@ pub struct CliConfig {
     pub batch: vein.model.BatchConfig,
     pub retry: vein.model.RetryConfig,
     pub checkpoint_path: str,
+    pub config_path: str,
+    pub listen_host: str,
+    pub listen_port: u16,
+    pub tail_files: Vec<str>,
     pub create_table: bool,
     pub workers: u64,
     pub dry_run: bool,
@@ -73,6 +77,10 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         batch: batch,
         retry: retry,
         checkpoint_path: ckpt,
+        config_path: env_or("VEIN_CONFIG", ""),
+        listen_host: env_or("VEIN_LISTEN_HOST", "0.0.0.0"),
+        listen_port: (std.num.parse_u64(env_or("VEIN_LISTEN_PORT", "4318")) catch { std.Malformed { .. } | std.Overflow { .. } => 4318 }).to_u16(),
+        tail_files: [],
         create_table: false,
         workers: std.num.parse_u64(env_or("VEIN_WORKERS", "1")) catch { std.Malformed { .. } | std.Overflow { .. } => 1 },
         dry_run: false,
@@ -96,7 +104,7 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         cfg.show_version = true
         return cfg
     }
-    if first == "ship" || first == "otlp" || first == "bench" || first == "check-config" || first == "dlq-replay" || first == "init" {
+    if first == "ship" || first == "otlp" || first == "bench" || first == "check-config" || first == "dlq-replay" || first == "init" || first == "serve" {
         cfg.cmd = first.clone()
         i = 1
     } else {
@@ -115,6 +123,23 @@ pub fn parse_cli(args: [str]) -> CliConfig needs { std.sys.Env } {
         } else if a == "--workers" && i + 1 < n {
             i += 1
             cfg.workers = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+        } else if a == "--config" && i + 1 < n {
+            i += 1
+            cfg.config_path = args[i].clone()
+        } else if a == "--listen" && i + 1 < n {
+            i += 1
+            let hp = args[i]
+            let colon = hp.find(":") catch { std.NotFound { .. } => hp.len() }
+            if colon < hp.len() {
+                cfg.listen_host = hp[0..colon].clone()
+                let p = std.num.parse_u64(hp[colon + 1..hp.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 4318 }
+                if p > 0 && p <= 65535 { cfg.listen_port = p.to_u16() }
+            } else {
+                cfg.listen_host = hp.clone()
+            }
+        } else if a == "--tail" && i + 1 < n {
+            i += 1
+            cfg.tail_files.push(args[i].clone())
         } else if a == "--dry-run" {
             cfg.dry_run = true
         } else if a == "--match-any" {
@@ -209,7 +234,8 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("  vein ship [FILE] [OPTIONS]     Stream NDJSON file (or stdin) into ClickHouse\n")?
     print_out("  vein otlp <FILE> [OPTIONS]     Ingest OTLP/HTTP JSON /v1/logs payload\n")?
     print_out("  vein bench <FILE> [OPTIONS]    Run local pipeline throughput benchmark\n")?
-    print_out("  vein init [OPTIONS]            Create ClickStack/HyperDX otel_logs table in ClickHouse
+    print_out("  vein serve [OPTIONS]           Run long-lived OTLP/HTTP + file-tail gateway daemon
+  vein init [OPTIONS]            Create ClickStack/HyperDX otel_logs table in ClickHouse
   vein dlq-replay <DIR> [OPTS]   Replay dead-lettered batches into ClickHouse\n")?
     print_out("  vein check-config [OPTIONS]    Validate resolved ClickHouse & pipeline config\n\n")?
     print_out("OPTIONS:\n")?
@@ -224,7 +250,10 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_out("  --compression none|gzip|lz4    Batch compression (default: gzip)\n")?
     print_out("  --batch-rows N                 Max rows per batch (default: 10000)\n")?
     print_out("  --batch-bytes N                Max uncompressed bytes per batch (default: 4194304)
-  --workers N                    Parallel parse/filter/encode workers (0=auto cores, default: 1)\n")?
+  --workers N                    Parallel parse/filter/encode workers (0=auto cores, default: 1)
+  --config FILE                  TOML config file for serve/check-config (env: VEIN_CONFIG)
+  --listen HOST:PORT             HTTP bind address for vein serve (default: 0.0.0.0:4318)
+  --tail FILE                    File path to live-tail in vein serve (repeatable)\n")?
     print_out("  --min-status N                 Filter minimum HTTP status\n")?
     print_out("  --min-latency N                Filter minimum latency_ms\n")?
     print_out("  --min-severity LVL             Filter minimum severity (info|warn|error|fatal)\n")?
@@ -341,6 +370,75 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, vein.tail.OtlpError 
                 let rep = vein.tail.ShipReport { stats: stats, p50_us: p50, p99_us: p99, p999_us: p999, stopped_by_signal: false }
                 let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
                 print_out(format_report_line(rep, elapsed_ms))?
+            }
+            return 0
+        }
+
+        if cfg.cmd == "serve" {
+            let scfg = if cfg.config_path.len() > 0 {
+                let text = std.sys.Fs.read_text(cfg.config_path) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("vein serve: failed to read config file '${cfg.config_path}'")
+                        return 2
+                    },
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("vein serve: config file '${cfg.config_path}' is not valid UTF-8")
+                        return 2
+                    },
+                }
+                let parsed = vein.model.parse_toml_config(text) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("vein serve: invalid TOML config: $e")
+                        return 2
+                    }
+                }
+                vein.model.apply_env_overrides(mut parsed)
+                parsed
+            } else {
+                let d = vein.model.default_serve_config()
+                d.host = cfg.listen_host.clone()
+                d.port = cfg.listen_port
+                d.ch = cfg.ch.clone()
+                d.filter = cfg.filter.clone()
+                d.policy = cfg.policy.clone()
+                d.batch = cfg.batch
+                if env_or("VEIN_SCHEMA", "").len() == 0 {
+                    d.batch.schema = vein.model.SchemaMode.ClickStack
+                }
+                d.retry = cfg.retry.clone()
+                d.checkpoint_path = cfg.checkpoint_path.clone()
+                d.create_table = cfg.create_table
+                d.workers = cfg.workers
+                d
+            }
+            for tf in cfg.tail_files {
+                scfg.tail_files.push(tf.clone())
+            }
+            if cfg.create_table {
+                scfg.create_table = true
+            }
+            let vres = try { vein.model.validate_serve_config(scfg)? }
+            if vres is .Err(e) {
+                std.sys.Stdio.eprintln("vein serve: invalid configuration: $e")
+                return 2
+            }
+            let sfilter = vein.pipe.compile_filter(scfg.filter) catch {
+                e => {
+                    std.sys.Stdio.eprintln("vein serve: invalid filter regex: $e")
+                    return 2
+                }
+            }
+            let ch_cfg = scfg.ch.clone()
+            let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+            provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), vein.sink.ClickHouse(move ch_cfg) } {
+                if scfg.create_table {
+                    let cres = try { vein.sink.create_table_in_clickhouse(scfg.ch, scfg.batch.schema)? }
+                    if cres is .Err(e) {
+                        std.sys.Stdio.eprintln("vein serve: --create-table failed: $e")
+                        return 1
+                    }
+                }
+                vein.tail.run_serve(move scfg, move sfilter)?
             }
             return 0
         }

@@ -1,0 +1,101 @@
+namespace vein.tail
+
+
+test "vein serve dispatches /healthz, /readyz, /metrics, OTLP protobuf+gzip, and enforces 429 backpressure" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, vein.sink.FakeSink(0, 200) } {
+        let cfg = vein.model.default_serve_config()
+        cfg.batch.max_rows = 100
+        cfg.max_queue_rows = 2
+        let filter = vein.pipe.compile_filter(cfg.filter)?
+        let st = ServiceState.new(move cfg, move filter)?
+        let shared = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let empty: Vec<u8> = []
+        let (s1, _, b1) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
+            dispatch_service_request(mut s, http.Method.Get, "/healthz", empty.view_of(), empty.view_of())
+        })
+        assert s1 == 200
+        assert std.text.from_utf8(b1)?.contains("ok")
+
+        let (s2, _, _) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
+            dispatch_service_request(mut s, http.Method.Get, "/readyz", empty.view_of(), empty.view_of())
+        })
+        assert s2 == 200
+
+        // POST /v1/logs with gzipped OTLP protobuf
+        let proto = build_sample_otlp_proto()
+        let gz = std.compress.gzip.compress_level(proto.view_of(), 6)
+        let hdrs = std.bytes.of_str("Content-Type: application/x-protobuf\r\nContent-Encoding: gzip\r\n")
+        let (s3, ct3, _) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
+            dispatch_service_request(mut s, http.Method.Post, "/v1/logs", hdrs.view_of(), gz.view_of())
+        })
+        assert s3 == 200
+        assert ct3 == "application/x-protobuf"
+
+        // Second record hits max_queue_rows == 2; third gets 429 backpressure!
+        let (s4, _, _) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
+            dispatch_service_request(mut s, http.Method.Post, "/v1/logs", hdrs.view_of(), gz.view_of())
+        })
+        assert s4 == 200
+        let (s5, _, _) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
+            dispatch_service_request(mut s, http.Method.Post, "/v1/logs", hdrs.view_of(), gz.view_of())
+        })
+        assert s5 == 429
+
+        // /readyz reflects queue saturation with 503
+        let (s6, _, _) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
+            dispatch_service_request(mut s, http.Method.Get, "/readyz", empty.view_of(), empty.view_of())
+        })
+        assert s6 == 503
+
+        // Background flush drains queue & populates Prometheus counters + histogram
+        let (ok, _) = flush_shared_state(shared, true, 0)?
+        assert ok
+        let (s7, ct7, b7) = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| {
+            dispatch_service_request(mut s, http.Method.Get, "/metrics", empty.view_of(), empty.view_of())
+        })
+        assert s7 == 200
+        assert ct7.contains("text/plain")
+        let prom = std.text.from_utf8(b7)?
+        assert prom.contains("vein_rows_in_total 2")
+        assert prom.contains("vein_batches_flushed_total 1")
+        assert prom.contains("vein_http_requests_total{endpoint=\"/v1/logs\",status=\"429\"} 1")
+        assert prom.contains("vein_flush_latency_seconds_count 1")
+    } }
+}
+
+test "vein serve live file tailer follows appends and file rotation without loss" {
+    provide { std.sys.Host } { provide { std.sys.MemFs, std.sys.Clock.Fixed, vein.sink.FakeSink(0, 200) } {
+        std.sys.Fs.make_dir_all("/var/log")?
+        let log_path = "/var/log/app.ndjson"
+        let ckpt_path = "/var/lib/vein/state.ckpt"
+        let cfg = vein.model.default_serve_config()
+        cfg.tail_files = [log_path.clone()]
+        cfg.checkpoint_path = ckpt_path
+        cfg.batch.max_rows = 1
+        let filter = vein.pipe.compile_filter(cfg.filter)?
+        let st = ServiceState.new(move cfg, move filter)?
+        let shared = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let l1 = "{\"ts\":1767150000000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t1\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/a\",\"msg\":\"first\"}\n"
+        let l2 = "{\"ts\":1767150001000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t2\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/b\",\"msg\":\"second\"}\n"
+        let initial = l1
+        initial.push(l2)
+        std.sys.Fs.write(log_path, std.bytes.of_str(initial))?
+        poll_tail_files_shared(shared)?
+        let (ok1, _) = flush_shared_state(shared, true, 0)?
+        assert ok1
+
+        // Simulate log rotation (smaller file with 1 new line)
+        let l3 = "{\"ts\":1767150002000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t3\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/c\",\"msg\":\"rotated\"}\n"
+        std.sys.Fs.write(log_path, std.bytes.of_str(l3))?
+        poll_tail_files_shared(shared)?
+        let (ok2, _) = flush_shared_state(shared, true, 0)?
+        assert ok2
+
+        let total_out = std.sync.Shared.with_mutex(shared, |mut s: ServiceState| s.metrics.rows_out)
+        assert total_out == 3
+    } }
+}

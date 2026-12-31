@@ -1,0 +1,534 @@
+namespace vein.tail
+
+// Structured JSON self-logging to stderr (never pollutes stdout).
+pub fn log_event(level: str, msg: str, detail: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let ts_ms = std.sys.Clock.now() / 1000000
+    let line = "{\"ts_ms\":$ts_ms,\"level\":\"$level\",\"msg\":\"$msg\",\"detail\":\"$detail\"}"
+    std.sys.Stdio.eprintln(line)
+}
+
+pub struct TailCursor {
+    pub path: str,
+    pub offset: u64,
+}
+
+// Pure in-memory shared state accessed by the HTTP handler (non-blocking, zero I/O)
+// and drained by the background ClickHouse flusher + live file tailer task.
+pub struct ServiceState {
+    pub cfg: vein.model.ServeConfig,
+    pub filter: vein.pipe.CompiledFilter,
+    pub buf: std.bytes.Bytes,
+    pub pending_rows: u64,
+    pub batch_seq: u64,
+    pub stats: vein.model.PipeStats,
+    pub metrics: MetricsRegistry,
+    pub cursors: Vec<TailCursor>,
+    pub draining: bool,
+}
+
+pub fn ServiceState.new(
+    move cfg: vein.model.ServeConfig,
+    move filter: vein.pipe.CompiledFilter,
+) -> ServiceState needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cursors: Vec<TailCursor> = []
+    for p in cfg.tail_files {
+        let off = load_offset(cfg.checkpoint_path, p)?
+        cursors.push(TailCursor { path: p.clone(), offset: off })
+    }
+    let cap = if cfg.batch.max_bytes > 0 { cfg.batch.max_bytes } else { 4194304 }
+    ServiceState {
+        cfg: cfg,
+        filter: filter,
+        buf: std.bytes.Bytes.with_capacity(cap),
+        pending_rows: 0,
+        batch_seq: 0,
+        stats: vein.model.empty_stats(),
+        metrics: MetricsRegistry.new(),
+        cursors: cursors,
+        draining: false,
+    }
+}
+
+priv fn push_otel_row_pure(mut st: ServiceState, row: vein.model.OtelLogRow) {
+    let before = st.buf.len()
+    match st.cfg.batch.schema {
+        vein.model.SchemaMode.ClickStack => vein.pipe.encode_otel_log(row, st.cfg.batch.format, mut st.buf),
+        vein.model.SchemaMode.Compact => {
+            let compact = vein.model.ClickStackLog {
+                Timestamp: row.Timestamp,
+                SeverityText: row.SeverityText.clone(),
+                SeverityNumber: row.SeverityNumber,
+                ServiceName: row.ServiceName.clone(),
+                TraceId: row.TraceId.clone(),
+                SpanId: row.SpanId.clone(),
+                StatusCode: 0,
+                LatencyMs: 0,
+                Path: "",
+                Body: row.Body.clone(),
+                LogAttributes: "{}",
+            }
+            vein.pipe.encode_log(compact, st.cfg.batch.format, mut st.buf)
+        },
+    }
+    st.stats.lines_matched += 1
+    st.stats.bytes_out += st.buf.len() - before
+    st.pending_rows += 1
+    st.metrics.rows_out += 1
+    st.metrics.queue_depth = st.pending_rows
+    if st.cfg.policy.redact_emails || st.cfg.policy.redact_bearer_tokens || st.cfg.policy.redact_api_keys {
+        st.metrics.rows_redacted += 1
+    }
+}
+
+priv fn decode_otlp_json_pure(
+    payload: [u8],
+    mut st: ServiceState,
+) -> u64 fails { OtlpError } {
+    if payload.len() == 0 {
+        fail OtlpError.EmptyPayload
+    }
+    if payload.len() > MAX_OTLP_PAYLOAD_BYTES {
+        fail OtlpError.PayloadTooLarge { bytes: payload.len(), limit: MAX_OTLP_PAYLOAD_BYTES }
+    }
+    let req = std.json.decode_bytes<OtlpExportLogsRequest>(payload) catch {
+        std.json.Bad { .. } => fail OtlpError.InvalidJson { detail: "malformed OTLP JSON payload" }
+    }
+    st.stats.bytes_in += payload.len()
+    let accepted: u64 = 0
+    if req.resourceLogs is .Some(rls) {
+        for rl in rls {
+            let svc = extract_service_name(rl.resource)
+            if rl.scopeLogs is .Some(sls) {
+                for sl in sls {
+                    if sl.logRecords is .Some(recs) {
+                        for rec in recs {
+                            st.stats.lines_read += 1
+                            st.stats.lines_parsed += 1
+                            st.metrics.rows_in += 1
+                            let ts: i64 = if rec.timeUnixNano is .Some(tstr) {
+                                std.num.parse_i64(tstr) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                            } else { 0 }
+                            let sev_num: u8 = rec.severityNumber ?? 9
+                            let sev_txt = (rec.severityText ?? vein.model.severity_text(vein.model.Severity.Info)).clone()
+                            let raw_body = if rec.body is .Some(b) { b.stringValue ?? "" } else { "" }
+                            let safe_body = vein.pipe.redact_text(raw_body, st.cfg.policy)
+                            let log = vein.model.ClickStackLog {
+                                Timestamp: ts,
+                                SeverityText: sev_txt,
+                                SeverityNumber: sev_num,
+                                ServiceName: svc.clone(),
+                                TraceId: (rec.traceId ?? "").clone(),
+                                SpanId: (rec.spanId ?? "").clone(),
+                                StatusCode: 0,
+                                LatencyMs: 0,
+                                Path: "",
+                                Body: safe_body,
+                                LogAttributes: "{}",
+                            }
+                            if !st.filter.matches(log) {
+                                st.stats.lines_dropped += 1
+                                st.metrics.rows_dropped += 1
+                                continue
+                            }
+                            push_otel_row_pure(mut st, vein.model.to_otel_log_row(log))
+                            accepted += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    accepted
+}
+
+priv fn header_contains_ci(hdrs: [u8], needle: str) -> bool {
+    let text = std.text.from_utf8_slice(hdrs) catch { std.Malformed { .. } => return false }
+    std.text.ascii_lower_str(text).contains(needle)
+}
+
+// Pure, zero-I/O HTTP request dispatcher (safe inside impl http.Handler & unit-testable directly).
+pub fn dispatch_service_request(
+    mut st: ServiceState,
+    method: http.Method,
+    path: str,
+    headers_raw: [u8],
+    body: [u8],
+) -> (u16, str, Vec<u8>) {
+    if method == http.Method.Get && path == "/healthz" {
+        st.metrics.http_other += 1
+        return (200, "application/json", std.bytes.of_str("{\"status\":\"ok\"}\n"))
+    }
+    if method == http.Method.Get && path == "/readyz" {
+        st.metrics.http_other += 1
+        if st.draining || st.pending_rows >= st.cfg.max_queue_rows {
+            return (503, "application/json", std.bytes.of_str("{\"status\":\"not_ready\"}\n"))
+        }
+        return (200, "application/json", std.bytes.of_str("{\"status\":\"ready\"}\n"))
+    }
+    if method == http.Method.Get && path == "/metrics" {
+        st.metrics.http_other += 1
+        st.metrics.queue_depth = st.pending_rows
+        let text = st.metrics.render_prometheus()
+        return (200, "text/plain; version=0.0.4; charset=utf-8", std.bytes.of_str(text))
+    }
+    if method == http.Method.Post && path == "/v1/logs" {
+        if st.draining || st.pending_rows >= st.cfg.max_queue_rows {
+            st.metrics.http_otlp_backpressure += 1
+            return (429, "application/json", std.bytes.of_str("{\"error\":\"ingest queue full, retry later\"}\n"))
+        }
+        if body.len() > st.cfg.max_body_bytes {
+            st.metrics.http_otlp_too_large += 1
+            return (413, "application/json", std.bytes.of_str("{\"error\":\"payload too large\"}\n"))
+        }
+        let is_proto_hdr = header_contains_ci(headers_raw, "application/x-protobuf")
+        let is_json_hdr = header_contains_ci(headers_raw, "application/json")
+        let is_gzip_hdr = header_contains_ci(headers_raw, "content-encoding: gzip") || is_gzip_magic(body)
+
+        let raw_expanded: Vec<u8> = if is_gzip_hdr {
+            decompress_gzip_bounded(body, st.cfg.max_body_bytes) catch {
+                OtlpError.PayloadTooLarge { .. } => {
+                    st.metrics.http_otlp_too_large += 1
+                    return (413, "application/json", std.bytes.of_str("{\"error\":\"decompressed payload too large\"}\n"))
+                },
+                OtlpError.EmptyPayload | OtlpError.DecompressError { .. } | OtlpError.InvalidJson { .. } | OtlpError.InvalidProtobuf { .. } => {
+                    st.metrics.http_otlp_bad += 1
+                    return (400, "application/json", std.bytes.of_str("{\"error\":\"invalid gzip body\"}\n"))
+                },
+            }
+        } else {
+            body.to_vec()
+        }
+
+        let payload = raw_expanded.view_of()
+        let use_protobuf = if is_proto_hdr { true } else if is_json_hdr { false } else { !is_likely_json(payload) }
+
+        if use_protobuf {
+            let prev_in = st.stats.lines_read
+            let prev_drop = st.stats.lines_dropped
+            let rows_res = try {
+                decode_otlp_protobuf(payload, st.filter, st.cfg.policy, mut st.stats)?
+            }
+            match rows_res {
+                .Ok(rows) => {
+                    st.metrics.rows_in += st.stats.lines_read - prev_in
+                    st.metrics.rows_dropped += st.stats.lines_dropped - prev_drop
+                    for row in rows {
+                        push_otel_row_pure(mut st, row)
+                    }
+                    st.metrics.http_otlp_ok += 1
+                    let empty_proto: Vec<u8> = []
+                    return (200, "application/x-protobuf", empty_proto)
+                },
+                .Err(OtlpError.PayloadTooLarge { .. }) => {
+                    st.metrics.http_otlp_too_large += 1
+                    return (413, "application/json", std.bytes.of_str("{\"error\":\"payload too large\"}\n"))
+                },
+                .Err(_) => {
+                    st.metrics.http_otlp_bad += 1
+                    return (400, "application/json", std.bytes.of_str("{\"error\":\"invalid OTLP protobuf payload\"}\n"))
+                },
+            }
+        } else {
+            let jres = try {
+                decode_otlp_json_pure(payload, mut st)?
+            }
+            match jres {
+                .Ok(_) => {
+                    st.metrics.http_otlp_ok += 1
+                    return (200, "application/json", std.bytes.of_str("{}\n"))
+                },
+                .Err(OtlpError.PayloadTooLarge { .. }) => {
+                    st.metrics.http_otlp_too_large += 1
+                    return (413, "application/json", std.bytes.of_str("{\"error\":\"payload too large\"}\n"))
+                },
+                .Err(_) => {
+                    st.metrics.http_otlp_bad += 1
+                    return (400, "application/json", std.bytes.of_str("{\"error\":\"invalid OTLP JSON payload\"}\n"))
+                },
+            }
+        }
+    }
+    st.metrics.http_other += 1
+    (404, "application/json", std.bytes.of_str("{\"error\":\"not found\"}\n"))
+}
+
+// Drain buffered encoded rows from ServiceState, compress + POST to ClickHouse (outside the lock!),
+// update metrics, and persist atomic checkpoints.
+pub fn flush_shared_state(
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    force: bool,
+    last_flush_ns: u64,
+) -> (bool, u64) needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let extracted: Option<(Vec<u8>, u64, u64, vein.model.BatchConfig, vein.model.RetryConfig, str, Vec<TailCursor>)> =
+        std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+            if st.pending_rows == 0 {
+                return Option.None
+            }
+            let elapsed_ns = if now >= last_flush_ns { now - last_flush_ns } else { 0 }
+            let interval_hit = st.cfg.batch.flush_interval_ms > 0 && elapsed_ns >= st.cfg.batch.flush_interval_ms * 1000000
+            let rows_hit = st.cfg.batch.max_rows > 0 && st.pending_rows >= st.cfg.batch.max_rows
+            let bytes_hit = st.cfg.batch.max_bytes > 0 && st.buf.len() >= st.cfg.batch.max_bytes
+            if !force && !rows_hit && !bytes_hit && !interval_hit {
+                return Option.None
+            }
+            let raw = st.buf.view_of().to_vec()
+            let rows = st.pending_rows
+            st.batch_seq += 1
+            let seq = st.batch_seq
+            st.buf.clear()
+            st.pending_rows = 0
+            st.metrics.queue_depth = 0
+            let cur_snap: Vec<TailCursor> = []
+            for c in st.cursors {
+                cur_snap.push(TailCursor { path: c.path.clone(), offset: c.offset })
+            }
+            Option.Some { value: (raw, rows, seq, st.cfg.batch, st.cfg.retry.clone(), st.cfg.checkpoint_path.clone(), cur_snap) }
+        })
+
+    if extracted is .Some(item) {
+        let (raw, rows, seq, bcfg, rcfg, ckpt_path, cursors) = item
+        let t0 = std.sys.Clock.now()
+        let compressed = vein.sink.compress_payload(raw.view_of(), bcfg.compression, bcfg.gzip_level)
+        let comp_len = compressed.len()
+        let batch = vein.model.EncodedBatch {
+            row_count: rows,
+            raw_bytes: raw.len(),
+            payload: compressed,
+            format: bcfg.format,
+            compression: bcfg.compression,
+        }
+        let delta_stats = vein.model.empty_stats()
+        let ok = vein.sink.send_with_retry(batch, rcfg, seq, mut delta_stats)?
+        let elapsed_us = (std.sys.Clock.now() - t0) / 1000
+
+        std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+            st.stats.bytes_compressed += comp_len
+            st.stats.batches_sent += delta_stats.batches_sent
+            st.stats.batches_retried += delta_stats.batches_retried
+            st.stats.batches_dlq += delta_stats.batches_dlq
+            st.metrics.batches_flushed += delta_stats.batches_sent
+            st.metrics.retries += delta_stats.batches_retried
+            st.metrics.dlq_batches += delta_stats.batches_dlq
+            st.metrics.observe_flush_us(elapsed_us)
+        })
+
+        if ok && ckpt_path.len() > 0 {
+            for c in cursors {
+                save_offset(ckpt_path, c.path, c.offset)?
+            }
+        }
+        if !ok {
+            log_event("warn", "batch_spilled_to_dlq", "batch_seq=$seq rows=$rows")
+        }
+        return (ok, std.sys.Clock.now())
+    }
+    (true, last_flush_ns)
+}
+
+// Poll all configured tail_files once: follows appends, file rotation, and truncation.
+pub fn poll_tail_files_shared(
+    shared: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let targets: Vec<TailCursor> = std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+        let out: Vec<TailCursor> = []
+        for c in st.cursors {
+            out.push(TailCursor { path: c.path.clone(), offset: c.offset })
+        }
+        out
+    })
+
+    let idx: u64 = 0
+    while idx < targets.len() {
+        let path = targets[idx].path
+        let offset = targets[idx].offset
+        let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            idx += 1
+            continue
+        }
+        let meta = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { .. } => {
+                idx += 1
+                continue
+            }
+        }
+        let total = meta.len
+        if offset > total {
+            log_event("info", "file_rotated_or_truncated", "path=$path old_offset=$offset new_size=$total")
+            offset = 0
+        }
+        if offset >= total {
+            idx += 1
+            continue
+        }
+        let avail = total - offset
+        let to_read = if avail > 2097152 { 2097152 } else { avail }
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let chunk = std.sys.Fs.read_exact_at(fd, offset, to_read)?
+        let v = chunk.view_of()
+        let cut: u64 = 0
+        let k = v.len()
+        while k > 0 {
+            k -= 1
+            if v[k] == 10 {
+                cut = k + 1
+                break
+            }
+        }
+        if cut > 0 {
+            let new_off = offset + cut
+            let cur_idx = idx
+            std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+                let pos: u64 = 0
+                while pos < cut {
+                    let ls = pos
+                    while pos < cut && v[pos] != 10 { pos += 1 }
+                    let le = if pos > ls && v[pos - 1] == 13 { pos - 1 } else { pos }
+                    if pos < cut && v[pos] == 10 { pos += 1 }
+                    if le > ls {
+                        let prev_in = st.stats.lines_read
+                        let prev_drop = st.stats.lines_dropped
+                        let prev_mal = st.stats.lines_malformed
+                        let emitted = vein.pipe.process_line_with_schema(
+                            v[ls..le],
+                            st.filter,
+                            st.cfg.policy,
+                            st.cfg.batch.format,
+                            st.cfg.batch.schema,
+                            mut st.buf,
+                            mut st.stats,
+                        )
+                        st.metrics.rows_in += st.stats.lines_read - prev_in
+                        st.metrics.rows_dropped += st.stats.lines_dropped - prev_drop
+                        st.metrics.rows_malformed += st.stats.lines_malformed - prev_mal
+                        if emitted {
+                            st.pending_rows += 1
+                            st.metrics.rows_out += 1
+                            if st.cfg.policy.redact_emails || st.cfg.policy.redact_bearer_tokens || st.cfg.policy.redact_api_keys {
+                                st.metrics.rows_redacted += 1
+                            }
+                        }
+                    }
+                }
+                if cur_idx < st.cursors.len() {
+                    st.cursors[cur_idx].offset = new_off
+                }
+                st.metrics.queue_depth = st.pending_rows
+            })
+        }
+        idx += 1
+    }
+}
+
+priv linear struct VeinHttpHandler {
+    pub state: std.sync.Shared<std.sync.Mutex<ServiceState>>,
+    pub max_body_bytes: u64,
+}
+
+impl http.Handler for VeinHttpHandler {
+    fn check_head(mut h: Self, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if head.content_length > h.max_body_bytes {
+            let msg = std.bytes.of_str("{\"error\":\"payload too large\"}\n")
+            http.write_bytes_response(mut tx, 413, "application/json", msg.view_of(), date, true)
+            return false
+        }
+        true
+    }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let p_off = req.head.target.off.to_u64()
+        let p_end = p_off + req.head.path_len.to_u64()
+        let path_slice = if p_end <= rx.len() { rx[p_off..p_end] } else { rx[0..0] }
+        let path_str = std.text.from_utf8_slice(path_slice) catch { std.Malformed { .. } => "/" }
+        let h_off = req.head.headers.off.to_u64()
+        let h_end = h_off + req.head.headers.len.to_u64()
+        let hdr_slice = if h_end <= rx.len() { rx[h_off..h_end] } else { rx[0..0] }
+        let b_off = req.body.off.to_u64()
+        let b_end = b_off + req.body.len.to_u64()
+        let body_slice = if b_end <= rx.len() { rx[b_off..b_end] } else { rx[0..0] }
+
+        let (status, ctype, resp_body) = std.sync.Shared.with_mutex(h.state, |mut st: ServiceState| -> (u16, str, Vec<u8>) {
+            dispatch_service_request(mut st, req.head.method, path_str, hdr_slice, body_slice)
+        })
+        http.write_bytes_response(mut tx, status, ctype, resp_body.view_of(), date, close)
+    }
+}
+
+priv fn parse_ipv4_addr(host: str) -> u32 {
+    if host == "127.0.0.1" || host == "localhost" {
+        return http.LOOPBACK
+    }
+    http.ANY_ADDR
+}
+
+// Run long-lived `vein serve` daemon with non-blocking HTTP OTLP receiver,
+// background ClickHouse batch flusher + live file tailer, Prometheus /metrics,
+// /healthz, /readyz, and graceful SIGTERM/SIGINT drain.
+pub fn run_serve(
+    move cfg: vein.model.ServeConfig,
+    move filter: vein.pipe.CompiledFilter,
+) needs { vein.sink.Sink, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let addr = parse_ipv4_addr(cfg.host)
+    let port = cfg.port
+    let max_body = cfg.max_body_bytes
+    let listener = http.listen_on(addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let sig_watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.Signals.close(move sig_watcher)?
+
+    log_event("info", "vein_serve_started", "listen=${cfg.host}:$port table=${cfg.ch.database}.${cfg.ch.table} schema=${vein.model.schema_mode_name(cfg.batch.schema)}")
+
+    let state = ServiceState.new(move cfg, move filter)?
+    let shared = std.sync.Shared.new_mutex(move state)
+
+    scope {
+        let bg_task = fork {
+            let bg_state = shared.share()
+            let last_flush = std.sys.Clock.now()
+            while !std.sync.Shared.with_mutex(bg_state, |mut st: ServiceState| st.draining) {
+                poll_tail_files_shared(bg_state) catch {
+                    std.sys.IoError { .. } => log_event("warn", "tail_poll_io_error", "retrying on next tick")
+                }
+                let (_, next_ts) = flush_shared_state(bg_state, false, last_flush) catch {
+                    std.sys.IoError { .. } => (false, last_flush)
+                }
+                last_flush = next_ts
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            // Final drain flush before exiting background worker
+            let _ = flush_shared_state(bg_state, true, last_flush) catch {
+                std.sys.IoError { .. } => (false, last_flush)
+            }
+            std.sync.Shared.release_mutex(move bg_state)
+        }
+
+        let handler = VeinHttpHandler { state: shared.share(), max_body_bytes: max_body }
+        let hcfg = http.Config { max_body: max_body }
+        let sopts = http.ServeOptions {
+            addr: addr,
+            config: hcfg,
+            max_conns: 512,
+            tick_ms: Option.None,
+            drain_ms: 5000,
+        }
+        let srv_res = try {
+            http.serve_on_signals_handler_plain(listener, mut handler, sig_watcher, sopts)?
+        }
+        let VeinHttpHandler { state: h_st, max_body_bytes: _ } = handler
+        std.sync.Shared.release_mutex(move h_st)
+
+        // Signal background worker to do final flush and exit cleanly
+        std.sync.Shared.with_mutex(shared, |mut st: ServiceState| { st.draining = true })
+        let _ = std.tasks.Task.join_ok(move bg_task)
+
+        std.sync.Shared.with_mutex(shared, |mut st: ServiceState| {
+            log_event("info", "vein_serve_stopped", "rows_in=${st.metrics.rows_in} rows_out=${st.metrics.rows_out} batches=${st.metrics.batches_flushed} dlq=${st.metrics.dlq_batches}")
+        })
+        std.sync.Shared.release_mutex(move shared)
+        if srv_res is .Err(e) {
+            fail e
+        }
+    }
+}

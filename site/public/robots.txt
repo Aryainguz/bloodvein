@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://aryainguz.github.io/bloodvein/sitemap.xml
+Sitemap: https://aryainguz.github.io/chvein/sitemap.xml

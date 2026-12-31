@@ -22,8 +22,8 @@ export interface OtlpRow {
 export const OTLP_BENCHMARKS: OtlpRow[] = [
   {
     scale: '100k',
-    collector: 'vein serve (RowBinary+LZ4, --no-redact)',
-    shortName: 'vein serve (no-redact)',
+    collector: 'chvein serve (RowBinary+LZ4, --no-redact)',
+    shortName: 'chvein serve (no-redact)',
     isVein: true,
     rows: 100000,
     medianMs: 152.0,
@@ -38,8 +38,8 @@ export const OTLP_BENCHMARKS: OtlpRow[] = [
   },
   {
     scale: '100k',
-    collector: 'vein serve (RowBinary+LZ4, PII redact)',
-    shortName: 'vein serve (PII redact)',
+    collector: 'chvein serve (RowBinary+LZ4, PII redact)',
+    shortName: 'chvein serve (PII redact)',
     isVein: true,
     rows: 100000,
     medianMs: 163.1,
@@ -71,8 +71,8 @@ export const OTLP_BENCHMARKS: OtlpRow[] = [
   },
   {
     scale: '1M',
-    collector: 'vein serve (RowBinary+LZ4, --no-redact)',
-    shortName: 'vein serve (no-redact)',
+    collector: 'chvein serve (RowBinary+LZ4, --no-redact)',
+    shortName: 'chvein serve (no-redact)',
     isVein: true,
     rows: 1000000,
     medianMs: 696.9,
@@ -87,8 +87,8 @@ export const OTLP_BENCHMARKS: OtlpRow[] = [
   },
   {
     scale: '1M',
-    collector: 'vein serve (RowBinary+LZ4, PII redact)',
-    shortName: 'vein serve (PII redact)',
+    collector: 'chvein serve (RowBinary+LZ4, PII redact)',
+    shortName: 'chvein serve (PII redact)',
     isVein: true,
     rows: 1000000,
     medianMs: 715.7,
@@ -141,36 +141,36 @@ export interface NdjsonRow {
 
 export const NDJSON_MATRIX: NdjsonRow[] = [
   // 1M (208.23 MiB)
-  { dataset: '1M', inputMib: 208.23, impl: 'vein-native (RowBinary+LZ4, 100k batch, --workers 8)', isVein: true, medianMs: 691.7, minMs: 685.3, maxMs: 764.7, rowsPerSec: 1445812, mibPerSec: 301.1, cpuSec: 0.84, peakRssMib: 142.1, binMib: 2.6, chVerified: 567405 },
-  { dataset: '1M', inputMib: 208.23, impl: 'vein-native (RowBinary+LZ4, 100k batch, --workers 1)', isVein: true, medianMs: 1248.7, minMs: 1236.9, maxMs: 1308.9, rowsPerSec: 800845, mibPerSec: 166.8, cpuSec: 0.72, peakRssMib: 36.2, binMib: 2.6, chVerified: 567405 },
-  { dataset: '1M', inputMib: 208.23, impl: 'vein-native (RowBinary+None, 50k batch)', isVein: true, medianMs: 1723.6, minMs: 1692.8, maxMs: 1742.7, rowsPerSec: 580192, mibPerSec: 120.8, cpuSec: 0.64, peakRssMib: 48.8, binMib: 2.07, chVerified: 567405 },
-  { dataset: '1M', inputMib: 208.23, impl: 'vein-native (RowBinary+LZ4, 50k batch)', isVein: true, medianMs: 1853.7, minMs: 1845.4, maxMs: 1895.3, rowsPerSec: 539465, mibPerSec: 112.3, cpuSec: 0.71, peakRssMib: 22.9, binMib: 2.07, chVerified: 567405 },
-  { dataset: '1M', inputMib: 208.23, impl: 'vein-native (JSON+Gzip6, 50k batch)', isVein: true, medianMs: 2367.7, minMs: 2363.5, maxMs: 2373.4, rowsPerSec: 422353, mibPerSec: 87.9, cpuSec: 1.39, peakRssMib: 24.3, binMib: 2.07, chVerified: 567405 },
-  { dataset: '1M', inputMib: 208.23, impl: 'vein-generic (JSON+Gzip6, 50k batch)', isVein: true, medianMs: 2471.8, minMs: 2456.6, maxMs: 2523.0, rowsPerSec: 404562, mibPerSec: 84.2, cpuSec: 1.49, peakRssMib: 24.3, binMib: 2.24, chVerified: 567405 },
+  { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (RowBinary+LZ4, 100k batch, --workers 8)', isVein: true, medianMs: 691.7, minMs: 685.3, maxMs: 764.7, rowsPerSec: 1445812, mibPerSec: 301.1, cpuSec: 0.84, peakRssMib: 142.1, binMib: 2.6, chVerified: 567405 },
+  { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (RowBinary+LZ4, 100k batch, --workers 1)', isVein: true, medianMs: 1248.7, minMs: 1236.9, maxMs: 1308.9, rowsPerSec: 800845, mibPerSec: 166.8, cpuSec: 0.72, peakRssMib: 36.2, binMib: 2.6, chVerified: 567405 },
+  { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (RowBinary+None, 50k batch)', isVein: true, medianMs: 1723.6, minMs: 1692.8, maxMs: 1742.7, rowsPerSec: 580192, mibPerSec: 120.8, cpuSec: 0.64, peakRssMib: 48.8, binMib: 2.07, chVerified: 567405 },
+  { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (RowBinary+LZ4, 50k batch)', isVein: true, medianMs: 1853.7, minMs: 1845.4, maxMs: 1895.3, rowsPerSec: 539465, mibPerSec: 112.3, cpuSec: 0.71, peakRssMib: 22.9, binMib: 2.07, chVerified: 567405 },
+  { dataset: '1M', inputMib: 208.23, impl: 'chvein-native (JSON+Gzip6, 50k batch)', isVein: true, medianMs: 2367.7, minMs: 2363.5, maxMs: 2373.4, rowsPerSec: 422353, mibPerSec: 87.9, cpuSec: 1.39, peakRssMib: 24.3, binMib: 2.07, chVerified: 567405 },
+  { dataset: '1M', inputMib: 208.23, impl: 'chvein-generic (JSON+Gzip6, 50k batch)', isVein: true, medianMs: 2471.8, minMs: 2456.6, maxMs: 2523.0, rowsPerSec: 404562, mibPerSec: 84.2, cpuSec: 1.49, peakRssMib: 24.3, binMib: 2.24, chVerified: 567405 },
   { dataset: '1M', inputMib: 208.23, impl: 'Go 1.27 baseline (JSON+Gzip6)', isVein: false, medianMs: 3699.0, minMs: 3682.2, maxMs: 3857.8, rowsPerSec: 270342, mibPerSec: 56.3, cpuSec: 2.7, peakRssMib: 59.6, binMib: 9.59, chVerified: 567405 },
   { dataset: '1M', inputMib: 208.23, impl: 'Rust 1.85 native baseline (JSON+Gzip6)', isVein: false, medianMs: 3705.4, minMs: 3668.8, maxMs: 3766.3, rowsPerSec: 269876, mibPerSec: 56.2, cpuSec: 2.65, peakRssMib: 19.1, binMib: 0.68, chVerified: 567405 },
   { dataset: '1M', inputMib: 208.23, impl: 'OTel Collector Contrib 0.167.0 (filelog->ch TCP+LZ4)', isVein: false, footnote: true, medianMs: 4962.4, minMs: 4955.8, maxMs: 4962.8, rowsPerSec: 201514, mibPerSec: 42.0, cpuSec: 12.51, peakRssMib: 1159.3, binMib: 390.8, chVerified: 1000000 },
   { dataset: '1M', inputMib: 208.23, impl: 'Vector 0.64.0 (Rust, VRL filter+redact+Gzip)', isVein: false, medianMs: 5415.7, minMs: 5412.9, maxMs: 5456.0, rowsPerSec: 184647, mibPerSec: 38.4, cpuSec: 10.37, peakRssMib: 265.0, binMib: 161.7, chVerified: 567405 },
 
   // 5M (1,041.13 MiB)
-  { dataset: '5M', inputMib: 1041.13, impl: 'vein-native (RowBinary+LZ4, 50k batch)', isVein: true, medianMs: 9187.4, minMs: 9074.8, maxMs: 9234.0, rowsPerSec: 544225, mibPerSec: 113.3, cpuSec: 3.5, peakRssMib: 23.6, binMib: 2.07, chVerified: 2836135 },
-  { dataset: '5M', inputMib: 1041.13, impl: 'vein-native (JSON+Gzip6, 50k batch)', isVein: true, medianMs: 11913.8, minMs: 11909.6, maxMs: 12025.7, rowsPerSec: 419681, mibPerSec: 87.4, cpuSec: 6.86, peakRssMib: 24.2, binMib: 2.07, chVerified: 2836135 },
+  { dataset: '5M', inputMib: 1041.13, impl: 'chvein-native (RowBinary+LZ4, 50k batch)', isVein: true, medianMs: 9187.4, minMs: 9074.8, maxMs: 9234.0, rowsPerSec: 544225, mibPerSec: 113.3, cpuSec: 3.5, peakRssMib: 23.6, binMib: 2.07, chVerified: 2836135 },
+  { dataset: '5M', inputMib: 1041.13, impl: 'chvein-native (JSON+Gzip6, 50k batch)', isVein: true, medianMs: 11913.8, minMs: 11909.6, maxMs: 12025.7, rowsPerSec: 419681, mibPerSec: 87.4, cpuSec: 6.86, peakRssMib: 24.2, binMib: 2.07, chVerified: 2836135 },
   { dataset: '5M', inputMib: 1041.13, impl: 'Go 1.27 baseline (JSON+Gzip6)', isVein: false, medianMs: 18111.4, minMs: 18086.4, maxMs: 18287.6, rowsPerSec: 276068, mibPerSec: 57.5, cpuSec: 13.15, peakRssMib: 59.1, binMib: 9.59, chVerified: 2836135 },
   { dataset: '5M', inputMib: 1041.13, impl: 'Rust 1.85 native baseline (JSON+Gzip6)', isVein: false, medianMs: 18364.7, minMs: 18296.0, maxMs: 18469.9, rowsPerSec: 272261, mibPerSec: 56.7, cpuSec: 13.13, peakRssMib: 19.1, binMib: 0.68, chVerified: 2836135 },
 
   // 100k (20.83 MiB)
-  { dataset: '100k', inputMib: 20.83, impl: 'vein-native (RowBinary+None)', isVein: true, medianMs: 227.5, minMs: 227.3, maxMs: 237.4, rowsPerSec: 439491, mibPerSec: 91.5, cpuSec: 0.08, peakRssMib: 30.0, binMib: 2.07, chVerified: 56995 },
-  { dataset: '100k', inputMib: 20.83, impl: 'vein-native (RowBinary+LZ4)', isVein: true, medianMs: 247.2, minMs: 237.5, maxMs: 249.5, rowsPerSec: 404485, mibPerSec: 84.2, cpuSec: 0.08, peakRssMib: 16.3, binMib: 2.07, chVerified: 56995 },
-  { dataset: '100k', inputMib: 20.83, impl: 'vein-native (JSON+Gzip6)', isVein: true, medianMs: 248.4, minMs: 248.1, maxMs: 249.0, rowsPerSec: 402498, mibPerSec: 83.8, cpuSec: 0.15, peakRssMib: 21.3, binMib: 2.07, chVerified: 56995 },
+  { dataset: '100k', inputMib: 20.83, impl: 'chvein-native (RowBinary+None)', isVein: true, medianMs: 227.5, minMs: 227.3, maxMs: 237.4, rowsPerSec: 439491, mibPerSec: 91.5, cpuSec: 0.08, peakRssMib: 30.0, binMib: 2.07, chVerified: 56995 },
+  { dataset: '100k', inputMib: 20.83, impl: 'chvein-native (RowBinary+LZ4)', isVein: true, medianMs: 247.2, minMs: 237.5, maxMs: 249.5, rowsPerSec: 404485, mibPerSec: 84.2, cpuSec: 0.08, peakRssMib: 16.3, binMib: 2.07, chVerified: 56995 },
+  { dataset: '100k', inputMib: 20.83, impl: 'chvein-native (JSON+Gzip6)', isVein: true, medianMs: 248.4, minMs: 248.1, maxMs: 249.0, rowsPerSec: 402498, mibPerSec: 83.8, cpuSec: 0.15, peakRssMib: 21.3, binMib: 2.07, chVerified: 56995 },
   { dataset: '100k', inputMib: 20.83, impl: 'Rust 1.85 native baseline (JSON+Gzip6)', isVein: false, medianMs: 380.8, minMs: 369.1, maxMs: 382.2, rowsPerSec: 262639, mibPerSec: 54.7, cpuSec: 0.27, peakRssMib: 18.0, binMib: 0.68, chVerified: 56995 },
   { dataset: '100k', inputMib: 20.83, impl: 'Go 1.27 baseline (JSON+Gzip6)', isVein: false, medianMs: 389.7, minMs: 379.7, maxMs: 392.6, rowsPerSec: 256603, mibPerSec: 53.4, cpuSec: 0.3, peakRssMib: 50.3, binMib: 9.59, chVerified: 56995 },
   { dataset: '100k', inputMib: 20.83, impl: 'OTel Collector Contrib 0.167.0 (filelog->ch TCP+LZ4)', isVein: false, footnote: true, medianMs: 1426.7, minMs: 1325.8, maxMs: 1430.2, rowsPerSec: 70093, mibPerSec: 14.6, cpuSec: 1.64, peakRssMib: 655.6, binMib: 390.8, chVerified: 100000 },
   { dataset: '100k', inputMib: 20.83, impl: 'Vector 0.64.0 (Rust, VRL filter+redact+Gzip)', isVein: false, medianMs: 1644.7, minMs: 1642.4, maxMs: 1646.2, rowsPerSec: 60803, mibPerSec: 12.7, cpuSec: 1.22, peakRssMib: 191.2, binMib: 161.7, chVerified: 56995 },
 
   // 10k (2.08 MiB)
-  { dataset: '10k', inputMib: 2.08, impl: 'vein-native (RowBinary+None)', isVein: true, medianMs: 67.9, minMs: 67.3, maxMs: 68.1, rowsPerSec: 147239, mibPerSec: 30.7, cpuSec: 0.01, peakRssMib: 14.9, binMib: 2.07, chVerified: 5720 },
-  { dataset: '10k', inputMib: 2.08, impl: 'vein-native (RowBinary+LZ4)', isVein: true, medianMs: 77.4, minMs: 76.7, maxMs: 77.4, rowsPerSec: 129276, mibPerSec: 26.9, cpuSec: 0.01, peakRssMib: 14.9, binMib: 2.07, chVerified: 5720 },
-  { dataset: '10k', inputMib: 2.08, impl: 'vein-native (JSON+Gzip6)', isVein: true, medianMs: 79.1, minMs: 78.1, maxMs: 89.1, rowsPerSec: 126440, mibPerSec: 26.3, cpuSec: 0.02, peakRssMib: 14.9, binMib: 2.07, chVerified: 5720 },
+  { dataset: '10k', inputMib: 2.08, impl: 'chvein-native (RowBinary+None)', isVein: true, medianMs: 67.9, minMs: 67.3, maxMs: 68.1, rowsPerSec: 147239, mibPerSec: 30.7, cpuSec: 0.01, peakRssMib: 14.9, binMib: 2.07, chVerified: 5720 },
+  { dataset: '10k', inputMib: 2.08, impl: 'chvein-native (RowBinary+LZ4)', isVein: true, medianMs: 77.4, minMs: 76.7, maxMs: 77.4, rowsPerSec: 129276, mibPerSec: 26.9, cpuSec: 0.01, peakRssMib: 14.9, binMib: 2.07, chVerified: 5720 },
+  { dataset: '10k', inputMib: 2.08, impl: 'chvein-native (JSON+Gzip6)', isVein: true, medianMs: 79.1, minMs: 78.1, maxMs: 89.1, rowsPerSec: 126440, mibPerSec: 26.3, cpuSec: 0.02, peakRssMib: 14.9, binMib: 2.07, chVerified: 5720 },
   { dataset: '10k', inputMib: 2.08, impl: 'Go 1.27 baseline (JSON+Gzip6)', isVein: false, medianMs: 98.0, minMs: 96.6, maxMs: 99.2, rowsPerSec: 102086, mibPerSec: 21.3, cpuSec: 0.04, peakRssMib: 16.8, binMib: 9.59, chVerified: 5720 },
   { dataset: '10k', inputMib: 2.08, impl: 'Rust 1.85 native baseline (JSON+Gzip6)', isVein: false, medianMs: 98.0, minMs: 97.2, maxMs: 98.6, rowsPerSec: 102005, mibPerSec: 21.2, cpuSec: 0.03, peakRssMib: 15.0, binMib: 0.68, chVerified: 5720 },
 ];
@@ -200,9 +200,9 @@ export const WORKER_SCALING: WorkerRow[] = [
 ];
 
 export const BINARY_SIZES = [
-  { name: 'vein-small (--opt=s --lto=full + strip)', sizeMib: 1.93, note: 'Full sharded serve + OTLP protobuf', isVein: true },
-  { name: 'vein-native (--release --lto=full + strip)', sizeMib: 2.60, note: 'Default release binary', isVein: true },
-  { name: 'vein-generic (BLOOD_CPU=generic + strip)', sizeMib: 2.85, note: 'Portable x86-64 build', isVein: true },
+  { name: 'chvein-small (--opt=s --lto=full + strip)', sizeMib: 1.93, note: 'Full sharded serve + OTLP protobuf', isVein: true },
+  { name: 'chvein-native (--release --lto=full + strip)', sizeMib: 2.60, note: 'Default release binary', isVein: true },
+  { name: 'chvein-generic (BLOOD_CPU=generic + strip)', sizeMib: 2.85, note: 'Portable x86-64 build', isVein: true },
   { name: 'Rust 1.85 baseline (minimal shipper)', sizeMib: 0.68, note: 'NDJSON-only custom baseline', isVein: false },
   { name: 'Go 1.27 baseline (minimal shipper)', sizeMib: 9.59, note: 'NDJSON-only custom baseline', isVein: false },
   { name: 'Vector 0.64.0 (official release)', sizeMib: 161.7, note: 'Full multi-sink collector', isVein: false },
@@ -210,25 +210,25 @@ export const BINARY_SIZES = [
 ];
 
 export const PROMETHEUS_METRICS = [
-  { name: 'vein_rows_in_total', type: 'counter', desc: 'Total log records received (OTLP + file tail)' },
-  { name: 'vein_rows_out_total', type: 'counter', desc: 'Total log records encoded and queued for ClickHouse' },
-  { name: 'vein_rows_dropped_total', type: 'counter', desc: 'Total log records dropped by filter predicates' },
-  { name: 'vein_rows_redacted_total', type: 'counter', desc: 'Total log records processed through PII redaction' },
-  { name: 'vein_rows_malformed_total', type: 'counter', desc: 'Total malformed NDJSON lines skipped' },
-  { name: 'vein_batches_flushed_total', type: 'counter', desc: 'Total batches successfully committed to ClickHouse' },
-  { name: 'vein_retries_total', type: 'counter', desc: 'Total ClickHouse HTTP batch retries' },
-  { name: 'vein_dlq_batches_total', type: 'counter', desc: 'Total batches spilled to dead-letter queue' },
-  { name: 'vein_queue_depth', type: 'gauge', desc: 'Current buffered rows waiting to flush' },
-  { name: 'vein_http_requests_total{endpoint,status}', type: 'counter', desc: 'HTTP requests by endpoint and status (200, 400, 413, 429)' },
-  { name: 'vein_flush_latency_seconds', type: 'histogram', desc: 'ClickHouse batch flush latency (5ms -> 2.5s + +Inf)' },
+  { name: 'chvein_rows_in_total', type: 'counter', desc: 'Total log records received (OTLP + file tail)' },
+  { name: 'chvein_rows_out_total', type: 'counter', desc: 'Total log records encoded and queued for ClickHouse' },
+  { name: 'chvein_rows_dropped_total', type: 'counter', desc: 'Total log records dropped by filter predicates' },
+  { name: 'chvein_rows_redacted_total', type: 'counter', desc: 'Total log records processed through PII redaction' },
+  { name: 'chvein_rows_malformed_total', type: 'counter', desc: 'Total malformed NDJSON lines skipped' },
+  { name: 'chvein_batches_flushed_total', type: 'counter', desc: 'Total batches successfully committed to ClickHouse' },
+  { name: 'chvein_retries_total', type: 'counter', desc: 'Total ClickHouse HTTP batch retries' },
+  { name: 'chvein_dlq_batches_total', type: 'counter', desc: 'Total batches spilled to dead-letter queue' },
+  { name: 'chvein_queue_depth', type: 'gauge', desc: 'Current buffered rows waiting to flush' },
+  { name: 'chvein_http_requests_total{endpoint,status}', type: 'counter', desc: 'HTTP requests by endpoint and status (200, 400, 413, 429)' },
+  { name: 'chvein_flush_latency_seconds', type: 'histogram', desc: 'ClickHouse batch flush latency (5ms -> 2.5s + +Inf)' },
 ];
 
 export const CLI_COMMANDS = [
-  { cmd: 'vein serve [OPTIONS]', desc: 'Long-lived OTLP/HTTP (:4318/v1/logs) + live file-tail daemon' },
-  { cmd: 'vein ship [FILE|-] [OPTIONS]', desc: 'High-throughput batch/stream NDJSON shipper (--workers N)' },
-  { cmd: 'vein otlp <FILE> [OPTIONS]', desc: 'One-shot OTLP protobuf/JSON (+ gzip) file ingest' },
-  { cmd: 'vein init [OPTIONS]', desc: 'Create ClickStack / HyperDX 16-col otel_logs table' },
-  { cmd: 'vein dlq-replay <DIR> [OPTIONS]', desc: 'Replay .dlq batches into ClickHouse (deletes only on HTTP 200)' },
-  { cmd: 'vein check-config [OPTIONS]', desc: 'Fail-fast TOML/env config validation (exits 2 on errors)' },
-  { cmd: 'vein bench <FILE> [OPTIONS]', desc: 'Local dry-run pipeline benchmark' },
+  { cmd: 'chvein serve [OPTIONS]', desc: 'Long-lived OTLP/HTTP (:4318/v1/logs) + live file-tail daemon' },
+  { cmd: 'chvein ship [FILE|-] [OPTIONS]', desc: 'High-throughput batch/stream NDJSON shipper (--workers N)' },
+  { cmd: 'chvein otlp <FILE> [OPTIONS]', desc: 'One-shot OTLP protobuf/JSON (+ gzip) file ingest' },
+  { cmd: 'chvein init [OPTIONS]', desc: 'Create ClickStack / HyperDX 16-col otel_logs table' },
+  { cmd: 'chvein dlq-replay <DIR> [OPTIONS]', desc: 'Replay .dlq batches into ClickHouse (deletes only on HTTP 200)' },
+  { cmd: 'chvein check-config [OPTIONS]', desc: 'Fail-fast TOML/env config validation (exits 2 on errors)' },
+  { cmd: 'chvein bench <FILE> [OPTIONS]', desc: 'Local dry-run pipeline benchmark' },
 ];

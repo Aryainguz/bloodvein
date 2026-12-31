@@ -4,7 +4,10 @@ pub struct ServeConfig {
     pub host: str,
     pub port: u16,
     pub max_queue_rows: u64,
+    pub max_queue_bytes: u64,
     pub max_body_bytes: u64,
+    pub max_connections: u64,
+    pub drain_timeout_ms: u64,
     pub workers: u64,
     pub create_table: bool,
     pub tail_files: Vec<str>,
@@ -28,7 +31,10 @@ pub fn default_serve_config() -> ServeConfig {
         host: "0.0.0.0",
         port: 4318,
         max_queue_rows: 1000000,
+        max_queue_bytes: 67108864,
         max_body_bytes: 16777216,
+        max_connections: 4096,
+        drain_timeout_ms: 10000,
         workers: 0,
         create_table: false,
         tail_files: [],
@@ -164,6 +170,9 @@ pub fn parse_toml_config(text: str) -> ServeConfig fails { ConfigError } {
                 cfg.port = p.to_u16()
             }
             else if key == "max_queue_rows" { cfg.max_queue_rows = parse_toml_u64("server.max_queue_rows", val)? }
+            else if key == "max_queue_bytes" { cfg.max_queue_bytes = parse_toml_u64("server.max_queue_bytes", val)? }
+            else if key == "max_connections" { cfg.max_connections = parse_toml_u64("server.max_connections", val)? }
+            else if key == "drain_timeout_ms" { cfg.drain_timeout_ms = parse_toml_u64("server.drain_timeout_ms", val)? }
             else if key == "max_body_bytes" { cfg.max_body_bytes = parse_toml_u64("server.max_body_bytes", val)? }
             else if key == "workers" { cfg.workers = parse_toml_u64("server.workers", val)? }
             else if key == "create_table" { cfg.create_table = parse_toml_bool("server.create_table", val)? }
@@ -257,6 +266,18 @@ pub fn validate_serve_config(cfg: ServeConfig) fails { ConfigError } {
     }
     if cfg.max_queue_rows == 0 {
         fail ConfigError.InvalidValue { field: "server.max_queue_rows", detail: "must be > 0" }
+    }
+    if cfg.max_queue_bytes < 1048576 {
+        fail ConfigError.InvalidValue { field: "server.max_queue_bytes", detail: "must be >= 1048576 (1 MiB)" }
+    }
+    if cfg.max_connections == 0 || cfg.max_connections > 100000 {
+        fail ConfigError.InvalidValue { field: "server.max_connections", detail: "must be 1..100000" }
+    }
+    if cfg.drain_timeout_ms < 100 || cfg.drain_timeout_ms > 3600000 {
+        fail ConfigError.InvalidValue { field: "server.drain_timeout_ms", detail: "must be 100..3600000" }
+    }
+    if cfg.ch.timeout_ms == 0 || cfg.ch.timeout_ms > 3600000 {
+        fail ConfigError.InvalidValue { field: "clickhouse.timeout_ms", detail: "must be 1..3600000" }
     }
     if cfg.max_body_bytes == 0 || cfg.max_body_bytes > 67108864 {
         fail ConfigError.InvalidValue { field: "server.max_body_bytes", detail: "must be 1..67108864" }

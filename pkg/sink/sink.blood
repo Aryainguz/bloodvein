@@ -38,93 +38,109 @@ pub fn compress_payload(
     }
 }
 
-pub fn compute_backoff_ms(attempt: u64, cfg: chvein.model.RetryConfig) -> u64 {
-    let shift = if attempt > 10 { 10 } else { attempt }
-    let mult: u64 = 1 << shift
-    let delay = cfg.base_backoff_ms * mult
-    if delay > cfg.max_backoff_ms {
-        cfg.max_backoff_ms
-    } else {
-        delay
+// Undo compress_payload; `.None` if the payload is damaged.
+priv fn decompress_payload(batch: chvein.model.EncodedBatch) -> Option<Vec<u8>> {
+    match batch.compression {
+        chvein.model.Compression.None => .Some(batch.payload.clone()),
+        chvein.model.Compression.Gzip => {
+            match try { std.compress.gzip.decompress(batch.payload.view_of(), MAX_BATCH_BYTES)? } {
+                .Ok(raw) => .Some(raw),
+                .Err(_) => .None,
+            }
+        },
+        chvein.model.Compression.Lz4 => {
+            match try { lz4.decompress_frame(batch.payload.view_of(), MAX_BATCH_BYTES)? } {
+                .Ok(raw) => .Some(raw),
+                .Err(_) => .None,
+            }
+        },
     }
 }
 
+pub fn compute_backoff_ms(attempt: u64, cfg: chvein.model.RetryConfig) -> u64 {
+    let shift = if attempt > 10 { 10 } else { attempt }
+    let mult: u64 = 1 << shift
+    if cfg.base_backoff_ms > cfg.max_backoff_ms / mult {
+        cfg.max_backoff_ms
+    } else {
+        cfg.base_backoff_ms * mult
+    }
+}
+
+// The backoff less up to a quarter, so senders that failed together do not retry together.
+pub fn jittered_backoff_ms(attempt: u64, cfg: chvein.model.RetryConfig) -> u64 needs { std.sys.Clock } {
+    let delay = compute_backoff_ms(attempt, cfg)
+    delay - (std.sys.Clock.now() / 1000) % (delay / 4 + 1)
+}
+
+// Returns the path written, or `.None` when no DLQ directory is configured.
 priv fn write_unique_dlq_file(
     dlq_dir: str,
     prefix: str,
     extension: str,
     batch_seq: u64,
     payload: Vec<u8>,
-) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     if dlq_dir.len() == 0 {
-        return false
+        return .None
     }
     std.sys.Fs.make_dir_all(dlq_dir)?
-    let ts_ns = std.sys.Clock.now()
+    let ts_ns = std.sys.Clock.wall().ns
     let suffix: u64 = 0
     let file_path = std.path.join(dlq_dir, "$prefix-$ts_ns-$batch_seq.$extension")
     while std.sys.Fs.exists(file_path)? {
         suffix += 1
         file_path = std.path.join(dlq_dir, "$prefix-$ts_ns-$batch_seq-$suffix.$extension")
     }
-    std.sys.Fs.write(file_path, payload)?
-    true
+    // Written aside, synced and renamed, so replay never meets half a batch.
+    std.sys.Fs.write_durable(file_path, payload.view_of(), std.os.SyncMode.Ordered)?
+    .Some(file_path)
 }
 
-// Persist a failed batch inside the configured DLQ directory with a unique, non-colliding name.
-// Returns true if written to DLQ, false if no DLQ directory is configured.
+// Save an undelivered batch under a unique name that records how to replay it.
 pub fn persist_dlq(
     dlq_dir: str,
     batch_seq: u64,
-    payload: Vec<u8>,
-) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    write_unique_dlq_file(dlq_dir, "batch", "dlq", batch_seq, payload)?
+    batch: chvein.model.EncodedBatch,
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    write_unique_dlq_file(dlq_dir, "batch", dlq_extension(batch.format, batch.compression), batch_seq, batch.payload)?
 }
 
+// Bounded delivery for one-shot commands: retry what waiting can fix up to `max_retries` times,
+// split around refused rows, and put the rest in the DLQ.
 pub fn send_batch_with_retry(
     batch: chvein.model.EncodedBatch,
     retry: chvein.model.RetryConfig,
     batch_seq: u64,
     mut stats: chvein.model.PipeStats,
 ) -> SendOutcome needs { Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    let attempt: u64 = 0
-    while true {
-        let res = try {
-            Sink.write_batch(batch)?
+    let retried: u64 = 0
+    let result = deliver_batch(batch, |failure: SendFailure| -> NextStep {
+        if failure.error is chvein.model.SinkError.Permanent { .. } {
+            return NextStep.Isolate
         }
-        if res.is_ok() {
-            stats.batches_sent += 1
-            return SendOutcome.Delivered
+        if !chvein.model.is_retryable(failure.error) || failure.attempt >= retry.max_retries {
+            return NextStep.GiveUp
         }
-        let err = match res {
-            .Ok(_) => chvein.model.SinkError.Transport { detail: "" },
-            .Err(e) => e,
-        }
-        let can_retry = chvein.model.is_retryable(err) && attempt < retry.max_retries
-        if !can_retry {
-            let saved = persist_dlq(retry.dlq_path, batch_seq, batch.payload)?
-            if saved {
-                stats.batches_dlq += 1
-                return SendOutcome.SpilledToDlq
-            }
-            stats.batches_dropped += 1
-            return SendOutcome.Failed
-        }
-        stats.batches_retried += 1
-        let wait_ms = compute_backoff_ms(attempt, retry)
-        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
-        attempt += 1
+        retried += 1
+        std.sys.Clock.sleep(std.time.millis(jittered_backoff_ms(failure.attempt, retry).to_i64()))
+        NextStep.Retry
+    })
+    stats.batches_retried += retried
+    if result.complete {
+        stats.batches_sent += 1
+        return SendOutcome.Delivered
     }
+    let saved = match result.leftover {
+        .Some(rest) => persist_dlq(retry.dlq_path, batch_seq, rest)?,
+        .None => persist_dlq(retry.dlq_path, batch_seq, batch)?,
+    }
+    if saved.is_some() {
+        stats.batches_dlq += 1
+        return SendOutcome.SpilledToDlq
+    }
+    stats.batches_dropped += 1
     SendOutcome.Failed
-}
-
-pub fn send_with_retry(
-    batch: chvein.model.EncodedBatch,
-    retry: chvein.model.RetryConfig,
-    batch_seq: u64,
-    mut stats: chvein.model.PipeStats,
-) -> bool needs { Sink, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    send_batch_with_retry(batch, retry, batch_seq, mut stats)? == SendOutcome.Delivered
 }
 
 pub struct Batcher {
@@ -189,6 +205,7 @@ pub fn Batcher.flush_outcome(
         payload: payload,
         format: b.cfg.format,
         compression: b.cfg.compression,
+        schema: b.cfg.schema,
     }
     b.batch_seq += 1
     let seq = b.batch_seq

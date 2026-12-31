@@ -228,6 +228,7 @@ priv fn send_serve_batch(
         payload: compressed,
         format: bcfg.format,
         compression: bcfg.compression,
+        schema: bcfg.schema,
     }
     let delta_stats = chvein.model.empty_stats()
     let outcome = chvein.sink.send_batch_with_retry(enc, rcfg, batch.seq, mut delta_stats)?

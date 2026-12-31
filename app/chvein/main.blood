@@ -606,7 +606,7 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
                     return 2
                 },
             }
-            let url = chvein.sink.build_insert_url(scfg.ch, scfg.batch.format)
+            let url = chvein.sink.build_insert_url(scfg.ch, scfg.batch.format, scfg.batch.schema)
             let pwd_state = if scfg.ch.password.len() > 0 { "set" } else { "empty" }
             let comp = chvein.model.compression_encoding(scfg.batch.compression)
             let fmt = chvein.model.wire_format_name(scfg.batch.format)
@@ -696,7 +696,7 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
             let ch_cfg = cfg.ch.clone()
             let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
             let failed_batches: u64 = 0
-            provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg) } {
+            provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg), chvein.sink.ReportFailures("otlp") } {
                 let batcher = chvein.sink.Batcher.new(cfg.batch, cfg.retry.clone())
                 let stats = chvein.model.empty_stats()
                 let payload_view = expanded.view_of()
@@ -722,7 +722,7 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
         let rcfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
         let ship_failed: u64 = 0
         let input_ok = true
-        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg) } {
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(rcfg), chvein.sink.ClickHouse(move ch_cfg), chvein.sink.ReportFailures(cfg.cmd) } {
             if cfg.create_table {
                 let cres = try {
                     chvein.sink.create_table_in_clickhouse(cfg.ch, cfg.batch.schema)?
@@ -739,10 +739,13 @@ pub fn main() -> u8 fails { std.sys.IoError, regex.Refused, chvein.tail.OtlpErro
                 }
                 let stats = chvein.model.empty_stats()
                 let rres = try {
-                    chvein.sink.replay_dlq_dir(cfg.input_path, cfg.batch.format, cfg.batch.compression, cfg.retry, mut stats)?
+                    chvein.sink.replay_dlq_dir(cfg.input_path, cfg.batch.format, cfg.batch.compression, cfg.batch.schema, cfg.retry, mut stats)?
                 }
                 match rres {
                     .Ok(res) => {
+                        for problem in res.problems {
+                            std.sys.Stdio.eprintln("chvein dlq-replay: $problem")
+                        }
                         let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
                         print_out("replayed=${res.replayed} failed=${res.failed} bytes_replayed=${res.bytes_replayed} elapsed_ms=$elapsed_ms\n")?
                         return if res.failed > 0 { 1 } else { 0 }

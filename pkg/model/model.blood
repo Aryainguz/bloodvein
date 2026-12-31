@@ -250,6 +250,8 @@ pub fn default_batch_config() -> BatchConfig {
     }
 }
 
+// `max_retries` bounds one-shot commands (ship, otlp, dlq-replay): the default waits about 30 s.
+// `serve` ignores it for outages, which it retries until ClickHouse accepts the batch.
 pub struct RetryConfig {
     pub max_retries: u64,
     pub base_backoff_ms: u64,
@@ -259,7 +261,7 @@ pub struct RetryConfig {
 
 pub fn default_retry_config() -> RetryConfig {
     RetryConfig {
-        max_retries: 3,
+        max_retries: 12,
         base_backoff_ms: 100,
         max_backoff_ms: 5000,
         dlq_path: "",
@@ -319,20 +321,27 @@ pub fn empty_stats() -> PipeStats {
     }
 }
 
+// Why an insert did not land. The kind decides what happens to the rows, so it follows
+// ClickHouse's exception code rather than the HTTP status, which is 500 for almost anything.
 @derive(Eq, Show)
 pub enum SinkError {
+    // Overload or an outage: the same batch works later.
     Transient { status: u16, detail: str },
+    // Missing table, bad credentials, read-only user: works once an operator repairs it.
+    Setup { status: u16, detail: str },
+    // An exception code we cannot place: retried first, then checked by splitting the batch.
+    Unknown { status: u16, detail: str },
+    // ClickHouse refused the data itself: resending the same rows never works.
     Permanent { status: u16, detail: str },
     Transport { detail: str },
     Encode { detail: str },
 }
 
+// Whether waiting alone can fix it (what a one-shot command should retry).
 pub fn is_retryable(err: SinkError) -> bool {
     match err {
-        SinkError.Transient { .. } => true,
-        SinkError.Transport { .. } => true,
-        SinkError.Permanent { .. } => false,
-        SinkError.Encode { .. } => false,
+        SinkError.Transient { .. } | SinkError.Transport { .. } | SinkError.Unknown { .. } => true,
+        SinkError.Setup { .. } | SinkError.Permanent { .. } | SinkError.Encode { .. } => false,
     }
 }
 
@@ -341,4 +350,5 @@ pub struct EncodedBatch {
     pub payload: Vec<u8>,
     pub format: WireFormat,
     pub compression: Compression,
+    pub schema: SchemaMode,
 }

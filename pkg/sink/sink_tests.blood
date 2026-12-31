@@ -9,10 +9,140 @@ test "build_insert_url formats database, table, and wire format" {
         password: "",
         timeout_ms: 5000,
     }
-    let u1 = build_insert_url(cfg, chvein.model.WireFormat.JsonEachRow)
-    assert u1 == "http://127.0.0.1:8123/?database=obs&query=INSERT+INTO+otel_logs+FORMAT+JSONEachRow"
-    let u2 = build_insert_url(cfg, chvein.model.WireFormat.RowBinary)
-    assert u2 == "http://127.0.0.1:8123/?database=obs&query=INSERT+INTO+otel_logs+FORMAT+RowBinary"
+    let u1 = build_insert_url(cfg, chvein.model.WireFormat.JsonEachRow, chvein.model.SchemaMode.ClickStack)
+    assert u1.starts_with("http://127.0.0.1:8123/?database=obs&query=INSERT+INTO+otel_logs+%28Timestamp%2CTraceId%2C")
+    assert u1.ends_with("%2CEventName%29+FORMAT+JSONEachRow")
+    let u2 = build_insert_url(cfg, chvein.model.WireFormat.RowBinary, chvein.model.SchemaMode.Compact)
+    assert u2.starts_with("http://127.0.0.1:8123/?database=obs&query=INSERT+INTO+otel_logs+%28Timestamp%2CSeverityText%2C")
+    assert u2.ends_with("%2CLogAttributes%29+FORMAT+RowBinary")
+}
+
+test "insert_query keeps EventName as an attribute for tables without that column" {
+    let q = insert_query("t", chvein.model.WireFormat.RowBinary, chvein.model.SchemaMode.ClickStack, false)
+    assert q.contains("ScopeAttributes,LogAttributes) SELECT Timestamp,")
+    assert q.contains("ScopeAttributes,if(EventName='',LogAttributes,")
+    assert q.contains("EventName String') FORMAT RowBinary")
+}
+
+priv fn kind(status: u16, code: u64, body: str) -> str {
+    match classify_failure(status, code, body) {
+        chvein.model.SinkError.Transient { .. } => "transient",
+        chvein.model.SinkError.Setup { .. } => "setup",
+        chvein.model.SinkError.Unknown { .. } => "unknown",
+        chvein.model.SinkError.Permanent { .. } => "permanent",
+        chvein.model.SinkError.Transport { .. } | chvein.model.SinkError.Encode { .. } => "other",
+    }
+}
+
+test "classify_failure follows the exception code, not the HTTP status" {
+    // Bad data and overload both arrive as HTTP 500.
+    assert kind(500, 252, "Too many partitions for single INSERT block (more than 100)") == "permanent"
+    assert kind(500, 252, "Too many parts (300). Merges are processing slower") == "transient"
+    assert kind(500, 241, "Memory limit exceeded") == "transient"
+    assert kind(500, 33, "Cannot read all data") == "permanent"
+    assert kind(404, 60, "Unknown table") == "setup"
+    assert kind(403, 516, "Authentication failed") == "setup"
+    assert kind(500, 164, "readonly") == "setup"
+    assert kind(500, 123456, "new") == "unknown"
+    // No code: a proxy answered.
+    assert kind(502, 0, "") == "transient"
+    assert kind(413, 0, "") == "permanent"
+    assert exception_code(.None, "Code: 60. DB::Exception: Table x") == 60
+    assert exception_code(.Some("241"), "") == 241
+    assert exception_code(.None, "<html>bad gateway</html>") == 0
+}
+
+test "error text is one short line" {
+    let long = "x".repeat(1000)
+    let shown = describe_sink_error(chvein.model.SinkError.Permanent { status: 400, detail: "a\nb$long" })
+    assert shown.starts_with("HTTP 400 a bxxx")
+    assert shown.len() < 330
+}
+
+test "split_rows finds every row the encoders write, in both formats and schemas" {
+    let log = chvein.model.ClickStackLog {
+        Timestamp: 1767150000000, SeverityText: "ERROR", SeverityNumber: 17, ServiceName: "svc",
+        TraceId: "0123456789abcdef0123456789abcdef", SpanId: "0123456789abcdef", StatusCode: 502,
+        LatencyMs: 842, Path: "/p", Body: "b".repeat(300), LogAttributes: "{\"k\":\"v\"}",
+    }
+    for schema in [chvein.model.SchemaMode.ClickStack, chvein.model.SchemaMode.Compact] {
+        for fmt in [chvein.model.WireFormat.JsonEachRow, chvein.model.WireFormat.RowBinary] {
+            let out = std.bytes.Bytes.new()
+            let ends: Vec<u64> = []
+            for _ in 0..3 {
+                if schema == chvein.model.SchemaMode.ClickStack {
+                    chvein.pipe.encode_otel_log(chvein.model.to_otel_log_row(log), fmt, mut out)
+                } else {
+                    chvein.pipe.encode_log(log, fmt, mut out)
+                }
+                ends.push(out.len())
+            }
+            let rows = split_rows(out.view_of(), fmt, schema) ?? []
+            assert rows.len() == 3
+            assert rows[0].end == ends[0]
+            assert rows[1].start == ends[0]
+            assert rows[2].end == ends[2]
+            assert rows[0].time > 0
+            // Damaged bytes are reported, not sent.
+            if fmt == chvein.model.WireFormat.RowBinary {
+                assert split_rows(out.view_of()[0..out.len() - 1], fmt, schema).is_none()
+            }
+        }
+    }
+}
+
+test "one refused row costs only itself, whatever its neighbours" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, PoisonSink("bad") } {
+        let buf = std.bytes.Bytes.new()
+        for i in 0..100 {
+            let word = if i == 37 || i == 80 { "bad" } else { "ok" }
+            buf.push_str("{\"Timestamp\":\"$i.0\",\"m\":\"$word\"}\n")
+        }
+        let batch = chvein.model.EncodedBatch {
+            row_count: 100, payload: std.bytes.Bytes.into_vec(move buf),
+            format: chvein.model.WireFormat.JsonEachRow, compression: chvein.model.Compression.None,
+            schema: chvein.model.SchemaMode.ClickStack,
+        }
+        let res = deliver_batch(batch, |_f: SendFailure| -> NextStep { NextStep.Isolate })
+        assert !res.complete
+        assert res.delivered_rows == 98
+        assert res.refused_rows == 2
+        assert FakeSinkCtrl.accepted_rows() == 98
+        assert res.leftover is .Some(_)
+        if res.leftover is .Some(rest) {
+            assert rest.row_count == 2
+            assert (std.text.from_utf8_slice(rest.payload.view_of()) ?? "").contains("\"37.0\"")
+        }
+    }
+}
+
+test "a batch ClickHouse refuses entirely stops after a bounded number of inserts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, FakeSink(100000, 400) } {
+        let buf = std.bytes.Bytes.new()
+        for i in 0..5000 {
+            buf.push_str("{\"Timestamp\":\"$i.0\"}\n")
+        }
+        let batch = chvein.model.EncodedBatch {
+            row_count: 5000, payload: std.bytes.Bytes.into_vec(move buf),
+            format: chvein.model.WireFormat.JsonEachRow, compression: chvein.model.Compression.None,
+            schema: chvein.model.SchemaMode.ClickStack,
+        }
+        let res = deliver_batch(batch, |_f: SendFailure| -> NextStep { NextStep.Isolate })
+        assert res.refused_rows == 5000
+        assert res.leftover.is_none()
+        assert FakeSinkCtrl.attempts() < 200
+    }
+}
+
+test "backoff is capped, never overflows and jitters downwards" {
+    let cfg = chvein.model.RetryConfig { max_retries: 1, base_backoff_ms: 100, max_backoff_ms: 5000, dlq_path: "" }
+    assert compute_backoff_ms(0, cfg) == 100
+    assert compute_backoff_ms(3, cfg) == 800
+    assert compute_backoff_ms(1000000, cfg) == 5000
+    provide { std.sys.Clock.Fixed } {
+        let j = jittered_backoff_ms(4, cfg)
+        assert j <= 1600 && j >= 1200
+    }
 }
 
 test "compress_payload shrinks repetitive logs for gzip and lz4" {

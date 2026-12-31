@@ -1,0 +1,133 @@
+namespace chvein.sink
+
+// Finds row boundaries in an encoded batch. Only needed once ClickHouse has refused one, so the
+// encoders do not have to record offsets on the hot path.
+
+@derive(Copy)
+priv struct RowSpan {
+    pub start: u64,
+    pub end: u64,
+    // Event time in the encoder's unit; only compared between rows of one batch.
+    pub time: u64,
+}
+
+@derive(Copy)
+priv struct RowCursor {
+    pub at: u64,
+    pub ok: bool,
+}
+
+priv fn RowCursor.skip(mut c: RowCursor, data: [u8], n: u64) {
+    if !c.ok || n > data.len() - c.at {
+        c.ok = false
+        return
+    }
+    c.at += n
+}
+
+priv fn RowCursor.varuint(mut c: RowCursor, data: [u8]) -> u64 {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while c.ok {
+        if c.at >= data.len() || shift > 56 {
+            c.ok = false
+            break
+        }
+        let b = data[c.at].to_u64()
+        c.at += 1
+        value = value | ((b & 127) << shift)
+        if b < 128 {
+            break
+        }
+        shift += 7
+    }
+    value
+}
+
+priv fn RowCursor.strings(mut c: RowCursor, data: [u8], count: u64) {
+    let i: u64 = 0
+    while i < count && c.ok {
+        let n = c.varuint(data)
+        c.skip(data, n)
+        i += 1
+    }
+}
+
+priv fn RowCursor.map(mut c: RowCursor, data: [u8]) {
+    let pairs = c.varuint(data)
+    let i: u64 = 0
+    while i < pairs && c.ok {
+        c.strings(data, 2)
+        i += 1
+    }
+}
+
+// Mirrors the column order of encode_otel_row_binary and encode_row_binary.
+priv fn skip_binary_row(data: [u8], schema: chvein.model.SchemaMode, mut c: RowCursor) {
+    c.skip(data, 8)
+    match schema {
+        chvein.model.SchemaMode.ClickStack => {
+            c.strings(data, 2)
+            c.skip(data, 1)
+            c.strings(data, 1)
+            c.skip(data, 1)
+            c.strings(data, 3)
+            c.map(data)
+            c.strings(data, 3)
+            c.map(data)
+            c.map(data)
+            c.strings(data, 1)
+        },
+        chvein.model.SchemaMode.Compact => {
+            c.strings(data, 1)
+            c.skip(data, 1)
+            c.strings(data, 3)
+            c.skip(data, 16)
+            c.strings(data, 3)
+        },
+    }
+}
+
+// Both JSON encoders write Timestamp first, as "secs.nanos" or a plain integer.
+priv fn json_row_time(line: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && i < 32 && (line[i] < 48 || line[i] > 57) { i += 1 }
+    let time: u64 = 0
+    let digits: u64 = 0
+    while i < line.len() && digits < 19 && line[i] >= 48 && line[i] <= 57 {
+        time = time * 10 + (line[i] - 48).to_u64()
+        i += 1
+        digits += 1
+    }
+    time
+}
+
+// The rows of an uncompressed batch, or `.None` when the bytes do not parse as `format`.
+priv fn split_rows(data: [u8], format: chvein.model.WireFormat, schema: chvein.model.SchemaMode) -> Option<Vec<RowSpan>> {
+    let rows: Vec<RowSpan> = []
+    let n = data.len()
+    match format {
+        chvein.model.WireFormat.JsonEachRow => {
+            let start: u64 = 0
+            while start < n {
+                let end = start
+                while end < n && data[end] != 10 { end += 1 }
+                if end < n { end += 1 }
+                rows.push(RowSpan { start: start, end: end, time: json_row_time(data[start..end]) })
+                start = end
+            }
+        },
+        chvein.model.WireFormat.RowBinary => {
+            let c = RowCursor { at: 0, ok: true }
+            while c.at < n {
+                let start = c.at
+                skip_binary_row(data, schema, mut c)
+                if !c.ok {
+                    return .None
+                }
+                rows.push(RowSpan { start: start, end: c.at, time: std.bytes.load_u64_le(data, start) })
+            }
+        },
+    }
+    .Some(rows)
+}

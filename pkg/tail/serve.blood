@@ -222,7 +222,7 @@ priv fn paths_usable(cfg: chvein.model.ServeConfig) -> bool needs { std.sys.Cloc
 }
 
 priv fn probe_dir(dir: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(dir)?
+    chvein.sink.ensure_dlq_dir(dir)?
     let probe = std.path.join(dir, ".chvein-probe-${std.sys.Clock.wall().ns}")
     std.sys.Fs.write(probe, std.bytes.of_str("ok"))?
     std.sys.Fs.remove(probe)?

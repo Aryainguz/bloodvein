@@ -444,3 +444,26 @@ test "NDJSON records with an unusable timestamp get the ingest time" {
         }
     }
 }
+
+test "secrets nested in NDJSON arrays and objects are masked, counts and names are kept" {
+    let line = r#"{"msg":"x","req":{"headers":{"x-api-key":["leak1"],"cookie":{"sid":"leak2"},"accept":["a/b"]},"\u0070assword":"leak3","input_tokens":12},"list":[{"token":"leak4"},"me\u0040example.com",null,1.50,true]}"#
+    let out = std.bytes.Bytes.new()
+    let rejected = std.bytes.Bytes.new()
+    let stats = chvein.model.empty_stats()
+    let batch = chvein.model.BatchConfig {
+        max_rows: 10, max_bytes: 65536, flush_interval_ms: 1000,
+        format: chvein.model.WireFormat.JsonEachRow, compression: chvein.model.Compression.None, gzip_level: 6,
+    }
+    let state = LineState.at(0)
+    provide { std.sys.Clock.Fixed } {
+        process_line(
+            line, compile_filter_or_default(chvein.model.default_filter_config()),
+            LineOptions.new(batch, chvein.model.default_redact_policy(), ""), mut state, mut out, mut rejected, mut stats,
+        )
+    }
+    let row = std.text.from_utf8_lossy(out.view_of())
+    assert !row.contains("leak") && !row.contains("example.com")
+    for kept in ["\\\"accept\\\":[\\\"a/b\\\"]", "\\\"input_tokens\\\":12", "null,1.50,true]"] {
+        assert row.contains(kept)
+    }
+}

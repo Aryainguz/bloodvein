@@ -4,7 +4,9 @@ namespace chvein.tail
 // delivered, saved to the DLQ, or counted and logged as lost.
 
 // Failed attempts before an error we do not know is suspected to be about the rows themselves.
-const UNKNOWN_RETRIES: u64 = 8
+const UNKNOWN_RETRIES: u64 = 3
+// For one row of a batch whose other rows landed.
+const PART_RETRIES: u64 = 1
 const FAILURE_LOG_NS: u64 = 10000000000
 const UNDELIVERED_LOG_NS: u64 = 1000000000
 // Retry pace while shutting down, when only seconds are left.
@@ -63,10 +65,17 @@ priv fn next_step(
         st.metrics.retries += 1
         (failure.landed || st.last_success_ns > started_ns, st.failure_log.pass(now, FAILURE_LOG_NS))
     })
-    if failure.error is chvein.model.SinkError.Unknown { .. } && failure.attempt >= UNKNOWN_RETRIES
-        && (failure.rows > 1 || others_land) {
-        // A single row is only blamed once ClickHouse takes other rows.
-        return chvein.sink.NextStep.Isolate
+    if failure.error is chvein.model.SinkError.Unknown { .. } {
+        // A single row is only blamed once ClickHouse takes other rows. Repeating a failed insert
+        // can store its rows again (a broken materialized view does), so parts are not repeated.
+        let blamed = failure.rows > 1 || others_land
+        let patience = if failure.part { if failure.rows > 1 || failure.deferred { 0 } else { PART_RETRIES } } else { UNKNOWN_RETRIES }
+        if blamed && failure.attempt >= patience {
+            return chvein.sink.NextStep.Isolate
+        }
+        if failure.part && !blamed && !failure.deferred {
+            return chvein.sink.NextStep.Defer
+        }
     }
     if due is .Some(muted) {
         let why = chvein.sink.describe_sink_error(failure.error)

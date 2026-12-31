@@ -97,7 +97,7 @@ pub fn classify_failure(status: u16, code: u64, body: str) -> chvein.model.SinkE
             chvein.model.SinkError.Transient { status: status, detail: detail }
         },
         // Unparsable, out of range or constraint-violating values, and limits on one INSERT's size.
-        6 | 25 | 26 | 27 | 32 | 33 | 38 | 41 | 53 | 69 | 70 | 72 | 117 | 128 | 130 | 131 | 158 | 190
+        6 | 25 | 26 | 27 | 32 | 33 | 38 | 41 | 53 | 69 | 70 | 72 | 117 | 128 | 130 | 131 | 153 | 158 | 190
             | 248 | 271 | 307 | 321 | 349 | 354 | 376 | 395 | 396 | 407 | 467 | 469 | 563 | 618 | 632
             | 675 | 676 | 691 =>
             chvein.model.SinkError.Permanent { status: status, detail: detail },
@@ -116,20 +116,24 @@ pub fn classify_failure(status: u16, code: u64, body: str) -> chvein.model.SinkE
     }
 }
 
+// How far timeout_ms may be stretched after inserts timed out.
+const MAX_PATIENCE: u64 = 4
+
 // One POST to ClickHouse with credentials and `timeout_ms` as the limit for the whole exchange.
 priv fn post(
     cfg: chvein.model.ClickHouseConfig,
     url: str,
     encoding: str,
+    timeout_ms: u64,
     move body: Vec<u8>,
 ) needs { http.Client } fails { chvein.model.SinkError } {
     let req = http.ClientRequest.post(url)
         .with_bytes_body(move body)
         .with_timeout(http.ClientTimeout {
             connect_ms: cfg.timeout_ms,
-            headers_ms: cfg.timeout_ms,
-            total_ms: cfg.timeout_ms,
-            idle_ms: cfg.timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
         })
     let headers: [(str, str); 4] = [
         ("Content-Type", "application/octet-stream"),
@@ -146,7 +150,7 @@ priv fn post(
         }
     }
     let resp = http.Client.execute(req) catch {
-        e => fail chvein.model.SinkError.Transport { detail: transport_detail(e, cfg.timeout_ms) }
+        e => fail chvein.model.SinkError.Transport { detail: transport_detail(e, timeout_ms) }
     }
     if resp.is_ok() {
         return
@@ -167,6 +171,13 @@ priv fn transport_detail(err: http.ClientError, timeout_ms: u64) -> str {
     }
 }
 
+priv fn timed_out(err: chvein.model.SinkError) -> bool {
+    match err {
+        chvein.model.SinkError.Transport { detail } => detail.starts_with("timed out"),
+        _ => false,
+    }
+}
+
 priv fn lacks_event_name(err: chvein.model.SinkError) -> bool {
     match err {
         chvein.model.SinkError.Setup { detail, .. } => detail.contains("No such column EventName"),
@@ -175,20 +186,28 @@ priv fn lacks_event_name(err: chvein.model.SinkError) -> bool {
 }
 
 pub layer ClickHouse(move cfg: chvein.model.ClickHouseConfig): Sink needs { http.Client } {
+    // An insert that timed out may still have landed, so each repeat gets more time: a slow
+    // ClickHouse then costs a few duplicates instead of one per attempt.
+    let patience: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
     let no_event_name: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
 
     fn write_batch(batch: chvein.model.EncodedBatch) fails { chvein.model.SinkError } {
         let encoding = chvein.model.compression_encoding(batch.compression)
         let full = !no_event_name.load(std.sync.Ordering.Relaxed)
+        let factor = patience.load(std.sync.Ordering.Relaxed)
+        let timeout_ms = cfg.timeout_ms * factor
         let url = insert_url(cfg, insert_query(cfg.table, batch.format, batch.schema, full))
-        post(cfg, url, encoding, batch.payload.clone()) catch {
+        post(cfg, url, encoding, timeout_ms, batch.payload.clone()) catch {
             e => {
+                if timed_out(e) && factor < MAX_PATIENCE {
+                    let _ = patience.compare_exchange(factor, factor * 2, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed)
+                }
                 if !full || !lacks_event_name(e) {
                     fail e
                 }
                 no_event_name.store(true, std.sync.Ordering.Relaxed)
                 let retry_url = insert_url(cfg, insert_query(cfg.table, batch.format, batch.schema, false))
-                post(cfg, retry_url, encoding, batch.payload.clone())?
+                post(cfg, retry_url, encoding, timeout_ms, batch.payload.clone())?
             }
         }
     }

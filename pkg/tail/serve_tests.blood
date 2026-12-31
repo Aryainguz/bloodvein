@@ -149,7 +149,7 @@ test "chvein serve live file tailer follows appends and file rotation without lo
         let l3 = "{\"ts\":1767150002000,\"level\":\"error\",\"service\":\"svc\",\"trace_id\":\"t3\",\"status\":500,\"latency_ms\":10,\"user_email\":\"a@b.com\",\"path\":\"/c\",\"msg\":\"rotated\"}\n"
         std.sys.Fs.write(log_path, std.bytes.of_str(l3))?
         // The old file is watched a moment longer before the new one is read.
-        poll_times(mut tailer, t.state, 60)
+        poll_times(mut tailer, t.state, 300)
         assert t.flush_now()
 
         let total_out = std.sync.Shared.with_mutex(t.state, |mut s: ServiceState| s.metrics.rows_out)

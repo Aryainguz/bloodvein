@@ -337,7 +337,8 @@ def test_long_lines_and_parity():
         assert b"broken \xff" in got[3] and b"abc123def" not in got[3]
         assert got == base, (name, got[:3], base[:3])
         if mode:
-            assert json.load(open(ckpt))["entries"][0]["offset"] == len(data)
+            # "last broken" may still be growing, so the next run reads it again.
+            assert json.load(open(ckpt))["entries"][0]["offset"] == len(data) - len(b"last broken")
 
     # A line far larger than any buffer is never held in memory.
     huge = path("huge.ndjson")

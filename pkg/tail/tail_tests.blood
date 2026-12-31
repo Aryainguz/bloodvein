@@ -31,7 +31,14 @@ test "file tailer checkpoints offset and never double-ships on restart" {
         std.sys.Fs.write(log_path, std.bytes.of_str("$l1$l2$l3$partial"))?
         let r3 = ship_file(log_path, ckpt, f, pol, bcfg, chvein.model.default_retry_config())?
         assert r3.stats.lines_matched == 1
+        assert r3.stats.lines_malformed == 1
         assert chvein.sink.FakeSinkCtrl.accepted_rows() == 3
+
+        // Once the writer has finished the line, it is shipped.
+        std.sys.Fs.write(log_path, std.bytes.of_str("$l1$l2$l3$partial,\"msg\":\"err4\"}\n"))?
+        let r4 = ship_file(log_path, ckpt, f, pol, bcfg, chvein.model.default_retry_config())?
+        assert r4.stats.lines_matched == 1
+        assert r4.stats.lines_malformed == 0
     }
 }
 

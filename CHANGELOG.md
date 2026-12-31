@@ -13,7 +13,7 @@ All notable changes to chvein are documented here.
 ### Added
 - Input: any JSON object with common field names, Docker `json-file` and Kubernetes CRI lines, plain text with `--raw-text`. Unknown fields become attributes.
 - File following: `*` and `?` patterns, symlinks, rename and copytruncate rotation, including rotations while chvein was stopped.
-- Masking by attribute name, key format, header and URL, also inside nested OTLP values; `[redact] extra_keys` and `allow_keys`.
+- Masking by attribute name, key format, header and URL, also inside nested OTLP and NDJSON values; `[redact] extra_keys` and `allow_keys`.
 - `[server] auth_token`, `max_queue_bytes`, `max_connections` and `drain_timeout_ms`.
 - Metrics for delivered, failed and lost rows, queue bytes, halted checkpoints and the last success.
 - `COMMAND --help` with defaults and environment variables; `check-config` prints the resolved configuration.
@@ -23,6 +23,7 @@ All notable changes to chvein are documented here.
 
 ### Fixed
 - Rows that ClickHouse refuses are isolated instead of failing their whole batch.
+- The compact table layout always stores timestamps in nanoseconds. Whole numbers used to keep their unit.
 - OTLP protobuf and JSON requests with the same content produce the same rows, including array and map values.
 - `input_tokens=512` and similar telemetry is no longer masked.
 - The systemd unit could not write its dead-letter directory, and the Kubernetes manifest could not follow container logs.

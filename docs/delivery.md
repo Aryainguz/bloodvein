@@ -29,7 +29,9 @@ Meanwhile the queue fills up. At 1,000,000 rows or 64 MiB of encoded logs, new r
 
 Rows that ClickHouse refuses go to the dead-letter directory. Without one they are gone: counted in `chvein_rows_lost_total` and logged as `rows_lost`.
 
-If an insert times out (`timeout_ms`, 10 seconds) although ClickHouse accepted it, chvein cannot know that and sends it again. **Those logs are then stored twice.** Delivery is at least once, not exactly once.
+If an insert times out (`timeout_ms`, 10 seconds) although ClickHouse accepted it, chvein cannot know that and sends it again. **Those logs are then stored twice.** To keep that rare, chvein allows each repeat more time, up to four times `timeout_ms`. Delivery is at least once, not exactly once.
+
+A materialized view that fails on one row is a special case: ClickHouse may already have stored the other rows of that insert. chvein splits the batch to find the row, and rows next to it can be stored several times.
 
 `chvein ship` and `chvein otlp` are meant for scripts, so they give up after `max_retries` (12, about 30 seconds), write the batch to the dead-letter directory if there is one, and exit with code 1.
 
@@ -40,7 +42,7 @@ Set `--dlq DIR`, `CHVEIN_DLQ_PATH` or `[retry] dlq_path`. chvein checks at start
 - `batch-*.dlq`: encoded batches, named with their format and compression.
 - `malformed-*.rejected`: input lines that could not be parsed, as text.
 
-Both were [masked](redaction.md) before they were written. Send the batches again with:
+Both were [masked](redaction.md) before they were written. If chvein creates the directory, only its own user can read it. An existing directory keeps its permissions. Send the batches again with:
 
 ```bash
 chvein dlq-replay /var/lib/chvein/dlq
@@ -54,6 +56,7 @@ With `--checkpoint FILE`, `serve --tail` and `ship FILE` remember how far each f
 
 - The position only moves past lines that ClickHouse accepted or that are safely in the dead-letter directory.
 - If rows are lost, the checkpoint stops moving and `chvein_checkpoint_halted` becomes 1. A restart then reads those lines again.
+- `ship` reads a half-written last line again on its next run. Until the line is complete, it counts as malformed.
 - After a crash, the last batches are read and sent again, so some lines may be stored twice.
 
 ## Shutdown
@@ -65,6 +68,7 @@ Give your service manager more time than `drain_timeout_ms` before it kills the 
 ## What can still be lost
 
 - Logs that got a `200` but were still in memory, if chvein is killed, runs out of memory or the machine fails. chvein has no write-ahead log. For logs from files, a checkpoint closes this gap.
+- Lines written to a rotated file more than about three seconds after the new file has started.
 - Refused or undelivered rows, if there is no dead-letter directory or its disk is full.
 - Logs an SDK drops itself, because its own buffer fills up while chvein answers `429`.
 - Lines over 1 MiB. They are counted as malformed, not cut.

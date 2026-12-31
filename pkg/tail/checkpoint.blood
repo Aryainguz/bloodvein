@@ -6,6 +6,7 @@ pub struct CheckpointEntry {
     pub offset: u64,
     pub inode: Option<u64>,
     pub dev: Option<u64>,
+    pub sig: Option<u64>,
 }
 
 @derive(std.Json)
@@ -18,33 +19,53 @@ pub struct FilePosition {
     pub offset: u64,
     pub inode: u64,
     pub dev: u64,
+    pub sig: Option<u64> = .None,
+}
+
+// Rotated files remembered by inode; older ones are forgotten first.
+const MAX_FINISHED_ENTRIES: u64 = 256
+
+priv fn load_entries(ckpt_path: str) -> Vec<CheckpointEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ckpt_path.len() == 0 || !std.sys.Fs.exists(ckpt_path)? {
+        return []
+    }
+    let text = std.sys.Fs.read_text(ckpt_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return [],
+    }
+    let parsed = std.json.decode<CheckpointFile>(text) catch {
+        std.json.Bad { .. } => return [],
+    }
+    parsed.entries.clone()
+}
+
+priv fn CheckpointEntry.position(e: CheckpointEntry) -> FilePosition {
+    FilePosition { offset: e.offset, inode: e.inode ?? 0, dev: e.dev ?? 0, sig: e.sig }
 }
 
 pub fn load_position(ckpt_path: str, target_path: str) -> FilePosition needs { std.sys.Fs } fails { std.sys.IoError } {
-    let empty = FilePosition { offset: 0, inode: 0, dev: 0 }
-    if ckpt_path.len() == 0 {
-        return empty
-    }
-    if !std.sys.Fs.exists(ckpt_path)? {
-        return empty
-    }
-    let text = std.sys.Fs.read_text(ckpt_path) catch {
-        std.sys.IoError { .. } => return empty,
-        std.Malformed { .. } => return empty,
-    }
-    let parsed = std.json.decode<CheckpointFile>(text) catch {
-        std.json.Bad { .. } => return empty,
-    }
-    for e in parsed.entries {
+    for e in load_entries(ckpt_path)? {
         if e.path == target_path {
-            return FilePosition {
-                offset: e.offset,
-                inode: e.inode ?? 0,
-                dev: e.dev ?? 0,
-            }
+            return e.position()
         }
     }
-    empty
+    FilePosition { offset: 0, inode: 0, dev: 0 }
+}
+
+// Every position saved for one file under whatever name it had.
+priv fn positions_by_inode(ckpt_path: str, inode: u64, dev: u64) -> Vec<FilePosition> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<FilePosition> = []
+    for e in load_entries(ckpt_path)? {
+        let p = e.position()
+        if p.inode == inode && p.dev == dev {
+            found.push(p)
+        }
+    }
+    found
+}
+
+// Two cursors for the same thing: a path, or a finished file known by inode only.
+priv fn same_entry(path_a: str, inode_a: u64, path_b: str, inode_b: u64) -> bool {
+    path_a == path_b && (path_a.len() > 0 || inode_a == inode_b)
 }
 
 pub fn load_offset(ckpt_path: str, target_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -60,19 +81,19 @@ priv fn save_cursors(ckpt_path: str, cursors: Vec<TailCursor>) needs { std.sys.F
     if ckpt_path.len() == 0 {
         return
     }
+    let saved = load_entries(ckpt_path)?
+    let extra: u64 = 0
+    for e in saved {
+        extra += if e.path.len() == 0 { 1 } else { 0 }
+    }
     let entries: Vec<CheckpointEntry> = []
-    if std.sys.Fs.exists(ckpt_path)? {
-        let text = std.sys.Fs.read_text(ckpt_path) catch {
-            std.sys.IoError { .. } => "{}",
-            std.Malformed { .. } => "{}",
+    for e in saved {
+        if e.path.len() == 0 && extra > MAX_FINISHED_ENTRIES {
+            extra -= 1
+            continue
         }
-        let parsed = std.json.decode<CheckpointFile>(text) catch {
-            std.json.Bad { .. } => CheckpointFile { entries: [] },
-        }
-        for e in parsed.entries {
-            if !cursors.any({ c => c.path == e.path }) {
-                entries.push(e.clone())
-            }
+        if !cursors.any({ c => same_entry(c.path, c.inode, e.path, e.inode ?? 0) }) {
+            entries.push(e.clone())
         }
     }
     for c in cursors {
@@ -81,6 +102,7 @@ priv fn save_cursors(ckpt_path: str, cursors: Vec<TailCursor>) needs { std.sys.F
             offset: c.offset,
             inode: if c.inode > 0 { .Some(c.inode) } else { .None },
             dev: if c.dev > 0 { .Some(c.dev) } else { .None },
+            sig: c.sig,
         })
     }
     let dir = std.path.parent(ckpt_path) catch { std.NotFound { .. } => "." }

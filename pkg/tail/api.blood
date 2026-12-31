@@ -76,17 +76,21 @@ priv fn accept_logs(
     if full is .Some(reply) {
         return reply
     }
-    let decoded = if expanded_size(body) > LARGE_BODY_BYTES {
-        std.sync.Shared.with_mutex(decode_turn, |mut turns: u64| {
+    // Large bodies are decoded one at a time. The size a gzip body claims can be false, so
+    // without the turn it may not grow past the limit for small ones.
+    let small = std.num.min(rules.max_body_bytes, LARGE_BODY_BYTES)
+    let decoded: Result<EncodedOtlp, (u16, str)> = if expanded_size(body) <= small {
+        decode_and_encode_otlp_local(headers_raw, body, now_ns, small, rules.filter, rules.policy, rules.format, rules.schema)
+    } else {
+        .Err((413, ""))
+    }
+    if decoded is .Err((413, _)) {
+        decoded = std.sync.Shared.with_mutex(decode_turn, |mut turns: u64| {
             turns += 1
             decode_and_encode_otlp_local(
                 headers_raw, body, now_ns, rules.max_body_bytes, rules.filter, rules.policy, rules.format, rules.schema,
             )
         })
-    } else {
-        decode_and_encode_otlp_local(
-            headers_raw, body, now_ns, rules.max_body_bytes, rules.filter, rules.policy, rules.format, rules.schema,
-        )
     }
     match decoded {
         .Err((code, msg)) => {

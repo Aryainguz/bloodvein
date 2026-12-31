@@ -6,7 +6,9 @@ const TAIL_READ_BYTES: u64 = 2097152
 const SCAN_EVERY_POLLS: u64 = 40
 const ROTATION_CHECK_EVERY_POLLS: u64 = 10
 // A process that keeps the renamed file open may still write to it for a moment.
-const QUIET_POLLS_BEFORE_SWITCH: u64 = 20
+const QUIET_POLLS_BEFORE_SWITCH: u64 = 120
+// How much of the text before a position identifies it.
+const FINGERPRINT_BYTES: u64 = 64
 const MISSING_CHECKS_BEFORE_CLOSE: u64 = 20
 const MAX_READS_PER_POLL: u64 = 16
 const MAX_FINISHED_MARKS: u64 = 1024
@@ -31,6 +33,8 @@ priv linear struct TailedFile {
     pub quiet_polls: u64,
     pub missing_checks: u64,
     pub paused_until: u64,
+    // Fingerprint of the bytes before state.offset; `.None` when not known.
+    pub sig: Option<u64>,
 }
 
 @derive(Copy)
@@ -48,6 +52,8 @@ priv struct LoggedProblem {
 // Parsed lines of one read, committed to the shared queue in one step with the new position.
 priv struct TailCommit {
     pub cursor: TailCursor,
+    // The rotated file this read finished, if a restart could find it again under a new name.
+    pub finished: Option<TailCursor>,
     pub rows: std.bytes.Bytes,
     pub stats: chvein.model.PipeStats,
 }
@@ -179,27 +185,30 @@ priv fn Tailer.read_file(mut t: Tailer, i: u64) -> bool needs { std.sys.Clock, s
         return false
     }
     t.files[i].quiet_polls = 0
-    // The byte before a line start must be a newline. If not, the file was truncated and has
-    // already grown past the old position (copytruncate).
-    let check = from > 0 && t.files[i].state.at_line_start()
-    let at = if check { from - 1 } else { from }
+    // If the bytes before the position have changed, the file was truncated and has already
+    // grown past it (copytruncate).
+    let back = std.num.min(from, FINGERPRINT_BYTES)
+    let at = from - back
     let data = std.bytes.Bytes.new()
     if len > from {
         let _ = std.sys.Fs.read_at(t.files[i].gens[0].fd, at, TAIL_READ_BYTES, mut data)?
     }
     let rows = std.bytes.Bytes.with_capacity(data.len())
     let stats = chvein.model.empty_stats()
-    let replaced = len < from || (check && (data.len() == 0 || data.view_of()[0] != 10))
+    let replaced = len < from || data.len() < back || (back > 0 && match t.files[i].sig {
+        .Some(sig) => fingerprint(data.view_of()[0..back]) != sig,
+        .None => t.files[i].state.at_line_start() && data.view_of()[back - 1] != 10,
+    })
     if replaced {
         log_event("info", "tail_file_truncated", "path=${t.files[i].path} old_offset=$from new_size=$len")
         let none: Vec<u8> = []
         chvein.pipe.finish_lines(none.view_of(), t.filter, t.opts, mut t.files[i].state, mut rows, mut t.rejected.buf, mut stats)
         t.files[i].state = chvein.pipe.LineState.at(0)
+        t.files[i].sig = .None
         t.files[i].stalled_len = 0
     } else {
-        let skip: u64 = if check { 1 } else { 0 }
         let used = chvein.pipe.process_lines(
-            data.view_of()[skip..data.len()],
+            data.view_of()[back..data.len()],
             chvein.pipe.LineLimit {},
             t.filter,
             t.opts,
@@ -212,19 +221,40 @@ priv fn Tailer.read_file(mut t: Tailer, i: u64) -> bool needs { std.sys.Clock, s
         if used == 0 {
             return false
         }
+        let end = back + used
+        t.files[i].sig = .Some(fingerprint(data.view_of()[end - std.num.min(end, FINGERPRINT_BYTES)..end]))
     }
-    t.stage(i, move rows, move stats)
+    t.stage(i, .None, move rows, move stats)
     true
 }
 
-priv fn Tailer.stage(mut t: Tailer, i: u64, move rows: std.bytes.Bytes, move stats: chvein.model.PipeStats) {
+// FNV-1a of the text just before a position. Tells a file that was truncated or replaced in
+// place, and has grown past the position again, from one that was only appended to.
+priv fn fingerprint(text: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in text {
+        h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
+priv fn read_fingerprint(fd: std.os.Fd, offset: u64) -> Option<u64> needs { std.sys.Fs } {
+    let want = std.num.min(offset, FINGERPRINT_BYTES)
+    let b = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, offset - want, want, mut b) catch { std.sys.IoError { .. } => return .None }
+    if n == want { .Some(fingerprint(b.view_of())) } else { .None }
+}
+
+priv fn Tailer.stage(mut t: Tailer, i: u64, move finished: Option<TailCursor>, move rows: std.bytes.Bytes, move stats: chvein.model.PipeStats) {
     t.unsaved = .Some(TailCommit {
         cursor: TailCursor {
             path: t.files[i].path.clone(),
             offset: t.files[i].state.safe_offset(),
             inode: t.files[i].gens[0].inode,
             dev: t.files[i].gens[0].dev,
+            sig: if t.files[i].state.safe_offset() == t.files[i].state.offset { t.files[i].sig } else { .None },
         },
+        finished: move finished,
         rows: move rows,
         stats: move stats,
     })
@@ -254,22 +284,32 @@ priv fn Tailer.commit_unsaved(
         if st.cfg.policy.redact_emails || st.cfg.policy.redact_bearer_tokens || st.cfg.policy.redact_api_keys {
             st.metrics.rows_redacted += c.stats.lines_matched
         }
-        let known = false
-        for k in 0..st.cursors.len() {
-            if st.cursors[k].path == c.cursor.path {
-                st.cursors[k].offset = c.cursor.offset
-                st.cursors[k].inode = c.cursor.inode
-                st.cursors[k].dev = c.cursor.dev
-                known = true
-            }
-        }
-        if !known {
-            st.cursors.push(TailCursor {
-                path: c.cursor.path.clone(), offset: c.cursor.offset, inode: c.cursor.inode, dev: c.cursor.dev,
-            })
+        set_cursor(mut st.cursors, c.cursor)
+        if c.finished is .Some(f) {
+            set_cursor(mut st.cursors, f)
         }
     })
     true
+}
+
+priv fn set_cursor(mut cursors: Vec<TailCursor>, c: TailCursor) {
+    let finished: u64 = 0
+    for k in 0..cursors.len() {
+        if same_entry(cursors[k].path, cursors[k].inode, c.path, c.inode) {
+            cursors[k] = c.clone()
+            return
+        }
+        finished += if cursors[k].path.len() == 0 { 1 } else { 0 }
+    }
+    if finished >= MAX_FINISHED_ENTRIES {
+        for k in 0..cursors.len() {
+            if cursors[k].path.len() == 0 {
+                let _ = cursors.remove(k) catch { std.NotFound { .. } => return }
+                break
+            }
+        }
+    }
+    cursors.push(c.clone())
 }
 
 // File `i` has nothing new: see whether its path now leads to another file, or nowhere.
@@ -313,13 +353,14 @@ priv fn Tailer.advance_generation(mut t: Tailer, i: u64) -> bool needs { std.sys
     }
     let rows = std.bytes.Bytes.new()
     let stats = chvein.model.empty_stats()
-    t.finish_front(i, mut rows, mut stats)
+    let done = t.finish_front(i, mut rows, mut stats)
     let old = t.files[i].gens.remove(0) catch { std.NotFound { .. } => return false }
     close_generation(move old)
     t.files[i].state = chvein.pipe.LineState.at(0)
+    t.files[i].sig = .None
     t.files[i].stalled_len = 0
     t.files[i].quiet_polls = 0
-    t.stage(i, move rows, move stats)
+    t.stage(i, move done, move rows, move stats)
     true
 }
 
@@ -333,7 +374,7 @@ priv fn Tailer.finish_front(
     i: u64,
     mut rows: std.bytes.Bytes,
     mut stats: chvein.model.PipeStats,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+) -> Option<TailCursor> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let rest = std.bytes.Bytes.new()
     let got = try t.files[i].read_rest(mut rest)
     if got is .Err(e) {
@@ -348,14 +389,21 @@ priv fn Tailer.finish_front(
         t.finished.clear()
     }
     t.finished.push(mark)
+    if !t.specs.any({ s => is_glob(s) }) {
+        return .None
+    }
+    .Some(TailCursor {
+        path: "", offset: mark.offset, inode: mark.inode, dev: mark.dev,
+        sig: read_fingerprint(t.files[i].gens[0].fd, mark.offset),
+    })
 }
 
 // The path is gone for good: release the descriptor, and with it the disk space of a deleted file.
 priv fn Tailer.forget_file(mut t: Tailer, i: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let rows = std.bytes.Bytes.new()
     let stats = chvein.model.empty_stats()
-    t.finish_front(i, mut rows, mut stats)
-    t.stage(i, move rows, move stats)
+    let done = t.finish_front(i, mut rows, mut stats)
+    t.stage(i, move done, move rows, move stats)
     let gone = t.files.remove(i) catch { std.NotFound { .. } => return }
     log_event("info", "tail_file_removed", "path=${gone.path}")
     close_tailed(move gone)
@@ -417,13 +465,9 @@ priv fn Tailer.discover(mut t: Tailer) needs { std.sys.Clock, std.sys.Fs, std.sy
 priv fn Tailer.follow(mut t: Tailer, path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let current = open_generation(path)?
     // Another path already leads to this file: a second link, or a rotated name that matches a pattern.
-    for i in 0..t.files.len() {
-        for k in 0..t.files[i].gens.len() {
-            if t.files[i].gens[k].inode == current.inode && t.files[i].gens[k].dev == current.dev {
-                close_generation(move current)
-                return
-            }
-        }
+    if t.is_open(current.inode, current.dev) {
+        close_generation(move current)
+        return
     }
     let start: u64 = 0
     let gens = Vec.new_linear<Generation>()
@@ -431,7 +475,7 @@ priv fn Tailer.follow(mut t: Tailer, path: str) needs { std.sys.Clock, std.sys.F
     for m in t.finished {
         // Its last line may have had no newline, so the end of the file counts as well.
         if m.inode == current.inode && m.dev == current.dev
-            && (m.offset == current.len || resumes_at_line(current.fd, m.offset)) {
+            && (m.offset == current.len || resumes_here(current.fd, m.offset, .None)) {
             start = m.offset
             resumed = true
         }
@@ -443,13 +487,21 @@ priv fn Tailer.follow(mut t: Tailer, path: str) needs { std.sys.Clock, std.sys.F
                 FilePosition { offset: 0, inode: 0, dev: 0 }
             },
         }
+        // The file may have been saved under the name it had before a rotation.
+        let known = positions_by_inode(t.ckpt_path, current.inode, current.dev) catch { std.sys.IoError { .. } => [] }
+        for p in known {
+            if p.offset > start && resumes_here(current.fd, p.offset, p.sig) {
+                start = p.offset
+            }
+        }
+        if saved.inode == 0 && saved.offset > 0 && resumes_here(current.fd, saved.offset, saved.sig) {
+            start = saved.offset
+        }
         if saved.inode == 0 || (saved.inode == current.inode && saved.dev == current.dev) {
-            if resumes_at_line(current.fd, saved.offset) {
-                start = saved.offset
-            } else {
+            if start == 0 && saved.offset > 0 {
                 log_event("info", "tail_file_truncated", "path=$path old_offset=${saved.offset}")
             }
-        } else {
+        } else if !t.is_open(saved.inode, saved.dev) {
             // The file was rotated while chvein was down. Finish the old one first.
             let older = try rotated_generations(path, saved, current.inode, current.dev, mut gens)
             if older is .Err(e) {
@@ -471,7 +523,19 @@ priv fn Tailer.follow(mut t: Tailer, path: str) needs { std.sys.Clock, std.sys.F
         quiet_polls: 0,
         missing_checks: 0,
         paused_until: 0,
+        sig: .None,
     })
+}
+
+priv fn Tailer.is_open(t: Tailer, inode: u64, dev: u64) -> bool {
+    for i in 0..t.files.len() {
+        for k in 0..t.files[i].gens.len() {
+            if t.files[i].gens[k].inode == inode && t.files[i].gens[k].dev == dev {
+                return true
+            }
+        }
+    }
+    false
 }
 
 // Open for reading, following symlinks. The descriptor identifies the file the path led to.
@@ -490,10 +554,14 @@ priv fn open_generation(path: str) -> Generation needs { std.sys.Fs } fails { st
     Generation { fd: move fd, inode: st.inode, dev: st.dev, len: st.len }
 }
 
-// An inode number can be reused, so a saved position only counts if a line starts there.
-priv fn resumes_at_line(fd: std.os.Fd, offset: u64) -> bool needs { std.sys.Fs } {
+// An inode number can be reused, so a saved position only counts if the text before it is still
+// the same or, without a fingerprint, a line starts there.
+priv fn resumes_here(fd: std.os.Fd, offset: u64, sig: Option<u64>) -> bool needs { std.sys.Fs } {
     if offset == 0 {
         return true
+    }
+    if sig is .Some(want) {
+        return read_fingerprint(fd, offset) == .Some(want)
     }
     let b = std.bytes.Bytes.new()
     let n = std.sys.Fs.read_at(fd, offset - 1, 1, mut b) catch { std.sys.IoError { .. } => return false }
@@ -540,7 +608,7 @@ priv fn rotated_generations(
     }
     let .Some(first) = old else { return }
     let front = open_generation(first.path)?
-    if !resumes_at_line(front.fd, saved.offset) {
+    if !resumes_here(front.fd, saved.offset, saved.sig) {
         close_generation(move front)
         return
     }

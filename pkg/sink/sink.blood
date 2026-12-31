@@ -73,6 +73,22 @@ pub fn jittered_backoff_ms(attempt: u64, cfg: chvein.model.RetryConfig) -> u64 n
     delay - (std.sys.Clock.now() / 1000) % (delay / 4 + 1)
 }
 
+// A directory made here is readable by its owner only, since it holds log text.
+pub fn ensure_dlq_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(dir)?
+        return
+    }
+    let parent = std.path.parent(dir) catch { std.NotFound { .. } => "." }
+    if parent.len() > 0 && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.create_dir_mode(dir, 448) catch {
+        // Another thread made it first.
+        e => if e.kind != std.sys.IoKind.Exists { fail e }
+    }
+}
+
 // Returns the path written, or `.None` when no DLQ directory is configured.
 priv fn write_unique_dlq_file(
     dlq_dir: str,
@@ -84,7 +100,7 @@ priv fn write_unique_dlq_file(
     if dlq_dir.len() == 0 {
         return .None
     }
-    std.sys.Fs.make_dir_all(dlq_dir)?
+    ensure_dlq_dir(dlq_dir)?
     let ts_ns = std.sys.Clock.wall().ns
     let suffix: u64 = 0
     let file_path = std.path.join(dlq_dir, "$prefix-$ts_ns-$batch_seq.$extension")

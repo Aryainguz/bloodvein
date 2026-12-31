@@ -302,7 +302,62 @@ priv fn field_text(f: JsonField) -> str fails { std.json.Bad } {
 }
 
 priv fn attribute(f: JsonField, policy: chvein.model.RedactPolicy) -> chvein.model.KvPair fails { std.json.Bad } {
-    chvein.model.KvPair { key: f.key.clone(), value: redact_attr_value(f.key, field_text(f)?, policy) }
+    let value = if f.kind == std.json.Kind.Object || f.kind == std.json.Kind.Array {
+        if is_secret_key(f.key, policy) { policy.replacement.clone() } else { safe_json(f, policy)? }
+    } else {
+        redact_attr_value(f.key, field_text(f)?, policy)
+    }
+    chvein.model.KvPair { key: f.key.clone(), value: value }
+}
+
+priv fn safe_json(f: JsonField, policy: chvein.model.RedactPolicy) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.with_capacity(f.raw.len())
+    push_safe_json(f, policy, mut out)?
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// The value as compact JSON, with secrets masked by key and by content at every depth.
+priv fn push_safe_json(f: JsonField, policy: chvein.model.RedactPolicy, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let is_scalar = f.kind != std.json.Kind.Object && f.kind != std.json.Kind.Array
+    if is_scalar {
+        let text = field_text(f)?
+        let safe = redact_attr_value(f.key, text, policy)
+        if f.kind == std.json.Kind.Str || safe != text {
+            std.json.push_str(mut out, safe)
+        } else {
+            out.push_str(safe)
+        }
+        return
+    }
+    if is_secret_key(f.key, policy) {
+        std.json.push_str(mut out, policy.replacement)
+        return
+    }
+    if f.kind == std.json.Kind.Object {
+        let fields = scan_fields(f.raw)?
+        out.push_byte(123)
+        for i in 0..fields.len() {
+            if i > 0 {
+                out.push_byte(44)
+            }
+            std.json.push_str(mut out, fields[i].key)
+            out.push_byte(58)
+            push_safe_json(fields[i], policy, mut out)?
+        }
+        out.push_byte(125)
+        return
+    }
+    out.push_byte(91)
+    let c = std.json.Cursor.new(f.raw)
+    let first = true
+    while c.next_elem()? is .Some(v) {
+        if !first {
+            out.push_byte(44)
+        }
+        first = false
+        push_safe_json(JsonField { key: "", kind: v.kind()?, raw: v.raw()? }, policy, mut out)?
+    }
+    out.push_byte(93)
 }
 
 // The best-ranked field seen for one column.
@@ -493,13 +548,7 @@ priv fn object_body(fields: Vec<JsonField>, policy: chvein.model.RedactPolicy) -
         }
         out.push_str(std.json.encode<str>(fields[i].key))
         out.push_byte(58)
-        let text = field_text(fields[i])?
-        let safe = redact_attr_value(fields[i].key, text, policy)
-        if fields[i].kind == std.json.Kind.Str || (safe != text && safe == policy.replacement) {
-            out.push_str(std.json.encode<str>(safe))
-        } else {
-            out.push_str(safe)
-        }
+        push_safe_json(fields[i], policy, mut out)?
     }
     out.push_byte(125)
     out.to_str() catch {

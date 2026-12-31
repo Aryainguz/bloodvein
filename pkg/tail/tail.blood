@@ -145,11 +145,37 @@ priv fn Shipment.compact(mut s: Shipment) needs { std.sys.Clock, std.sys.Fs } fa
     }
 }
 
-// The input is complete: the last line needs no newline.
-priv fn Shipment.finish(mut s: Shipment, filter: chvein.pipe.CompiledFilter) needs { std.sys.Clock } {
+// The input is complete: the last line needs no newline. With a checkpoint, unfinished
+// JSON is probably still being written: it counts as malformed now, but the checkpoint stays in
+// front of it so that the next run reads it again.
+priv fn finish_input(
+    rest: [u8],
+    may_grow: bool,
+    filter: chvein.pipe.CompiledFilter,
+    opts: chvein.pipe.LineOptions,
+    mut state: chvein.pipe.LineState,
+    mut out: std.bytes.Bytes,
+    mut rejected: std.bytes.Bytes,
+    mut stats: chvein.model.PipeStats,
+) needs { std.sys.Clock } {
+    let start = state.offset
+    let malformed = stats.lines_malformed
+    chvein.pipe.finish_lines(rest, filter, opts, mut state, mut out, mut rejected, mut stats)
+    if may_grow && stats.lines_malformed > malformed && !is_whole_json(rest) {
+        state.offset = start
+    }
+}
+
+priv fn is_whole_json(text: [u8]) -> bool {
+    let c = std.json.Cursor.new(text)
+    (try c.skip_value()).is_ok()
+}
+
+priv fn Shipment.finish(mut s: Shipment, may_grow: bool, filter: chvein.pipe.CompiledFilter) needs { std.sys.Clock } {
     let before = s.stats.lines_matched
-    chvein.pipe.finish_lines(
+    finish_input(
         s.input.view_of()[s.used..s.input.len()],
+        may_grow,
         filter,
         s.opts,
         mut s.state,
@@ -234,7 +260,7 @@ pub fn ship_file_watched(
     }
 
     if !stopped && read_error.is_none() {
-        s.finish(filter)
+        s.finish(ckpt_path.len() > 0, filter)
     }
     if !s.flush()? {
         halted = true
@@ -316,7 +342,7 @@ pub fn ship_stdin(
         s.compact()?
     }
 
-    s.finish(filter)
+    s.finish(false, filter)
     let _ = s.flush()?
     s.report(stopped)
 }
@@ -423,8 +449,8 @@ pub fn ship_file_parallel(
                 let tail_used = chvein.pipe.process_lines(
                     pending.view_of(), chvein.pipe.LineLimit {}, filter, opts, mut state, mut encoded, mut rejected.buf, mut stats,
                 )
-                chvein.pipe.finish_lines(
-                    pending.view_of()[tail_used..pending.len()], filter, opts, mut state, mut encoded, mut rejected.buf, mut stats,
+                finish_input(
+                    pending.view_of()[tail_used..pending.len()], ckpt_path.len() > 0, filter, opts, mut state, mut encoded, mut rejected.buf, mut stats,
                 )
             }
             let saved = try rejected.flush()

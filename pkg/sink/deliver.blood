@@ -3,8 +3,10 @@ namespace chvein.sink
 // Delivers one batch, whatever it takes: the caller decides after each failure whether to wait
 // and retry, to split the batch around rows ClickHouse refuses, or to give up.
 
-// After this many refused parts with nothing accepted, the whole batch is unacceptable.
-const HOPELESS_PARTS: u64 = 32
+// After this many failed rows with nothing accepted, look for good rows elsewhere in the batch ...
+const SEARCH_AFTER_ROWS: u64 = 32
+// ... and after this many inserts, call the whole batch unacceptable.
+const HOPELESS_INSERTS: u64 = 160
 // Ceiling on inserts for one split batch, so scattered bad rows cannot stall delivery for minutes.
 const MAX_SPLIT_INSERTS: u64 = 4096
 const MAX_BATCH_BYTES: u64 = 1073741824
@@ -16,12 +18,18 @@ pub struct SendFailure {
     pub rows: u64,
     // Other rows of this batch have already landed.
     pub landed: bool,
+    // These rows are part of a batch that was split.
+    pub part: bool,
+    // A single row that is tried again after the rest of its batch.
+    pub deferred: bool,
 }
 
 @derive(Copy, Eq, Show)
 pub enum NextStep {
     Retry,
     Isolate,
+    // Only for one row of a split batch: try the other rows first.
+    Defer,
     GiveUp,
 }
 
@@ -41,13 +49,15 @@ pub struct Delivery {
 priv fn send_rows(
     batch: chvein.model.EncodedBatch,
     landed: bool,
+    part: bool,
+    deferred: bool,
     next: SendFailure -> NextStep,
 ) -> Option<(NextStep, str)> needs { Sink } {
     let attempt: u64 = 0
     while true {
         let sent = try { Sink.write_batch(batch)? }
         let .Err(err) = sent else { return .None }
-        let failure = SendFailure { error: err, attempt: attempt, rows: batch.row_count, landed: landed }
+        let failure = SendFailure { error: err, attempt: attempt, rows: batch.row_count, landed: landed, part: part, deferred: deferred }
         let step = next(failure)
         if step != NextStep.Retry {
             return .Some((step, describe_sink_error(failure.error)))
@@ -70,7 +80,7 @@ pub fn deliver_batch(
         complete: true, delivered_rows: batch.row_count, refused_rows: 0, unsent_rows: 0,
         leftover: .None, error: "",
     }
-    let .Some((step, error)) = send_rows(batch, false, next) else { return whole }
+    let .Some((step, error)) = send_rows(batch, false, false, false, next) else { return whole }
     if step == NextStep.GiveUp {
         return unsent(batch.row_count, error)
     }
@@ -117,16 +127,32 @@ priv fn deliver_parts(
     let gave_up = false
     let mid = rows.len() / 2
     let todo: Vec<(u64, u64)> = [(mid, rows.len()), (0, mid)]
-    while todo.len() > 0 {
-        let (lo, hi) = todo[todo.len() - 1]
-        todo.truncate(todo.len() - 1)
+    // Rows set aside until ClickHouse has taken others: only then are they to blame.
+    let later: Vec<(u64, u64)> = []
+    // How many entries were taken from the front of each list.
+    let todo_from: u64 = 0
+    let later_from: u64 = 0
+    while todo.len() > todo_from || later.len() > later_from {
+        let waiting = later.len() - later_from
+        // Bad rows are often neighbours, so stop working through them one by one.
+        let searching = delivered == 0 && refused + waiting >= SEARCH_AFTER_ROWS
+        let deferred = todo.len() == todo_from || (delivered == 0 && waiting >= SEARCH_AFTER_ROWS)
+        let (lo, hi) = if deferred {
+            later_from += 1
+            later[later_from - 1]
+        } else if searching && inserts % 2 == 0 {
+            todo_from += 1
+            todo[todo_from - 1]
+        } else {
+            todo.pop() ?? (0, 0)
+        }
         let count = hi - lo
         if gave_up {
             gather(data, rows[lo..hi], mut left)
             unsent += count
             continue
         }
-        if (delivered == 0 && refused >= HOPELESS_PARTS) || inserts >= MAX_SPLIT_INSERTS {
+        if (delivered == 0 && refused >= SEARCH_AFTER_ROWS && inserts >= HOPELESS_INSERTS) || inserts >= MAX_SPLIT_INSERTS {
             gather(data, rows[lo..hi], mut left)
             refused += count
             continue
@@ -134,7 +160,7 @@ priv fn deliver_parts(
         let part = std.bytes.Bytes.new()
         gather(data, rows[lo..hi], mut part)
         inserts += 1
-        match send_rows(encode_part(batch, part.view_of(), count), delivered > 0, next) {
+        match send_rows(encode_part(batch, part.view_of(), count), delivered > 0, true, deferred, next) {
             .None => { delivered += count },
             .Some((step, why)) => {
                 error = why
@@ -142,9 +168,14 @@ priv fn deliver_parts(
                     gave_up = true
                     unsent += count
                     left.push_bytes(part.view_of())
+                } else if step == NextStep.Defer && count == 1 {
+                    later.push((lo, hi))
                 } else if count == 1 {
                     refused += 1
                     left.push_bytes(part.view_of())
+                } else if searching {
+                    todo.push((lo, lo + count / 2))
+                    todo.push((lo + count / 2, hi))
                 } else {
                     todo.push((lo + count / 2, hi))
                     todo.push((lo, lo + count / 2))

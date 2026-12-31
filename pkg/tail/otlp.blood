@@ -7,8 +7,9 @@ pub const MAX_OTLP_PAYLOAD_BYTES: u64 = 16777216
 priv const MAX_VALUE_DEPTH: u64 = 24
 
 // A request may repeat one large resource across many tiny records, so the encoded rows are
-// capped at this multiple of the body limit instead of growing without bound.
+// capped at these multiples of the body limit and of the (inflated) body itself.
 priv const MAX_ENCODED_EXPANSION: u64 = 4
+priv const MAX_PAYLOAD_EXPANSION: u64 = 32
 priv const MIN_ENCODED_LIMIT: u64 = 4194304
 
 @derive(Eq, Show)
@@ -75,7 +76,7 @@ pub fn RowBuilder.new(
     let max_out = if max_body_bytes > std.u64.MAX / MAX_ENCODED_EXPANSION {
         std.u64.MAX
     } else {
-        std.num.max(max_body_bytes * MAX_ENCODED_EXPANSION, MIN_ENCODED_LIMIT)
+        std.num.max(std.num.min(max_body_bytes * MAX_ENCODED_EXPANSION, payload_len * MAX_PAYLOAD_EXPANSION), MIN_ENCODED_LIMIT)
     }
     // The compact schema stores LogAttributes as JSON text in a String column.
     let attr_format = match schema {

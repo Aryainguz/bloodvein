@@ -295,3 +295,39 @@ test "failed batch without DLQ increments batches_dropped and returns Failed" {
         assert stats.batches_dropped == 1
     }
 }
+
+// Rows 0..bad are refused; the rest is good.
+priv fn prefix_batch(bad: u64, total: u64) -> chvein.model.EncodedBatch {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..total {
+        let word = if i < bad { "bad" } else { "ok" }
+        buf.push_str("{\"Timestamp\":\"$i.0\",\"m\":\"$word\"}\n")
+    }
+    chvein.model.EncodedBatch {
+        row_count: total, payload: std.bytes.Bytes.into_vec(move buf),
+        format: chvein.model.WireFormat.JsonEachRow, compression: chvein.model.Compression.None,
+        schema: chvein.model.SchemaMode.ClickStack,
+    }
+}
+
+test "good rows land however many bad ones come first" {
+    for bad in [40u64, 1000, 4500] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, PoisonSink("bad") } {
+            let res = deliver_batch(prefix_batch(bad, 5000), |_f: SendFailure| -> NextStep { NextStep.Isolate })
+            assert res.delivered_rows == 5000 - bad
+            assert res.refused_rows == bad
+        }
+    }
+}
+
+test "a row set aside is tried again after the rest and only then blamed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, PoisonSink("bad") } {
+        let res = deliver_batch(prefix_batch(1, 8), |f: SendFailure| -> NextStep {
+            if f.rows == 1 && !f.landed { NextStep.Defer } else { NextStep.Isolate }
+        })
+        assert res.delivered_rows == 7
+        assert res.refused_rows == 1
+        // Whole, 4, 2, 1 (set aside), 1, 2, 4, 1 again.
+        assert FakeSinkCtrl.accepted_batches() == 3
+    }
+}

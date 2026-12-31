@@ -66,6 +66,6 @@ pub fn create_table_in_clickhouse(
     schema: chvein.model.SchemaMode,
 ) needs { http.Client } fails { chvein.model.SinkError } {
     let url = "${base_url(cfg)}/"
-    post(cfg, url, "identity", std.bytes.of_str("CREATE DATABASE IF NOT EXISTS ${cfg.database}"))?
-    post(cfg, url, "identity", std.bytes.of_str(ddl_for_schema(cfg.database, cfg.table, schema)))?
+    post(cfg, url, "identity", cfg.timeout_ms, std.bytes.of_str("CREATE DATABASE IF NOT EXISTS ${cfg.database}"))?
+    post(cfg, url, "identity", cfg.timeout_ms, std.bytes.of_str(ddl_for_schema(cfg.database, cfg.table, schema)))?
 }

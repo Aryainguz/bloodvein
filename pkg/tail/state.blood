@@ -44,11 +44,14 @@ pub fn LogGate.pass(mut g: LogGate, now: u64, period_ns: u64) -> Option<u64> {
     .Some(muted)
 }
 
+// `path` is empty for a rotated file that was read to its end: it is known by inode only.
 pub struct TailCursor {
     pub path: str,
     pub offset: u64,
     pub inode: u64,
     pub dev: u64,
+    // Fingerprint of the bytes before `offset`, see `fingerprint`.
+    pub sig: Option<u64> = .None,
 }
 
 pub struct ServeBatch {

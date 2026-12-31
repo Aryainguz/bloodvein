@@ -82,9 +82,9 @@ export function App() {
       <main id="main">
         <section className="hero"><div className="wrap split">
           <div>
-            <p className="eyebrow">A log gateway for ClickHouse, written in Blood</p>
-            <h1>What can a pre-alpha language do against the <em>OpenTelemetry Collector?</em></h1>
-            <p className="lead">chvein receives OpenTelemetry logs or reads log files, masks secrets, filters, and inserts into ClickHouse. One binary of about 3.4 MiB, and benchmarks you can rerun with one command.</p>
+            <p className="eyebrow">What can a pre-alpha language do against the OpenTelemetry Collector?</p>
+            <h1>Stupidly fast log gateway for ClickHouse, written in <em>Blood</em></h1>
+            <p className="lead"><strong>{cpu} CPU and {memory} memory</strong> than the OpenTelemetry Collector on {size} logs, while masking secrets. chvein receives OpenTelemetry logs or reads log files, and is one binary of {chvein.binMib.toFixed(1)} MiB. Rerun the benchmark with one command.</p>
             <p className="actions"><a className="button" href="#quickstart">Try the demo</a><a className="button plain" href={doc('getting-started')}>Read the docs</a></p>
           </div>
           <figure className="example">

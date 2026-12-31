@@ -1,63 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 489" width="880" height="489" role="img" aria-label="CPU time and peak memory for one million logs" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 458" width="880" height="458" role="img" aria-label="CPU time and peak memory for one million logs" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif">
 <style>text{font-size:12px;fill:#adbac7}.t{font-size:18px;font-weight:700;fill:#f0f6fc}.h{font-size:13.5px;font-weight:600;fill:#f0f6fc}.m{font-size:11.5px;fill:#8b949e}.c{fill:#f0f6fc;font-weight:600}</style>
-<rect x="0.5" y="0.5" width="879" height="488" rx="12" fill="#0d1117" stroke="#30363d"/>
+<rect x="0.5" y="0.5" width="879" height="457" rx="12" fill="#0d1117" stroke="#30363d"/>
 <text x="28" y="40" class="t">chvein: CPU and memory to put 1M logs into ClickHouse</text>
 <text x="28" y="84" class="h">1M OpenTelemetry logs over OTLP/HTTP (chvein redacts, the Collector does not)</text>
 <text x="28" y="110" class="m">CPU time, seconds (lower is better)</text>
 <text x="28" y="135" class="c">chvein</text>
-<path d="M160 124h66.3a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-66.3z" fill="#faff69"/>
-<text x="235.3" y="135" class="c">1.57</text>
+<path d="M160 124h66.6a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-66.6z" fill="#faff69"/>
+<text x="235.6" y="135" class="c">2.49</text>
 <text x="28" y="159" class="l">OTel Collector</text>
 <path d="M160 148h207a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-207z" fill="#6e7681"/>
-<text x="376" y="159" class="l">4.76</text>
+<text x="376" y="159" class="l">7.52</text>
 <text x="448" y="110" class="m">Peak memory, MiB (lower is better)</text>
 <text x="448" y="135" class="c">chvein</text>
-<path d="M580 124h21.2a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-21.2z" fill="#faff69"/>
-<text x="610.2" y="135" class="c">167</text>
+<path d="M580 124h7.8a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-7.8z" fill="#faff69"/>
+<text x="596.8" y="135" class="c">88</text>
 <text x="448" y="159" class="l">OTel Collector</text>
 <path d="M580 148h207a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-207z" fill="#6e7681"/>
-<text x="796" y="159" class="l">1,444</text>
+<text x="796" y="159" class="l">1,710</text>
 <text x="28" y="204" class="h">1M NDJSON logs from a file, filtered and redacted</text>
 <text x="28" y="230" class="m">CPU time, seconds (lower is better)</text>
 <text x="28" y="255" class="c">chvein, RowBinary</text>
-<path d="M160 244h9a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-9z" fill="#faff69"/>
-<text x="178" y="255" class="c">0.71</text>
+<path d="M160 244h8.7a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-8.7z" fill="#faff69"/>
+<text x="177.7" y="255" class="c">0.87</text>
 <text x="28" y="279" class="c">chvein, JSON</text>
-<path d="M160 268h20.3a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-20.3z" fill="#faff69"/>
-<text x="189.3" y="279" class="c">1.39</text>
-<text x="28" y="303" class="l">OTel Collector†</text>
-<path d="M160 292h207a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-207z" fill="#6e7681"/>
-<text x="376" y="303" class="l">12.51</text>
+<path d="M160 268h22.4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-22.4z" fill="#faff69"/>
+<text x="191.4" y="279" class="c">1.90</text>
+<text x="28" y="303" class="l">OTel Collector</text>
+<path d="M160 292h189.1a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-189.1z" fill="#6e7681"/>
+<text x="358.1" y="303" class="l">14.36</text>
 <text x="28" y="327" class="l">Vector</text>
-<path d="M160 316h171.1a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-171.1z" fill="#6e7681"/>
-<text x="340.1" y="327" class="l">10.37</text>
+<path d="M160 316h207a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-207z" fill="#6e7681"/>
+<text x="376" y="327" class="l">15.70</text>
 <text x="28" y="351" class="l">simple Go shipper</text>
-<path d="M160 340h42.3a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-42.3z" fill="#6e7681"/>
-<text x="211.3" y="351" class="l">2.70</text>
+<path d="M160 340h39.8a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-39.8z" fill="#6e7681"/>
+<text x="208.8" y="351" class="l">3.20</text>
 <text x="28" y="375" class="l">simple Rust shipper</text>
-<path d="M160 364h41.4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-41.4z" fill="#6e7681"/>
-<text x="210.4" y="375" class="l">2.65</text>
+<path d="M160 364h35.2a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-35.2z" fill="#6e7681"/>
+<text x="204.2" y="375" class="l">2.86</text>
 <text x="448" y="230" class="m">Peak memory, MiB (lower is better)</text>
 <text x="448" y="255" class="c">chvein, RowBinary</text>
-<path d="M580 244h1.1a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-1.1z" fill="#faff69"/>
-<text x="590.1" y="255" class="c">23</text>
+<path d="M580 244h7.7a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-7.7z" fill="#faff69"/>
+<text x="596.7" y="255" class="c">25</text>
 <text x="448" y="279" class="c">chvein, JSON</text>
-<path d="M580 268h1.4a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-1.4z" fill="#faff69"/>
-<text x="590.4" y="279" class="c">24</text>
-<text x="448" y="303" class="l">OTel Collector†</text>
+<path d="M580 268h7.9a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-7.9z" fill="#faff69"/>
+<text x="596.9" y="279" class="c">26</text>
+<text x="448" y="303" class="l">OTel Collector</text>
 <path d="M580 292h207a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-207z" fill="#6e7681"/>
-<text x="796" y="303" class="l">1,159</text>
+<text x="796" y="303" class="l">496</text>
 <text x="448" y="327" class="l">Vector</text>
-<path d="M580 316h45a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-45z" fill="#6e7681"/>
-<text x="634" y="327" class="l">265</text>
+<path d="M580 316h60.7a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-60.7z" fill="#6e7681"/>
+<text x="649.7" y="327" class="l">150</text>
 <text x="448" y="351" class="l">simple Go shipper</text>
-<path d="M580 340h7.8a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-7.8z" fill="#6e7681"/>
-<text x="596.8" y="351" class="l">60</text>
+<path d="M580 340h22.1a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-22.1z" fill="#6e7681"/>
+<text x="611.1" y="351" class="l">59</text>
 <text x="448" y="375" class="l">simple Rust shipper</text>
-<path d="M580 364h0.5a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-0.5z" fill="#6e7681"/>
-<text x="589.5" y="375" class="l">19</text>
-<text x="28" y="408" class="m">† Inserted every row without filtering or redacting in this run.</text>
-<text x="28" y="426" class="m">Measured on 2026-12-31 on an Intel Xeon (8 vCPU, 15 GiB RAM, Debian 13) with ClickHouse 27.1.1, median of 3 runs. The chvein</text>
-<text x="28" y="443" class="m">binaries were development builds made before v0.1.1-alpha (2.6 MiB for OTLP and 2.07 MiB for NDJSON), not the release download,</text>
-<text x="28" y="460" class="m">and have not been rerun yet.</text>
+<path d="M580 364h5.3a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-5.3z" fill="#6e7681"/>
+<text x="594.3" y="375" class="l">20</text>
+<text x="28" y="412" class="m">Measured on 2026-12-31 on INTEL(R) XEON(R) PLATINUM 8573C, 4 vCPU (Debian GNU/Linux 13 (trixie), kernel 7.0.0-1020-azure, x86_64)</text>
+<text x="28" y="429" class="m">with ClickHouse 26.11.36.6, median of 3 runs, chvein commit 96403bf1ce5a.</text>
 </svg>

@@ -2,7 +2,7 @@
 
 All notable changes to chvein are documented here.
 
-## [v0.2.0-alpha] - Unreleased
+## [v0.2.0-alpha] - 2027-01-01
 
 ### Breaking
 - `serve` listens on `127.0.0.1` by default. Use `--listen 0.0.0.0:4318` to accept logs from other machines.
@@ -30,7 +30,7 @@ All notable changes to chvein are documented here.
 
 ### Changed
 - The portable x86_64 binary grew from 2.8 to 3.4 MiB with the added features.
-- The published benchmark numbers are labelled with the builds they came from. Go and Rust are described as what they are: two small shippers written for the comparison.
+- The published benchmark numbers were measured again with this version on a public GitHub runner. Go and Rust are described as what they are: two small shippers written for the comparison.
 
 ## [v0.1.1-alpha] - 2026-12-31
 

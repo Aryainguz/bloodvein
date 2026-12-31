@@ -4,22 +4,22 @@
 [![Release](https://img.shields.io/github/v/release/Aryainguz/chvein?include_prereleases)](https://github.com/Aryainguz/chvein/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**What can a pre-alpha language do against the OpenTelemetry Collector?** chvein is a log gateway for ClickHouse written in [Blood](https://blood-lang.org): it receives OpenTelemetry logs or reads log files, masks secrets, filters, and inserts into ClickHouse. One binary of about 3.4 MiB, and benchmarks you can rerun with one command.
+**Stupidly fast log gateway for ClickHouse, written in [Blood](https://blood-lang.org).** What can a pre-alpha language do against the OpenTelemetry Collector? chvein receives OpenTelemetry logs or reads log files, masks secrets, filters, and inserts into ClickHouse. One binary of about 3.4 MiB, and benchmarks you can rerun with one command.
 
 [Website](https://aryainguz.github.io/chvein/) · [Documentation](https://aryainguz.github.io/chvein/docs/getting-started/) · [Benchmark method and caveats](docs/benchmarks.md)
 
 <!-- bench:readme -->
 ![CPU time and peak memory for 1M logs: chvein, OTel Collector, Vector and simple Go and Rust shippers](docs/benchmarks.svg)
 
-Shipping 1M OpenTelemetry logs into ClickHouse **with redaction on**, chvein used **3.0x less CPU** and **8.7x less memory** than the OpenTelemetry Collector, which did not redact.
+Shipping 1M OpenTelemetry logs into ClickHouse **with redaction on**, chvein used **3.0x less CPU** and **19.4x less memory** than the OpenTelemetry Collector, which did not redact.
 
 | 1M OTLP/HTTP logs, 8 senders | CPU time | Peak memory | Sustained rows/s | Wall time | Binary |
 |---|---:|---:|---:|---:|---:|
-| **chvein serve (RowBinary+LZ4, PII redact)** | **1.57 s** | **167 MiB** | 1,628,664 | 716 ms | 2.6 MiB |
-| **chvein serve (RowBinary+LZ4, no-redact)** | **1.23 s** | **190 MiB** | 1,651,679 | 697 ms | 2.6 MiB |
-| OTel Collector Contrib 0.167.0 (otlp->ch TCP+LZ4) | 4.76 s | 1,444 MiB | 1,268,677 | 941 ms | 390.8 MiB |
+| **chvein serve (RowBinary+LZ4, PII redact)** | **2.49 s** | **88 MiB** | 303,500 | 3,200 ms | 3.4 MiB |
+| **chvein serve (RowBinary+LZ4, no-redact)** | **1.40 s** | **96 MiB** | 285,904 | 3,365 ms | 3.4 MiB |
+| OTel Collector Contrib 0.167.0 (no redaction, TCP+LZ4) | 7.52 s | 1,710 MiB | 201,279 | 4,835 ms | 390.8 MiB |
 
-Measured on 2026-12-31 on an Intel Xeon (8 vCPU, 15 GiB RAM, Debian 13) with ClickHouse 27.1.1, median of 3 runs. The chvein binaries were development builds made before v0.1.1-alpha (2.6 MiB for OTLP and 2.07 MiB for NDJSON), not the release download, and have not been rerun yet.
+Measured on 2026-12-31 on INTEL(R) XEON(R) PLATINUM 8573C, 4 vCPU (Debian GNU/Linux 13 (trixie), kernel 7.0.0-1020-azure, x86_64) with ClickHouse 26.11.36.6, median of 3 runs, chvein commit 96403bf1ce5a.
 <!-- /bench:readme -->
 
 Go and Rust in the chart are [two small shippers](bench/baselines/) we wrote for comparison, not a verdict on the languages. What the numbers do and do not say is in [the caveats](docs/benchmarks.md#read-this-before-you-quote-a-number).

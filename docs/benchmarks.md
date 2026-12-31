@@ -31,98 +31,89 @@ Maintainers can also start the [benchmark workflow](https://github.com/Aryainguz
 
 - **Wall time is unfair to Vector and the Collector on files.** They are daemons: their wall time includes startup of the process and a batch timer of up to one second at the end, while `chvein ship` exits when it is done. The sustained rate cancels both. CPU time is the better comparison.
 - **The Collector's memory is the peak of a burst.** A million logs arrive as fast as it accepts them, and it runs without `memory_limiter` or `GOMEMLIMIT`. Limiting its memory lowers the peak and costs CPU: with `GOMEMLIMIT=300MiB`, one trial went from 1,339 to 855 MiB and from 3.2 to 9.5 seconds of CPU.
+- **chvein pushes back, the Collector buffers.** When its queue is full, chvein answers `429` and the senders retry: 24 times over the three 1M runs with masking, which are 3,000 requests. That is part of why its memory stays low. The Collector accepted everything at once.
 - **The Collector can be faster on the clock.** On small or busy machines it sometimes finished the OTLP test first, using more CPU to do so. Quote CPU and memory, not wall time.
 - **ClickHouse runs on the same machine** and competes for the same cores. Without a network in between, throughput says little about your setup. CPU per log and memory carry over better.
 - **Synthetic logs.** They are short and regular. Long bodies and many attributes shift the balance towards compression.
-- **"Go" and "Rust" mean the two small programs in [`bench/baselines`](../bench/baselines/)**, not the languages. The simple versions use what most people would reach for first. The harness also builds tuned versions with faster JSON and gzip libraries. They are not in the published tables yet; in our trial run, the tuned Go version used less CPU than chvein when both sent gzipped JSON.
+- **"Go" and "Rust" mean the two small programs in [`bench/baselines`](../bench/baselines/)**, not the languages. The simple versions use what most people would reach for first. The harness also builds tuned versions with faster JSON and gzip libraries. With the same format, gzipped JSON, the tuned versions use 16 to 21% less CPU than chvein on 1M and 5M logs. chvein's default format, RowBinary with LZ4, uses less CPU than either.
 - **Different wire formats.** chvein's default for `serve` is RowBinary with LZ4, which is cheaper than the JSON with gzip that the Go, Rust and Vector rows use. Compare those with chvein's JSON row.
 - **The tools do more than chvein.** Vector and the Collector are general pipelines with hundreds of components. chvein does one thing.
-- **Small memory values in the first CSVs are too high.** The old harness started programs from Python, and Linux lets a child inherit its parent's peak. Values around 15 MiB were that floor. The current harness avoids it.
 
 ## Results
 
 <!-- bench:results -->
-Measured on 2026-12-31 on an Intel Xeon (8 vCPU, 15 GiB RAM, Debian 13) with ClickHouse 27.1.1, median of 3 runs. The chvein binaries were development builds made before v0.1.1-alpha (2.6 MiB for OTLP and 2.07 MiB for NDJSON), not the release download, and have not been rerun yet.
+Measured on 2026-12-31 on INTEL(R) XEON(R) PLATINUM 8573C, 4 vCPU (Debian GNU/Linux 13 (trixie), kernel 7.0.0-1020-azure, x86_64) with ClickHouse 26.11.36.6, median of 3 runs, chvein commit 96403bf1ce5a.
 
 ### OTLP/HTTP protobuf + gzip into the 16-column `otel_logs` table
 
 | 100k logs | CPU time | Peak memory | Sustained rows/s | Wall time | Binary |
 |---|---:|---:|---:|---:|---:|
-| **chvein serve (RowBinary+LZ4, PII redact)** | **0.17 s** | **47 MiB** | – | 163 ms | 2.6 MiB |
-| **chvein serve (RowBinary+LZ4, no-redact)** | **0.15 s** | **50 MiB** | – | 152 ms | 2.6 MiB |
-| OTel Collector Contrib 0.167.0 (otlp->ch TCP+LZ4) | 0.70 s | 426 MiB | – | 231 ms | 390.8 MiB |
+| **chvein serve (RowBinary+LZ4, PII redact)** | **0.24 s** | **22 MiB** | – | 235 ms | 3.4 MiB |
+| **chvein serve (RowBinary+LZ4, no-redact)** | **0.14 s** | **26 MiB** | – | 217 ms | 3.4 MiB |
+| OTel Collector Contrib 0.167.0 (no redaction, TCP+LZ4) | 0.94 s | 430 MiB | – | 364 ms | 390.8 MiB |
 
 | 1M logs | CPU time | Peak memory | Sustained rows/s | Wall time | Binary |
 |---|---:|---:|---:|---:|---:|
-| **chvein serve (RowBinary+LZ4, PII redact)** | **1.57 s** | **167 MiB** | 1,628,664 | 716 ms | 2.6 MiB |
-| **chvein serve (RowBinary+LZ4, no-redact)** | **1.23 s** | **190 MiB** | 1,651,679 | 697 ms | 2.6 MiB |
-| OTel Collector Contrib 0.167.0 (otlp->ch TCP+LZ4) | 4.76 s | 1,444 MiB | 1,268,677 | 941 ms | 390.8 MiB |
+| **chvein serve (RowBinary+LZ4, PII redact)** | **2.49 s** | **88 MiB** | 303,500 | 3,200 ms | 3.4 MiB |
+| **chvein serve (RowBinary+LZ4, no-redact)** | **1.40 s** | **96 MiB** | 285,904 | 3,365 ms | 3.4 MiB |
+| OTel Collector Contrib 0.167.0 (no redaction, TCP+LZ4) | 7.52 s | 1,710 MiB | 201,279 | 4,835 ms | 390.8 MiB |
 
 ### NDJSON file, filter and redact, into the 11-column compact table
 
-| 10k logs | CPU time | Peak memory | Sustained rows/s | Wall time | Binary |
-|---|---:|---:|---:|---:|---:|
-| **chvein-native (RowBinary+LZ4)** | **0.01 s** | **15 MiB** | – | 77 ms | 2.1 MiB |
-| **chvein-native (RowBinary+None)** | **0.01 s** | **15 MiB** | – | 68 ms | 2.1 MiB |
-| **chvein-native (JSON+Gzip6)** | **0.02 s** | **15 MiB** | – | 79 ms | 2.1 MiB |
-| **chvein-generic (JSON+Gzip6)** | **0.02 s** | **15 MiB** | – | 88 ms | 2.2 MiB |
-| Go 1.27 (JSON+Gzip6) | 0.04 s | 17 MiB | – | 98 ms | 9.6 MiB |
-| Rust 1.85 native (JSON+Gzip6) | 0.03 s | 15 MiB | – | 98 ms | 0.7 MiB |
-
 | 100k logs | CPU time | Peak memory | Sustained rows/s | Wall time | Binary |
 |---|---:|---:|---:|---:|---:|
-| **chvein-native (RowBinary+LZ4)** | **0.08 s** | **16 MiB** | – | 247 ms | 2.1 MiB |
-| **chvein-native (RowBinary+None)** | **0.07 s** | **30 MiB** | – | 228 ms | 2.1 MiB |
-| **chvein-native (JSON+Gzip6)** | **0.15 s** | **21 MiB** | – | 248 ms | 2.1 MiB |
-| **chvein-generic (JSON+Gzip6)** | **0.16 s** | **21 MiB** | – | 253 ms | 2.2 MiB |
-| OTel Collector Contrib 0.167.0 (Go, TCP+LZ4)† | 1.64 s | 656 MiB | – | 1,427 ms | 390.8 MiB |
-| Vector 0.64.0 (Rust, VRL+Gzip) | 1.22 s | 191 MiB | – | 1,645 ms | 161.7 MiB |
-| Go 1.27 (JSON+Gzip6) | 0.30 s | 50 MiB | – | 390 ms | 9.6 MiB |
-| Rust 1.85 native (JSON+Gzip6) | 0.27 s | 18 MiB | – | 381 ms | 0.7 MiB |
+| **chvein (RowBinary+LZ4)** | **0.10 s** | **19 MiB** | – | 284 ms | 3.4 MiB |
+| **chvein (JSON+Gzip6)** | **0.20 s** | **24 MiB** | – | 350 ms | 3.4 MiB |
+| OTel Collector Contrib 0.167.0 (filelog, filter+redact, TCP+LZ4) | 1.67 s | 385 MiB | – | 2,240 ms | 390.8 MiB |
+| Vector 0.64.0 (VRL filter+redact, JSON+Gzip) | 1.79 s | 144 MiB | – | 2,101 ms | 161.7 MiB |
+| Go simple (encoding/json, compress/gzip) | 0.36 s | 58 MiB | – | 465 ms | 6.5 MiB |
+| Go tuned (goccy/go-json, klauspost gzip) | 0.19 s | 56 MiB | – | 277 ms | 8.2 MiB |
+| Rust simple (serde_json, flate2 miniz_oxide) | 0.29 s | 18 MiB | – | 403 ms | 0.6 MiB |
+| Rust tuned (serde_json, flate2 zlib-rs, reused connection) | 0.15 s | 18 MiB | – | 266 ms | 0.7 MiB |
 
 | 1M logs | CPU time | Peak memory | Sustained rows/s | Wall time | Binary |
 |---|---:|---:|---:|---:|---:|
-| **chvein-native (RowBinary+LZ4)** | **0.71 s** | **23 MiB** | 560,224 | 1,854 ms | 2.1 MiB |
-| **chvein-native (RowBinary+None)** | **0.64 s** | **49 MiB** | 601,564 | 1,724 ms | 2.1 MiB |
-| **chvein-native (JSON+Gzip6)** | **1.39 s** | **24 MiB** | 424,668 | 2,368 ms | 2.1 MiB |
-| **chvein-generic (JSON+Gzip6)** | **1.49 s** | **24 MiB** | 405,661 | 2,472 ms | 2.2 MiB |
-| OTel Collector Contrib 0.167.0 (Go, TCP+LZ4)† | 12.51 s | 1,159 MiB | 254,546 | 4,962 ms | 390.8 MiB |
-| Vector 0.64.0 (Rust, VRL+Gzip) | 10.37 s | 265 MiB | 238,663 | 5,416 ms | 161.7 MiB |
-| Go 1.27 (JSON+Gzip6) | 2.70 s | 60 MiB | 271,960 | 3,699 ms | 9.6 MiB |
-| Rust 1.85 native (JSON+Gzip6) | 2.65 s | 19 MiB | 270,709 | 3,705 ms | 0.7 MiB |
+| **chvein (RowBinary+LZ4)** | **0.87 s** | **25 MiB** | 481,798 | 2,152 ms | 3.4 MiB |
+| **chvein (JSON+Gzip6)** | **1.90 s** | **26 MiB** | 334,038 | 3,044 ms | 3.4 MiB |
+| OTel Collector Contrib 0.167.0 (filelog, filter+redact, TCP+LZ4) | 14.36 s | 496 MiB | 124,218 | 9,485 ms | 390.8 MiB |
+| Vector 0.64.0 (VRL filter+redact, JSON+Gzip) | 15.70 s | 150 MiB | 103,386 | 10,806 ms | 161.7 MiB |
+| Go simple (encoding/json, compress/gzip) | 3.20 s | 59 MiB | 233,414 | 4,321 ms | 6.5 MiB |
+| Go tuned (goccy/go-json, klauspost gzip) | 1.60 s | 61 MiB | 370,477 | 2,706 ms | 8.2 MiB |
+| Rust simple (serde_json, flate2 miniz_oxide) | 2.86 s | 20 MiB | 241,915 | 4,123 ms | 0.6 MiB |
+| Rust tuned (serde_json, flate2 zlib-rs, reused connection) | 1.54 s | 19 MiB | 365,482 | 2,728 ms | 0.7 MiB |
 
 | 5M logs | CPU time | Peak memory | Sustained rows/s | Wall time | Binary |
 |---|---:|---:|---:|---:|---:|
-| **chvein-native (RowBinary+LZ4)** | **3.50 s** | **24 MiB** | 548,086 | 9,187 ms | 2.1 MiB |
-| **chvein-native (JSON+Gzip6)** | **6.86 s** | **24 MiB** | 420,045 | 11,914 ms | 2.1 MiB |
-| Go 1.27 (JSON+Gzip6) | 13.15 s | 59 MiB | 276,497 | 18,111 ms | 9.6 MiB |
-| Rust 1.85 native (JSON+Gzip6) | 13.13 s | 19 MiB | 272,465 | 18,365 ms | 0.7 MiB |
-
-† Ran without a filter or redaction in these runs, so it inserted every row, about 1.8 times as many as the others. The current harness gives it the same filter and redaction.
+| **chvein (RowBinary+LZ4)** | **4.86 s** | **26 MiB** | 463,199 | 10,863 ms | 3.4 MiB |
+| **chvein (JSON+Gzip6)** | **9.22 s** | **26 MiB** | 333,605 | 15,038 ms | 3.4 MiB |
+| Go simple (encoding/json, compress/gzip) | 14.95 s | 59 MiB | 245,412 | 20,431 ms | 6.5 MiB |
+| Go tuned (goccy/go-json, klauspost gzip) | 7.30 s | 61 MiB | 392,266 | 12,769 ms | 8.2 MiB |
+| Rust simple (serde_json, flate2 miniz_oxide) | 14.26 s | 19 MiB | 250,645 | 19,952 ms | 0.6 MiB |
+| Rust tuned (serde_json, flate2 zlib-rs, reused connection) | 7.45 s | 20 MiB | 384,993 | 12,994 ms | 0.7 MiB |
 
 ### `chvein ship --workers`, 1M NDJSON logs, RowBinary+LZ4
 
 | Target | Workers | Wall time | Rows/s | CPU time | Peak memory |
 |---|---:|---:|---:|---:|---:|
-| dry run | 1 | 657 ms | 1,522,680 | 0.66 s | 28 MiB |
-| dry run | 2 | 472 ms | 2,120,325 | 0.81 s | 113 MiB |
-| dry run | 4 | 358 ms | 2,796,576 | 0.81 s | 115 MiB |
-| dry run | 8 | 321 ms | 3,112,011 | 0.83 s | 112 MiB |
-| ClickHouse | 1 | 1,256 ms | 796,171 | 0.69 s | 37 MiB |
-| ClickHouse | 2 | 750 ms | 1,332,360 | 0.83 s | 130 MiB |
-| ClickHouse | 4 | 718 ms | 1,392,385 | 0.83 s | 142 MiB |
-| ClickHouse | 8 | 692 ms | 1,445,812 | 0.84 s | 142 MiB |
+| dry run | 1 | 846 ms | 1,181,619 | 0.84 s | 30 MiB |
+| dry run | 2 | 871 ms | 1,148,165 | 1.50 s | 119 MiB |
+| dry run | 4 | 599 ms | 1,669,275 | 1.59 s | 113 MiB |
+| dry run | 8 | 618 ms | 1,619,244 | 1.62 s | 113 MiB |
+| ClickHouse | 1 | 1,477 ms | 677,118 | 0.87 s | 39 MiB |
+| ClickHouse | 2 | 982 ms | 1,018,679 | 1.45 s | 137 MiB |
+| ClickHouse | 4 | 1,007 ms | 992,964 | 1.64 s | 140 MiB |
+| ClickHouse | 8 | 1,035 ms | 966,241 | 1.66 s | 140 MiB |
 
 ### Batch size, 1M NDJSON logs
 
 | Rows per batch | Format | Wall time | Rows/s | CPU time | Peak memory |
 |---:|---|---:|---:|---:|---:|
-| 10,000 | rowbinary+lz4 | 4,588 ms | 217,956 | 0.75 s | 24 MiB |
-| 10,000 | json+gzip | 5,265 ms | 189,928 | 1.41 s | 24 MiB |
-| 50,000 | rowbinary+lz4 | 1,913 ms | 522,740 | 0.72 s | 24 MiB |
-| 50,000 | json+gzip | 2,422 ms | 412,926 | 1.41 s | 24 MiB |
-| 100,000 | rowbinary+lz4 | 1,249 ms | 800,845 | 0.72 s | 36 MiB |
-| 100,000 | json+gzip | 2,264 ms | 441,660 | 1.42 s | 40 MiB |
+| 10,000 | rowbinary+lz4 | 4,834 ms | 206,890 | 0.97 s | 13 MiB |
+| 10,000 | json+gzip | 5,990 ms | 166,946 | 1.88 s | 12 MiB |
+| 50,000 | rowbinary+lz4 | 2,138 ms | 467,626 | 0.89 s | 25 MiB |
+| 50,000 | json+gzip | 2,972 ms | 336,443 | 1.83 s | 26 MiB |
+| 100,000 | rowbinary+lz4 | 1,466 ms | 682,090 | 0.89 s | 39 MiB |
+| 100,000 | json+gzip | 2,736 ms | 365,496 | 1.79 s | 44 MiB |
 <!-- /bench:results -->
 
 ## Run a single part

@@ -18,11 +18,6 @@ ROOT = os.path.dirname(BENCH)
 ORDER = ["10k", "100k", "1M", "5M"]
 KINDS = [("chvein", "chvein"), ("OTel", "otel"), ("Vector", "vector"), ("Go", "go"), ("Rust", "rust")]
 
-# The CSVs published with v0.1.x have no provenance columns. This is what is known about them.
-LEGACY = ("Measured on 2026-12-31 on an Intel Xeon (8 vCPU, 15 GiB RAM, Debian 13) with ClickHouse 27.1.1, median of 3 runs. "
-          "The chvein binaries were development builds made before v0.1.1-alpha ({sizes}), "
-          "not the release download, and have not been rerun yet.")
-
 
 def read(d, name):
     path = os.path.join(d, name)
@@ -85,10 +80,7 @@ def provenance(d):
         runs = f"median of {p['runs']} runs" if int(p.get("runs") or 1) > 1 else "single run"
         return (f"Measured on {p['date_utc'][:10]} on {p['cpu']} ({p['os']}) with ClickHouse {p['clickhouse_version']}, {runs}, "
                 f"chvein commit {p['git_commit'][:12]}.")
-    sizes = " and ".join(f"{s:g} MiB for {w}" for w, s in
-                         [(w, max(r["binMib"] for r in d[k] if r["kind"] == "chvein" and "generic" not in r["name"]))
-                          for w, k in (("OTLP", "otlp"), ("NDJSON", "ndjson"))])
-    return LEGACY.format(sizes=sizes)
+    raise SystemExit("the CSVs do not say where they were measured; create them with bench/run.py")
 
 
 # --- Text -------------------------------------------------------------------
@@ -173,9 +165,9 @@ def results(d):
 def meta(d):
     ours, theirs = headline(d)
     text = html.escape(
-        f"What can a pre-alpha language do against the OpenTelemetry Collector? A log gateway for ClickHouse in one "
-        f"{ours['binMib']:.1f} MiB binary: {versus(ours['cpuSec'], theirs['cpuSec'])} CPU and "
-        f"{versus(ours['peakRssMib'], theirs['peakRssMib'])} memory on {ours['size']} logs, with redaction on. Rerun it yourself.")
+        f"Stupidly fast log gateway for ClickHouse, written in Blood. {versus(ours['cpuSec'], theirs['cpuSec'])} CPU and "
+        f"{versus(ours['peakRssMib'], theirs['peakRssMib'])} memory than the OpenTelemetry Collector on {ours['size']} logs, "
+        f"with secrets masked, in one {ours['binMib']:.1f} MiB binary. Rerun it yourself.")
     return "\n".join(f'    <meta {attr}="{name}" content="{text}" />' for attr, name in
                      (("name", "description"), ("property", "og:description"), ("name", "twitter:description")))
 

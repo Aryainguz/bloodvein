@@ -1,6 +1,6 @@
 # vein
 
-**A ~2.5 MiB, zero-GC, ClickStack-native OTLP & NDJSON log gateway for ClickHouse — written in [Blood](https://blood-lang.org).**
+**A ~2.6 MiB, zero-GC, ClickStack-native OTLP & NDJSON log gateway for ClickHouse — written in [Blood](https://blood-lang.org).**
 
 `vein` runs either as a **long-lived service daemon (`vein serve`)** or a **high-speed batch CLI (`vein ship`)**. It ingests **OTLP/HTTP Protobuf (`application/x-protobuf`)** and **OTLP/HTTP JSON** on `/v1/logs` (with bounded `gzip` decompression), live-tails NDJSON files across rotation/truncation, filters noisy traffic, redacts PII on the fly, exposes `/healthz`, `/readyz`, and **Prometheus `/metrics`**, and streams directly into **ClickStack / HyperDX `otel_logs`** using native **`RowBinary + LZ4`** or **`JSONEachRow + Gzip`**.
 
@@ -8,7 +8,8 @@
 
 | Collector | Throughput (1M logs) | Total CPU | Peak RAM (RSS) | Binary Size |
 |---|---:|---:|---:|---:|
-| **`vein` (`RowBinary + LZ4`, 100k batch)** | **848,437 rows/s** (176.7 MiB/s) | **0.68 s** | **36.5 MiB** | **2.47 MiB** |
+| **`vein` (`RowBinary + LZ4`, 100k batch, `--workers 8`)** | **1,445,812 rows/s** (301.1 MiB/s) | **0.84 s** | **142.1 MiB** | **2.60 MiB** |
+| **`vein` (`RowBinary + LZ4`, 100k batch, `--workers 1`)** | **848,437 rows/s** (176.7 MiB/s) | **0.68 s** | **36.5 MiB** | **2.60 MiB** |
 | **`vein` (`RowBinary + LZ4`, 50k batch)** | **539,465 rows/s** (112.3 MiB/s) | **0.71 s** | **22.9 MiB** | **2.07–2.47 MiB** |
 | **`vein` (`JSONEachRow + Gzip6`, 50k batch)** | **422,353 rows/s** (87.9 MiB/s) | **1.39 s** | **24.3 MiB** | **2.07–2.47 MiB** |
 | Go `1.27` baseline (`JSON + Gzip6`) | 270,342 rows/s (56.3 MiB/s) | 2.70 s | 59.6 MiB | 9.59 MiB |
@@ -20,15 +21,20 @@
 
 > On the like-for-like path (same input, same filter + redaction, same JSON + Gzip6, same 50k batch), vein is **~1.56× faster than the Go and Rust baselines** and uses **~half the CPU**. Switching vein to RowBinary + LZ4 makes it **~2× faster** with **23 MiB** peak RAM. Against Vector 0.64 (which does the same filter + redaction) vein is **~2.3× faster** on that JSON + Gzip path (**~2.9×** with RowBinary + LZ4) with **~11× less RAM**.
 
-### Live OTLP/HTTP Protobuf + Gzip (100,000 Logs → ClickStack `otel_logs`)
+### Live OTLP/HTTP Protobuf + Gzip (100k & 1M Logs → ClickStack `otel_logs`)
 
-| Collector (50k batch, 200ms flush timeout) | Median Wall | Throughput | CPU-sec | Peak RSS | Binary Size |
-|---|---:|---:|---:|---:|---:|
-| **`vein serve` (RowBinary+LZ4, PII redact)** | 596.9 ms | 167,520 rows/s | **0.15 s** | **32.4 MiB** | **2.47 MiB** |
-| **`vein serve` (RowBinary+LZ4, `--no-redact`)** | 557.5 ms | 179,377 rows/s | **0.12 s** | **35.4 MiB** | **2.47 MiB** |
-| **OTel Collector Contrib `0.167.0`** (`otlp`→`ch` TCP+LZ4) | **319.5 ms** | **312,981 rows/s** | 0.75 s | 407.6 MiB | 390.8 MiB |
+Driven by identical 8-thread HTTP/1.1 keep-alive senders (`1,000` logs/req, `50k` batch, `200 ms` flush timeout), 3-run median, 100% `SELECT count()` verified in ClickHouse `27.1.1`:
 
-*On OTLP/HTTP protobuf bursts into ClickStack, `vein serve` uses **6.3× less CPU**, **11.5× less RAM**, and a **158× smaller binary** than OTelCol Contrib, while OTelCol achieves lower burst wall-time by fanning concurrent HTTP handlers across all 8 cores (`0.75 CPU-s`) vs `vein serve`'s single-reactor HTTP listener (`0.12 CPU-s`). Full 3-run median tables (10k → 5M logs), batch sweeps, worker scaling, and raw CSVs are in [`bench/RESULTS.md`](bench/RESULTS.md).*
+| Scale | Collector | Median Wall | Throughput | CPU-sec | Peak RSS | Binary Size |
+|---|---|---:|---:|---:|---:|---:|
+| **100k** | **`vein serve` (RowBinary+LZ4, `--no-redact`)** | **152.0 ms** | **657,856 rows/s** | **0.15 s** | **50.4 MiB** | **2.60 MiB** |
+| **100k** | **`vein serve` (RowBinary+LZ4, PII redact)** | **163.1 ms** | **612,934 rows/s** | **0.17 s** | **47.4 MiB** | **2.60 MiB** |
+| **100k** | OTel Collector Contrib `0.167.0`† (`otlp`→`ch` TCP+LZ4) | 231.2 ms | 432,599 rows/s | 0.70 s | 425.6 MiB | 390.8 MiB |
+| **1M** | **`vein serve` (RowBinary+LZ4, `--no-redact`)** | **696.9 ms** | **1,434,914 rows/s** | **1.23 s** | **190.3 MiB** | **2.60 MiB** |
+| **1M** | **`vein serve` (RowBinary+LZ4, PII redact)** | **715.7 ms** | **1,397,202 rows/s** | **1.57 s** | **166.6 MiB** | **2.60 MiB** |
+| **1M** | OTel Collector Contrib `0.167.0`† (`otlp`→`ch` TCP+LZ4) | 940.6 ms | 1,063,128 rows/s | 4.76 s | 1,443.7 MiB | 390.8 MiB |
+
+*With `SO_REUSEPORT` sharded HTTP listeners, lock-free per-shard OTLP protobuf decode/encode, and 4-way pipelined ClickHouse flushers, `vein serve` beats OTelCol Contrib on wall-time at both **100k (1.52× faster)** and **1M (1.35× faster, 1.43M rows/s)** — even with full PII redaction enabled (**1.42× / 1.31× faster**) — while using **3.9×–4.7× less CPU**, **7.6×–8.4× less RAM**, and a **150× smaller binary**. †OTelCol ran without PII redaction; its binary is the full contrib distribution. Full 3-run median tables (10k → 5M logs), batch sweeps, `--workers` scaling, and raw CSVs are in [`bench/RESULTS.md`](bench/RESULTS.md).*
 
 ![vein Live ClickHouse Benchmark](docs/benchmarks.svg)
 

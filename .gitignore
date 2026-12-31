@@ -9,3 +9,5 @@
 bin/
 bench/logs_*.ndjson
 bench/baselines/rust_shipper/target/
+site/node_modules/
+site/dist/
